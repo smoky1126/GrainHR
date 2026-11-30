@@ -487,10 +487,15 @@ def test_breakdown_lists_rest_days_and_statutory_holidays():
     if holiday_dates(2026, 10, "admin") != "1/10、19/10":
         raise SystemExit(holiday_dates(2026, 10, "admin"))
     from payroll.documents.slip_pdf import slip_content
-    row = pd.Series({"book": "bg", "taken_dates": "12/10、2/11、8/11", "basic_salary": 1000, "net": 1000})
+    row = pd.Series({
+        "book": "bg", "taken_dates": "12/10、2/11、8/11", "basic_salary": 1000, "net": 1000,
+        "opening_rest": 2,
+    })
     content = slip_content(row, {"year": 2026, "month": 11})
     if content["rest_taken"] != "2/11、8/11":
         raise SystemExit(content["rest_taken"])
+    if content["opening_rest"] != "2":
+        raise SystemExit(content["opening_rest"])
     if content["holiday_dates"] != "無":
         raise SystemExit(content["holiday_dates"])
     december = slip_content(
