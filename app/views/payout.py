@@ -126,6 +126,18 @@ def _confirm_person(month_key, book, staff_id, name):
         mime="application/pdf" if path.suffix.lower() == ".pdf" else None, key="one-slip",
     )
 
+def offer_autopay(payments, reference, file_name, key, label):
+    """One Hang Seng upload. People without a usable account are named and left out."""
+    from payroll.documents.autopay_csv import autopay_csv
+    text, skipped = autopay_csv(payments, reference)
+    if skipped:
+        listed = "、".join(f"{item['name']}（{item['reason']}）" for item in skipped[:8])
+        st.caption(f"未寫進過數檔：{listed}")
+    if not text:
+        return
+    st.download_button(label, text.encode("utf-8"), file_name=file_name, mime="text/csv", key=key)
+
+
 def step_pay(info, status, draft, readonly):
     if status["pay"] == "wait":
         if status.get("pay_reason") == "joiners":
@@ -198,6 +210,25 @@ def step_pay(info, status, draft, readonly):
                     summary = info["output"] / "allowance_summary.xlsx"
                     if summary.exists():
                         st.download_button("下載津貼表", summary.read_bytes(), file_name=summary.name)
+                if draft is not None and "book" in getattr(draft, "columns", []):
+                    from payroll.documents.autopay_csv import payments_from_draft
+                    group = draft[draft["book"].astype(str).eq(book)]
+                    staff = load_staff()
+                    st.caption("銀行過數 CSV 用恒生企業網上銀行的上載格式。每一行的參考是上面的交易編號。")
+                    offer_autopay(
+                        payments_from_draft(group, staff, "net"),
+                        st.session_state.get(f"salref-{book}", ""),
+                        f"autopay_{book}_{info['key']}_salary.csv",
+                        f"autopay-salary-{book}",
+                        "下載薪金過數 CSV",
+                    )
+                    offer_autopay(
+                        payments_from_draft(group, staff, "allowance_amount"),
+                        st.session_state.get(f"allref-{book}", ""),
+                        f"autopay_{book}_{info['key']}_allowance.csv",
+                        f"autopay-allow-{book}",
+                        "下載津貼過數 CSV",
+                    )
     st.markdown("**其他下載**")
     if draft is not None and len(draft) and "staff_id" in draft.columns and not readonly:
         from app.access import see_pay
@@ -267,6 +298,14 @@ def _pt_payout(info, readonly):
                     data,
                     file_name=summary_name(info, company),
                     key=f"pt-down-{company}",
+                )
+                from payroll.documents.autopay_csv import payments_from_part_time
+                offer_autopay(
+                    payments_from_part_time(people, staff),
+                    stored,
+                    f"autopay_pt_{company}_{info['key']}.csv",
+                    f"autopay-pt-{company}",
+                    "下載過數 CSV",
                 )
 
 def page_payout():

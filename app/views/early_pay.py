@@ -85,6 +85,38 @@ def _offer_slip(info, person, row, pay_date, readonly, key, issue=None):
         info, person, shown, pay_date, key, record,
         pays=issue is not None, disabled=issue is not None and record is None,
     )
+    _early_autopay(person, shown, salary_ref, allowance_ref, key)
+
+
+def _early_autopay(person, row, salary_ref, allowance_ref, key):
+    """The same Hang Seng file, for this one resignation payment."""
+    import pandas as pd
+    from app.views.payout import offer_autopay
+    from payroll.documents.autopay_csv import payments_from_draft
+    frame = pd.DataFrame([{
+        "employee_no": person.get("employee_no"),
+        "pay_this": True,
+        "net": row.get("net"),
+        "allowance_amount": row.get("allowance_amount"),
+        "slip_name": row.get("slip_name"),
+        "name_en": row.get("name_en"),
+    }])
+    staff = load_staff()
+    st.caption("銀行過數 CSV 用恒生企業網上銀行的上載格式。參考是上面的交易編號。")
+    offer_autopay(
+        payments_from_draft(frame, staff, "net"),
+        salary_ref,
+        f"autopay_{person.get('employee_no')}_salary.csv",
+        f"{key}-autopay-salary",
+        "下載薪金過數 CSV",
+    )
+    offer_autopay(
+        payments_from_draft(frame, staff, "allowance_amount"),
+        allowance_ref,
+        f"autopay_{person.get('employee_no')}_allowance.csv",
+        f"{key}-autopay-allowance",
+        "下載津貼過數 CSV",
+    )
 
 
 def _record_on_download(info, person, staff_id, salary_ref, allowance_ref, pay_date, issue):
