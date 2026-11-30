@@ -695,6 +695,33 @@ def test_review_does_not_wait_only_because_the_draft_is_absent():
         load.cache_clear()
 
 
+def test_a_typed_bonus_is_paid_once_on_the_last_slip():
+    from payroll.pay.payroll import final_bonus_paid
+    from payroll.documents.slip_pdf import slip_content
+    if final_bonus_paid(True, False, 300, "skip", 500, 500, True) != 500:
+        raise SystemExit("a typed bonus was dropped")
+    if final_bonus_paid(True, False, 300, "pay", 500, 500, True) != 800:
+        raise SystemExit("the saved quarter bonus was dropped")
+    if final_bonus_paid(True, True, 300, "pay", 500, 500, True) != 800:
+        raise SystemExit("the typed bonus was added twice")
+    if final_bonus_paid(False, True, 2000, "", 1000, 0, False) != 3000:
+        raise SystemExit("a normal quarter payout changed")
+    if final_bonus_paid(False, False, 0, "", 0, 400, False) != 0:
+        raise SystemExit("a bonus was paid to someone still employed")
+    if final_bonus_paid(False, False, 0, "", 0, 400, True) != 400:
+        raise SystemExit("a full-month leaver lost the typed bonus")
+    content = slip_content(pd.Series({
+        "bonus_paid": 800, "bonus_override": 500, "manual_delta": 0,
+        "basic_salary": 1000, "full_salary": 1000, "net": 1800, "mpf_employee": 0,
+    }), {"year": 2026, "month": 11})
+    labels = [item[0] for item in content["payments"]]
+    if "獎金" not in labels or "其他調整" in labels:
+        raise SystemExit(content["payments"])
+    amounts = {item[0]: item[1] for item in content["payments"]}
+    if amounts["獎金"] != 500 or amounts.get("Attendance bonus 勤工獎") != 300:
+        raise SystemExit(amounts)
+
+
 def test_chosen_last_day_ends_the_pay_window():
     from payroll.pay.payroll import _window_until
     info = {"year": 2026, "month": 11, "days": 30}
@@ -733,6 +760,7 @@ def main():
     test_breakdown_lists_rest_days_and_statutory_holidays()
     test_editing_an_issued_slip_updates_the_amount_and_does_not_add_another_pay()
     test_a_compiled_slip_stays_on_the_leaver_list()
+    test_a_typed_bonus_is_paid_once_on_the_last_slip()
     test_chosen_last_day_ends_the_pay_window()
     print("early pay checks ok")
     return 0

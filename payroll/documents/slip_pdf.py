@@ -230,9 +230,15 @@ def slip_content(row, info=None):
     if _num(row, "ot_pay") > 0.009:
         payments.append(("Overtime 加班費", _num(row, "ot_pay"), ""))
         included += _num(row, "ot_pay")
-    if _num(row, "bonus_paid") > 0.009:
-        payments.append(("Attendance bonus 勤工獎", _num(row, "bonus_paid"), ""))
-        included += _num(row, "bonus_paid")
+    paid_bonus = _num(row, "bonus_paid")
+    typed_bonus = min(_num(row, "bonus_override"), paid_bonus) if _num(row, "bonus_override") > 0.009 else 0.0
+    if typed_bonus > 0.009:
+        payments.append(("獎金", typed_bonus, ""))
+        included += typed_bonus
+    quarter_bonus = round(paid_bonus - typed_bonus, 2)
+    if quarter_bonus > 0.009:
+        payments.append(("Attendance bonus 勤工獎", quarter_bonus, ""))
+        included += quarter_bonus
     manual = _num(row, "manual_delta")
     if manual > 0.009:
         payments.append(("其他調整", manual, ""))

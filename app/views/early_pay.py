@@ -405,13 +405,14 @@ def _breakdown(row, office=False):
         lines.append(f"加班 {hours:g} 小時，寫字樓不計加班費")
     elif overtime:
         lines.append(f"+ 加班 {hours:g} 小時 {hk(overtime)}")
-    bonus = _amount(row.get("bonus_paid"))
-    if bonus:
-        lines.append(f"+ 勤工獎 {hk(bonus)}")
-    manual = _amount(row.get("manual_delta"))
-    if manual:
-        sign = "+" if manual > 0 else "−"
-        lines.append(f"{sign} 其他調整 {hk(abs(manual))}")
+    paid_bonus = _amount(row.get("bonus_paid"))
+    typed_bonus = _amount(row.get("bonus_override"))
+    if typed_bonus > paid_bonus:
+        typed_bonus = paid_bonus
+    if typed_bonus:
+        lines.append(f"+ 獎金 {hk(typed_bonus)}")
+    if paid_bonus - typed_bonus:
+        lines.append(f"+ 勤工獎 {hk(paid_bonus - typed_bonus)}")
     unpaid = _amount(row.get("unpaid_amount"))
     if unpaid:
         lines.append(f"− 無薪假及扣薪 {hk(unpaid)}")
@@ -577,10 +578,10 @@ def _adjustment_inputs(row, person, readonly, prefix):
         "健康津貼", value=_amount(row.get("final_health")), step=1.0, disabled=readonly,
         help="今次最後一筆由你填。上月金額只作提示。不計入強積金。", key=f"early-health-{prefix}",
     )
-    extra = st.number_input(
-        "其他調整", value=_amount(row.get("manual_delta")), step=1.0, disabled=readonly,
-        help="代通知金。正數是加，負數是減。未用年假已經計入薪金和強積金，不要在這裡再填一次。",
-        key=f"early-delta-{prefix}",
+    bonus_value = st.number_input(
+        "獎金", value=_amount(row.get("bonus_override")), step=1.0, min_value=0.0, disabled=readonly,
+        help="今次一併發放的獎金。計入薪金和強積金。0 是沒有。",
+        key=f"early-bonus-{prefix}",
     )
     deduct = st.number_input(
         "扣薪日數", value=_amount(row.get("salary_deduct_days")), step=0.5, min_value=0.0, disabled=readonly,
@@ -620,7 +621,8 @@ def _adjustment_inputs(row, person, readonly, prefix):
         "unpaid_days": float(unpaid),
         "unused_annual_days": float(annual),
         "annual_taken": "",
-        "manual_delta": float(extra),
+        "manual_delta": 0,
+        "bonus_override": "" if float(bonus_value) == 0 and not _amount(row.get("bonus_override")) else float(bonus_value),
         "salary_deduct_days": float(deduct),
         "salary_deduct_minutes": float(deduct_mins),
         "final_transport": float(transport_value),

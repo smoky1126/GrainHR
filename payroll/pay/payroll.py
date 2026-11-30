@@ -422,8 +422,23 @@ def _partial_note(record, window, planned=False):
         title = "本月入職"
     return (
         f"{title}：只計 {first.day}/{first.month}\u2013{last.day}/{last.month} 基本薪金"
-        f"（{counted} 天）。未用年假按日薪計入薪金。代通知金請在「其他調整」輸入。"
+        f"（{counted} 天）。未用年假按日薪計入薪金。獎金請在「獎金」輸入。"
     )
+
+
+def final_bonus_paid(leaving, payout_month, prior_total, leaver_choice, earned, typed, resigning):
+    """The bonus paid on this slip. A typed 獎金 is added once when the person is leaving."""
+    prior = float(prior_total or 0)
+    if leaving:
+        paid = prior if leaver_choice == "pay" else 0.0
+        if typed:
+            paid = round_money(paid + float(typed))
+        return paid
+    if payout_month:
+        return round_money(prior + float(earned or 0))
+    if resigning and typed:
+        return round_money(float(typed))
+    return 0.0
 
 
 def _period_text(info, window):
@@ -834,11 +849,13 @@ def _build_draft(info, facts, book):
             history = quarter_history(info, staff_id, employee_no)
         prior_total = sum(amount for _month, amount in history)
         leaver_choice = _text(adj.get("bonus_leaver"))
-        bonus_paid = 0
-        if not left and leaving:
-            bonus_paid = prior_total if leaver_choice == "pay" else 0
-        elif not left and payout_month:
-            bonus_paid = prior_total + bonus
+        typed_bonus = 0 if left else (_override(adj.bonus_override) or 0)
+        resigning = record is not None and (
+            _as_date(record.get("leave_date")) is not None or planned is not None or contract_ends
+        )
+        bonus_paid = 0 if left else final_bonus_paid(
+            leaving, payout_month, prior_total, leaver_choice, bonus, typed_bonus, resigning,
+        )
         net = net_pay(basic, other_income, ot_pay, rent, unpaid, water, mpf_ee, manual, bonus_paid, electricity) if not left else 0
         labels, closings = _annual_closing(bal, 0 if left else _picked_number(adj.annual_taken, detected["annual_days"]))
         annual_taken = 0 if left else _picked_number(adj.annual_taken, detected["annual_days"])
