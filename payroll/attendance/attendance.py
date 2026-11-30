@@ -66,6 +66,17 @@ def list_extend(books):
     return re_list
 
 
+def _clock(value):
+    """A clock time such as 18:05. A map link is not a time."""
+    match = re.fullmatch(r"(\d{1,2}):(\d{2})(?::\d{2})?", str(value).strip())
+    if not match:
+        return None
+    hour, minute = int(match.group(1)), int(match.group(2))
+    if hour > 23 or minute > 59:
+        return None
+    return datetime(2020, 1, 1, hour, minute)
+
+
 def xiaban(book):
     # 获取最晚下班时间
     list1 = []
@@ -78,12 +89,10 @@ def xiaban(book):
         for i in range(num1-1,1,-1):
             if '下班' in col_list[i]:
                 if '地點' not in col_list[i] and '位置' not in col_list[i]:
-                    if ':' in str(row[col_list[i]]):
-                        time1 = '2020/01/01 {}'.format(str(row[col_list[i]]))
-                        time1 = datetime.strptime(time1, '%Y/%m/%d %H:%M')
-                        if time1 > time11:
-                            time11 = time1
-                            str11 = row[col_list[i]]
+                    time1 = _clock(row[col_list[i]])
+                    if time1 is not None and time1 > time11:
+                        time11 = time1
+                        str11 = row[col_list[i]]
         if time11 > datetime(2001, 1, 1, 0, 0):
             str1 = str11
         list1.append(str1)
@@ -242,51 +251,40 @@ def time_verify(book, data2, shop_name, col_lists, facts=None, by_name=None):
                                     time_work = '全天缺卡'
                                 else:
                                     # 打卡记录里上班打卡和下班打卡
-                                    time31 = datetime.strptime('2020-01-01 {}'.format(list11[2]), '%Y-%m-%d %H:%M')
-                                    time32 = datetime.strptime('2020-01-01 {}'.format(list11[-2]), '%Y-%m-%d %H:%M')
-                                    hour11 = (time32 - time22).seconds // 60  # 打卡下班时间-排班下班时间
-                                    # 大于等于30分钟算加班，否则不算加班
-                                    if time32 > time22 and hour11 >= 30:
-                                        working_hours = ((time32 - time22).seconds // 1800)/2  # 计算加班时长
-                                        str_verify += '加班{}小時-'.format(working_hours)
-                                        # if 'PT' in list1[0]:
-                                        #     # 兼职员工，计算加班时长
-                                        #     working_hours = (time32 - time22).seconds // 60
-                                        # else:
-                                        #     # 正式员工，计算工作时长
-                                        #     working_hours = (time32 - time11).seconds // 60  # 当天工作时长
-                                    else:
-                                        # 工作时长为0
-                                        working_hours = 0
-                                        # if 'PT' in list1[0]:
-                                        #     # 兼职员工，计算工作时长为0
-                                        #     working_hours = 0
-                                        # else:
-                                        #     # 正式员工，工作时长就是当天的排班表
-                                        #     working_hours = (time22 - time11).seconds // 60
-
-                                    if time11 < time31:
-                                        str_verify += '遲到-'
-                                        num_late += 1
-                                        min1 = (time31-time11).seconds//60  # 遲到分鐘數
-                                        time_late += min1
-                                    if time22 > time32:
-                                        min1 = (time22 - time32).seconds // 60  # 早退分鐘數
-                                        if min1 <= 60:
-                                            num_leave += 1
-                                            str_verify += '早退-'
-                                            time_leave += min1
+                                    time31 = _clock(list11[2])
+                                    time32 = _clock(list11[-2])
+                                    if time31 is None or time32 is None:
+                                        time_work = '上班缺卡' if time31 is None else '下班缺卡'
+                                        time31 = time32 = None
+                                    if time31 is not None and time32 is not None:
+                                        hour11 = (time32 - time22).seconds // 60  # 打卡下班时间-排班下班时间
+                                        # 大于等于30分钟算加班，否则不算加班
+                                        if time32 > time22 and hour11 >= 30:
+                                            working_hours = ((time32 - time22).seconds // 1800)/2  # 计算加班时长
+                                            str_verify += '加班{}小時-'.format(working_hours)
                                         else:
-                                            str_verify += '下班缺卡'
-                                    if shop_name not in str(list11[-1]) and shop_name not in str(list11[-3]):
-                                        str_verify += '異地打卡'
-                                    # 如果有异常情况，把异常情况记录在内
-                                    if len(str_verify.strip()) > 0:
-                                        str_verify = str_verify.strip()
-                                        time_work = '{} 排班表：{}；內勤表：{}{} {}{}'.format(str_verify, time_work,
-                                                                                           list11[-3], list11[2],
-                                                                                           list11[-1], list11[-2])
-                                        time_work = time_work.replace('nan', '')
+                                            working_hours = 0
+                                        if time11 < time31:
+                                            str_verify += '遲到-'
+                                            num_late += 1
+                                            min1 = (time31-time11).seconds//60  # 遲到分鐘數
+                                            time_late += min1
+                                        if time22 > time32:
+                                            min1 = (time22 - time32).seconds // 60  # 早退分鐘數
+                                            if min1 <= 60:
+                                                num_leave += 1
+                                                str_verify += '早退-'
+                                                time_leave += min1
+                                            else:
+                                                str_verify += '下班缺卡'
+                                        if shop_name not in str(list11[-1]) and shop_name not in str(list11[-3]):
+                                            str_verify += '異地打卡'
+                                        if len(str_verify.strip()) > 0:
+                                            str_verify = str_verify.strip()
+                                            time_work = '{} 排班表：{}；內勤表：{}{} {}{}'.format(
+                                                str_verify, time_work, list11[-3], list11[2], list11[-1], list11[-2],
+                                            )
+                                            time_work = time_work.replace('nan', '')
                         else:
                             # 没有当天的打卡數据
                             time_work = '全天缺卡'

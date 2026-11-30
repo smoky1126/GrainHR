@@ -288,6 +288,18 @@ def test_worked_hours_follow_the_roster():
         raise SystemExit(day_hours("休息", 0, 0, "8:36", "17:03", "休息日有打卡"))
 
 
+def test_a_map_link_is_not_a_clock_out():
+    from payroll.attendance.attendance import xiaban
+    link = '=HYPERLINK("http://www.google.com/maps/place/22.3,114.2", "22.3, 114.2")'
+    book = pd.DataFrame([
+        {"姓名": "甲", "日期": "2026-11-30", "上班": "09:00", "下班": link, "再下班": "18:05"},
+        {"姓名": "乙", "日期": "2026-11-30", "上班": "09:00", "下班": link},
+    ])
+    found = xiaban(book)
+    if found[0] != "18:05" or found[1] != "nan":
+        raise SystemExit(found)
+
+
 def main():
     test_second_roster_shift_counts()
     test_sick_without_punch_is_leave()
@@ -304,6 +316,7 @@ def main():
     test_split_shop_uses_morning_and_afternoon()
     test_second_company_is_separate_from_the_central_kitchen()
     test_worked_hours_follow_the_roster()
+    test_a_map_link_is_not_a_clock_out()
     print("day checks ok")
     return 0
 
