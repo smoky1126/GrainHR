@@ -174,6 +174,8 @@ def step_pay(info, status, draft, readonly):
     if names:
         choice = st.segmented_control("這次出糧", names, default=names[0], key="payout-book") or names[0]
         shown = {book: label for book, label in shown.items() if label == choice}
+    from payroll.pay.early import early_keys
+    early_ids, early_numbers = early_keys(info)
     columns = st.columns(1)
     for column, (book, label) in zip(columns, shown.items()):
         with column:
@@ -214,16 +216,16 @@ def step_pay(info, status, draft, readonly):
                     from payroll.documents.autopay_csv import payments_from_draft
                     group = draft[draft["book"].astype(str).eq(book)]
                     staff = load_staff()
-                    st.caption("銀行過數 CSV 用恒生企業網上銀行的上載格式。每一行的參考是上面的交易編號。")
+                    st.caption("銀行過數 CSV 用恒生企業網上銀行的上載格式。每一行的參考是上面的交易編號。已提前出糧的人不會再列入。")
                     offer_autopay(
-                        payments_from_draft(group, staff, "net"),
+                        payments_from_draft(group, staff, "net", early_ids, early_numbers),
                         st.session_state.get(f"salref-{book}", ""),
                         f"autopay_{book}_{info['key']}_salary.csv",
                         f"autopay-salary-{book}",
                         "下載薪金過數 CSV",
                     )
                     offer_autopay(
-                        payments_from_draft(group, staff, "allowance_amount"),
+                        payments_from_draft(group, staff, "allowance_amount", early_ids, early_numbers),
                         st.session_state.get(f"allref-{book}", ""),
                         f"autopay_{book}_{info['key']}_allowance.csv",
                         f"autopay-allow-{book}",
@@ -300,8 +302,9 @@ def _pt_payout(info, readonly):
                     key=f"pt-down-{company}",
                 )
                 from payroll.documents.autopay_csv import payments_from_part_time
+                from payroll.pay.early import early_employee_nos
                 offer_autopay(
-                    payments_from_part_time(people, staff),
+                    payments_from_part_time(people, staff, early_employee_nos(info)),
                     stored,
                     f"autopay_pt_{company}_{info['key']}.csv",
                     f"autopay-pt-{company}",

@@ -72,6 +72,20 @@ def test_only_people_being_paid_are_included():
         _fail(salary)
     if len(allowance) != 1 or allowance[0]["amount"] != 200:
         _fail(allowance)
+    early = pd.DataFrame([
+        {"employee_no": "E001", "staff_id": "1-1", "pay_this": True, "net": 1000, "slip_name": "Ada", "review": ""},
+        {"employee_no": "E003", "staff_id": "1-3", "pay_this": True, "net": 800, "slip_name": "Co", "review": "已提前出糧，月結不再發放。"},
+    ])
+    staff_early = pd.DataFrame([
+        {"employee_no": "E001", "name_en": "Ada Chan", "bank_name": "匯豐銀行", "bank_account": "111"},
+        {"employee_no": "E003", "name_en": "Co", "bank_name": "匯豐銀行", "bank_account": "222"},
+    ])
+    kept = payments_from_draft(early, staff_early, "net", skip_numbers={"E003"})
+    if [row["name"] for row in kept] != ["Ada Chan"]:
+        _fail(kept)
+    noted = payments_from_draft(early, staff_early, "net")
+    if [row["name"] for row in noted] != ["Ada Chan"]:
+        _fail(noted)
 
 
 if __name__ == "__main__":

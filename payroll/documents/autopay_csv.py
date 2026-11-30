@@ -131,14 +131,27 @@ def _person_bank(person):
     return _text(person.get("bank_name")), _text(person.get("bank_account"))
 
 
-def payments_from_draft(draft, staff, amount_key="net"):
-    """Salary or allowance rows for people this draft is paying."""
+def _already_paid_early(row, skip_ids, skip_numbers):
+    if _text(row.get("employee_no")) in skip_numbers or _text(row.get("staff_id")) in skip_ids:
+        return True
+    return "已提前出糧" in _text(row.get("review"))
+
+
+def payments_from_draft(draft, staff, amount_key="net", skip_ids=(), skip_numbers=()):
+    """Salary or allowance rows for people this draft is paying.
+
+    Someone already marked 已提前出糧 is left out of the month-end file.
+    """
     if draft is None or not len(draft):
         return []
+    paid_ids = {_text(item) for item in skip_ids if _text(item)}
+    paid_numbers = {_text(item) for item in skip_numbers if _text(item)}
     people = _staff_by_number(staff)
     payments = []
     for _, row in draft.iterrows():
         if "pay_this" in draft.columns and not _paying(row.get("pay_this")):
+            continue
+        if _already_paid_early(row, paid_ids, paid_numbers):
             continue
         amount = _amount(row.get(amount_key))
         if amount <= 0:
@@ -153,11 +166,14 @@ def payments_from_draft(draft, staff, amount_key="net"):
     return payments
 
 
-def payments_from_part_time(rows, staff):
+def payments_from_part_time(rows, staff, skip_numbers=()):
     people = _staff_by_number(staff)
+    paid_numbers = {_text(item) for item in skip_numbers if _text(item)}
     payments = []
     for row in rows:
         if not _paying(row.get("pay_this")):
+            continue
+        if _text(row.get("employee_no")) in paid_numbers:
             continue
         amount = _amount(row.get("transfer"))
         if amount <= 0:
