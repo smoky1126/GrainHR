@@ -41,8 +41,58 @@ def _put(doc, anchor, text):
     set_paragraph_text(_paragraph(doc, anchor), text)
 
 
-def _put_days(doc, anchor, number):
-    if not anchor or number == "" or number is None:
+def rest_taken_blank(row):
+    """No rest day was taken, so the slip leaves that number empty."""
+    try:
+        value = row.get("taken_rest")
+    except (AttributeError, TypeError):
+        value = None
+    try:
+        taken = float(value or 0)
+    except (TypeError, ValueError):
+        taken = 0.0
+    if taken != taken:
+        taken = 0.0
+    dates = _text(row.get("taken_dates") if hasattr(row, "get") else "")
+    if dates.lower() == "nan":
+        dates = ""
+    return taken == 0 and not dates.strip()
+
+
+def blank_rest_note(draft):
+    """Names to show when a slip is made and the rest-day line is left blank."""
+    if draft is None or not len(getattr(draft, "index", [])):
+        return ""
+    if "taken_rest" not in getattr(draft, "columns", []):
+        return ""
+    rows = draft[draft["pay_this"].astype(bool)] if "pay_this" in draft.columns else draft
+    names = []
+    for _, row in rows.iterrows():
+        if not rest_taken_blank(row):
+            continue
+        name = _text(row.get("slip_name")) or _text(row.get("employee_no"))
+        if name and name.lower() != "nan":
+            names.append(name)
+    if not names:
+        return ""
+    shown = "、".join(names[:12])
+    more = f" 等 {len(names)} 人" if len(names) > 12 else ""
+    return f"沒有放假，糧單上的「已放假」留空：{shown}{more}。"
+
+
+def _put_days(doc, anchor, number, blank_zero=False):
+    if not anchor:
+        return
+    if number == "" or number is None or (isinstance(number, float) and math.isnan(number)):
+        if blank_zero:
+            _put(doc, anchor, "")
+        return
+    try:
+        amount = float(number)
+    except (TypeError, ValueError):
+        amount = None
+    if blank_zero and (amount is None or amount == 0):
+        _put(doc, anchor, "")
         return
     _put(doc, anchor, f"{_days(number)} Day(s)")
 
@@ -442,7 +492,7 @@ def fill_document(info, draft):
             _put_money(document, anchors.get("other_income"), extra)
         _put_days(document, anchors.get("opening_rest"), row.opening_rest)
         _put_days(document, anchors.get("rest_entitlement"), row.rest_entitlement)
-        _put_days(document, anchors.get("taken_rest"), row.taken_rest)
+        _put_days(document, anchors.get("taken_rest"), row.taken_rest, blank_zero=True)
         _put_days(document, anchors.get("unused_rest"), row.unused_rest)
         _put_days(document, anchors.get("statutory"), row.statutory_days)
         _put_days(document, anchors.get("sick"), row.sick_days)

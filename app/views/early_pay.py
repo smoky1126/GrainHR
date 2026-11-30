@@ -952,6 +952,9 @@ def _plan_editor(info, person, last_day, readonly):
 def _slip_then_issue(info, person, row, reason, readonly, key, last_iso):
     """One action: download the slip, and that records the early pay."""
     st.caption("核對上面的計算和調整，然後按「產生並下載糧單」。下載即提前出糧，月結不會再發一次。")
+    from payroll.documents.slips import rest_taken_blank
+    if rest_taken_blank(row):
+        st.info("沒有放假，糧單上的「已放假」留空。")
     picked = st.date_input(
         "出糧日期",
         value=date.today(),

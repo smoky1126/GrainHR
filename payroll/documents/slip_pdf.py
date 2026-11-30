@@ -300,7 +300,7 @@ def slip_content(row, info=None):
         "rest_taken": _dates_for_month(
             _text(row, "taken_dates") or _text(row, "rest_dates") or _text(row, "roster_rest_dates"),
             info.get("month"),
-        ) or "無",
+        ),
         "rest_month": _days(_num(row, "rest_entitlement")),
         "opening_rest": _days(_num(row, "opening_rest")),
         "holiday_title": "公眾假期 Public holiday" if _text(row, "book") == "admin" else "法定假期 Statutory holiday",
@@ -492,7 +492,7 @@ def _draw(pdf, content):
     pdf.set_font("slip", size=8)
     for line in (
         f"上月剩餘例假 Last month rest day: {content.get('opening_rest') or '0'} Day(s)",
-        f"已放假 Rest day taken: {content.get('rest_taken') or '無'}",
+        f"已放假 Rest day taken: {content.get('rest_taken') or ''}",
         f"本月例假 Rest day: {content.get('rest_month') or '0'} Day(s)",
         f"{content.get('holiday_title') or '法定假期 Statutory holiday'}: {content.get('holiday_dates') or '無'}",
     ):

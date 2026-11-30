@@ -48,6 +48,7 @@ def _prepare_pay_keys(info, present):
 @st.dialog("製作全部糧單")
 def _confirm_make_all(month_key, books, pay_text):
     st.write(f"將製作 {len(books)} 份糧單。出糧日期是 {pay_text}。")
+    _rest_blank_notice(parse_month(month_key))
     if not st.button("確定製作", type="primary"):
         return
     info = parse_month(month_key)
@@ -76,6 +77,7 @@ def _confirm_make_all(month_key, books, pay_text):
 @st.dialog("製作這份糧單")
 def _confirm_make_one(month_key, book, label, pay_text, present):
     st.write(f"將製作{label}糧單。已有的糧單會被覆蓋。出糧日期是 {pay_text}。")
+    _rest_blank_notice(parse_month(month_key), book)
     if not st.button("確定製作", type="primary", key=f"yes-slip-{book}"):
         return
     info = parse_month(month_key)
@@ -104,6 +106,7 @@ def _confirm_make_one(month_key, book, label, pay_text, present):
 @st.dialog("製作個人糧單")
 def _confirm_person(month_key, book, staff_id, name):
     st.write(f"將製作 {name} 的糧單。已有的個人糧單會被覆蓋。")
+    _rest_blank_notice(parse_month(month_key), book, staff_id)
     if not st.button("確定製作", type="primary", key="yes-person"):
         return
     info = parse_month(month_key)
@@ -125,6 +128,22 @@ def _confirm_person(month_key, book, staff_id, name):
         "下載這份糧單", path.read_bytes(), file_name=path.name,
         mime="application/pdf" if path.suffix.lower() == ".pdf" else None, key="one-slip",
     )
+
+def _rest_blank_notice(info, book=None, staff_id=None):
+    """Say so when a slip will leave 已放假 empty because nobody took a rest day."""
+    from payroll.documents.slips import blank_rest_note
+    draft = _drafts(info)
+    if draft is None or not len(draft):
+        return
+    shown = draft
+    if book and "book" in shown.columns:
+        shown = shown[shown["book"].astype(str).eq(book)]
+    if staff_id and "staff_id" in shown.columns:
+        shown = shown[shown["staff_id"].astype(str).eq(str(staff_id))]
+    note = blank_rest_note(shown)
+    if note:
+        st.info(note)
+
 
 def offer_autopay(payments, reference, file_name, key, label):
     """One Hang Seng upload. People without a usable account are named and left out."""

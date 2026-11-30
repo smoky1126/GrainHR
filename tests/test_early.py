@@ -496,6 +496,18 @@ def test_breakdown_lists_rest_days_and_statutory_holidays():
         raise SystemExit(content["rest_taken"])
     if content["opening_rest"] != "2":
         raise SystemExit(content["opening_rest"])
+    empty = slip_content(pd.Series({"book": "bg", "basic_salary": 1, "net": 1, "taken_rest": 0}), {"year": 2026, "month": 11})
+    if empty["rest_taken"] != "":
+        raise SystemExit(empty["rest_taken"])
+    from payroll.documents.slips import blank_rest_note, rest_taken_blank
+    if not rest_taken_blank(pd.Series({"taken_rest": 0, "taken_dates": ""})):
+        raise SystemExit("a zero rest day was not left blank")
+    note = blank_rest_note(pd.DataFrame([
+        {"pay_this": True, "taken_rest": 0, "taken_dates": "", "slip_name": "甲"},
+        {"pay_this": True, "taken_rest": 2, "taken_dates": "2/11", "slip_name": "乙"},
+    ]))
+    if note != "沒有放假，糧單上的「已放假」留空：甲。":
+        raise SystemExit(note)
     if content["holiday_dates"] != "無":
         raise SystemExit(content["holiday_dates"])
     december = slip_content(
