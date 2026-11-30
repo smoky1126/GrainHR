@@ -97,6 +97,17 @@ def issued_people(info):
     return found
 
 
+def visible_to(people, role):
+    """Office pay stays off an HR list, including a slip that was already issued."""
+    from payroll.core.access import can_see_pay
+    return [person for person in people if can_see_pay(person.get("book"), role)]
+
+
+def _viewer_role():
+    from payroll.core.settings import actor, role_for
+    return role_for(actor())
+
+
 def early_cards(info):
     """Resignation cards, plus anyone whose early slip was already compiled."""
     people = month_leavers(info)
@@ -105,7 +116,7 @@ def early_cards(info):
         if person["employee_no"] not in seen:
             people.append(person)
             seen.add(person["employee_no"])
-    return people
+    return visible_to(people, _viewer_role())
 
 
 def include_in_month_pay(on_payroll, staff_id, employee_no, paid_ids, paid_numbers):
@@ -235,11 +246,15 @@ def open_people(info):
     from payroll.core.settings import no_monthly_pay
     staff = load_staff()
     outside_monthly = no_monthly_pay()
+    role = _viewer_role()
     resigned = {person["employee_no"] for person in month_leavers(info)}
     paid = early_employee_nos(info)
     found = []
     seen = set()
+    from payroll.core.access import can_see_pay
     for book in allowed_books(("bg", "md", "admin")):
+        if not can_see_pay(book, role):
+            continue
         table = read_table(pay_table_path(book))
         if table is None or "employee_no" not in getattr(table, "columns", []):
             continue
@@ -424,7 +439,11 @@ def month_leavers(info):
     staff = load_staff()
     found = []
     seen = set()
+    from payroll.core.access import can_see_pay
+    role = _viewer_role()
     for book in allowed_books(("bg", "md", "admin")):
+        if not can_see_pay(book, role):
+            continue
         table = read_table(pay_table_path(book))
         if table is None or "employee_no" not in getattr(table, "columns", []):
             continue

@@ -126,8 +126,9 @@ def page_overview():
         ("未批准", f"{waiting_all} 人", "審核後才能出糧", "block" if waiting_all else "ok"),
         ("糧單", f"{made} / {len(shown_books)}", "已製作的檔案", "ok" if made == len(shown_books) else "todo"),
     )
-    with st.container(horizontal=True):
-        for label, value, note, tone in cards:
+    columns = st.columns(4)
+    for column, (label, value, note, tone) in zip(columns, cards):
+        with column:
             kpi(label, value, note, tone)
     st.write("")
     cost_rows = []

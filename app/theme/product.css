@@ -54,7 +54,8 @@ div[data-testid="stMetric"], .pay-kpi, .gh-card {
 .pay-kpi-info, .pay-kpi-ot { border-top-color: var(--info); }
 .pay-kpi-muted { border-top-color: var(--ink-300); }
 .pay-kpi-label { color: var(--ink-500); font-size: 13px; }
-.pay-kpi-value { font-size: clamp(16px, 22cqi, 32px); line-height: 1.2; font-weight: 700; color: var(--ink-900); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.pay-kpi-value { font-size: clamp(16px, 22cqi, 32px); line-height: 1.2; font-weight: 700; color: var(--ink-900); font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+[data-testid="stColumn"] .pay-kpi { height: 100%; box-sizing: border-box; }
 .pay-kpi-note { color: var(--ink-500); font-size: 13px; }
 
 .gh-kpi-face .pay-kpi-label,

@@ -155,6 +155,16 @@ def test_a_salary_change_records_who_did_it():
         _fail(found.to_dict("records"))
 
 
+def test_hr_cannot_see_an_office_early_payment():
+    from payroll.pay.early import visible_to
+    people = [{"book": "bg", "name": "甲"}, {"book": "admin", "name": "乙"}, {"book": "md", "name": "丙"}]
+    shown = [person["book"] for person in visible_to(people, "hr")]
+    if shown != ["bg", "md"]:
+        _fail(shown)
+    if len(visible_to(people, "admin")) != 3:
+        _fail("an admin lost the office payment")
+
+
 if __name__ == "__main__":
     test_zip_keeps_out_files_that_were_not_listed()
     test_the_server_will_not_make_office_slips_for_hr()
@@ -164,4 +174,5 @@ if __name__ == "__main__":
     test_server_unknown_user_is_not_an_admin()
     test_a_staff_backup_outside_the_folder_is_refused()
     test_a_salary_change_records_who_did_it()
+    test_hr_cannot_see_an_office_early_payment()
     print("security ok")
