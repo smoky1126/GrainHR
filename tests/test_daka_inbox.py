@@ -125,9 +125,25 @@ def test_old_exports_are_skipped():
         os.environ.pop("PAYROLL_HOME", None)
 
 
+def test_a_long_daka_note_does_not_stop_the_inbox():
+    home = scratch_dir("daka-long")
+    os.environ["PAYROLL_HOME"] = str(home)
+    try:
+        inbox = home / "daka_inbox"
+        inbox.mkdir()
+        _csv(inbox, "long.csv", '甲,2026-11-03,09:00,North,18:00,"' + ("x" * 200000) + '",,,,\n')
+        file_inbox(inbox)
+        text = parse_month("2026-11")["daka"].read_text(encoding="utf-8-sig")
+        if "2026-11-03" not in text:
+            raise SystemExit("a long punch note stopped the inbox")
+    finally:
+        os.environ.pop("PAYROLL_HOME", None)
+
+
 if __name__ == "__main__":
     test_split_merge_and_paid_month()
     test_old_exports_are_skipped()
     test_pull_failure_does_not_raise()
     test_export_now_offline_keeps_shared_status()
+    test_a_long_daka_note_does_not_stop_the_inbox()
     print("daka inbox ok")

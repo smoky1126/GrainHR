@@ -79,6 +79,11 @@ def _rows(path):
     text = _decode(path)
     lines = text.splitlines()
     raw_header = lines[0] if lines else ""
+    # A punch file can hold a long note, or be read while it is still being saved.
+    try:
+        csv.field_size_limit(10 * 1024 * 1024)
+    except OverflowError:
+        csv.field_size_limit(2**20)
     table = list(csv.reader(io.StringIO(text)))
     if not table:
         return raw_header, [], []
@@ -227,7 +232,7 @@ def file_inbox(folder=None):
     for path in sorted(folder.glob("*.csv")):
         try:
             _raw, header, rows = _rows(path)
-        except OSError:
+        except (OSError, csv.Error):
             skipped.append(path.name)
             continue
         if "姓名" not in header or "日期" not in header:
@@ -252,7 +257,11 @@ def file_inbox(folder=None):
             by_month.setdefault((year, month), []).append(row)
         for (year, month), month_rows in by_month.items():
             info = parse_month(f"{year}-{month:02d}")
-            _merge(info["daka"], _raw, header, month_rows)
+            try:
+                _merge(info["daka"], _raw, header, month_rows)
+            except (OSError, csv.Error):
+                skipped.append(f"{year}-{month:02d}")
+                continue
             label = f"{year}-{month:02d}"
             if label not in updated:
                 updated.append(label)

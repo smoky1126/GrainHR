@@ -1,3 +1,4 @@
+import csv
 import html
 import os
 from pathlib import Path
@@ -236,7 +237,7 @@ def _pull_daka(force=False):
             return message
         file_inbox()
         return ""
-    except OSError:
+    except (OSError, csv.Error):
         return "有一份 DAKA 檔案暫時讀不到，其他資料照常顯示。"
 
 @st.fragment(run_every="2m")
