@@ -101,15 +101,11 @@ def _month_progress(info):
         rosters_ready = False
     except Exception:
         rosters_ready = False
-    facts = info["system"] / "daily_facts.xlsx"
-    if facts.exists():
-        try:
-            names_ready = not unlinked_roster_names(info)
-        except SystemExit:
-            names_ready = False
-        except Exception:
-            names_ready = False
-    else:
+    try:
+        names_ready = _names_ready(info)
+    except SystemExit:
+        names_ready = False
+    except Exception:
         names_ready = False
     slips = [book_info(info, book)["slip_output"].exists() for book in ("bg", "md", "admin")]
     return [
@@ -120,6 +116,44 @@ def _month_progress(info):
         ("糧單已計算", (info["folder"] / "payroll_draft.xlsx").exists()),
         ("糧單已製作", all(slips)),
     ]
+
+
+def _names_ready(info):
+    """True when every roster and DAKA spelling is already linked to a person.
+
+    A spelling saved last month counts. A new month does not start the list again.
+    """
+    from payroll.attendance.daka import daka_names, load_daka
+    from payroll.attendance.lateness import link_groups
+    from payroll.attendance.matching import unmatched_names
+    from payroll.core.excel_io import read_excel
+    from payroll.staff.staff import load_staff, pay_table_path
+
+    roster = []
+    days = info["system"] / "days.xlsx"
+    if days.exists():
+        frame = read_excel(days)
+        if frame is not None and "Name" in getattr(frame, "columns", []):
+            roster = sorted({_text(name) for name in frame["Name"] if _text(name)})
+    punches = load_daka(info["daka"]) if info["daka"].exists() else {}
+    seen = {_text(name) for name in daka_names(punches) if _text(name)}
+    if not roster and not seen:
+        return False
+    try:
+        staff = load_staff()
+    except SystemExit:
+        staff = None
+    part = []
+    if staff is not None and "part_time" in getattr(staff, "columns", []):
+        part = staff[staff["part_time"].fillna(False).astype(bool)].to_dict("records")
+    tables = []
+    for book in ("bg", "md", "admin"):
+        path = pay_table_path(book)
+        if path.exists():
+            tables.append(read_excel(path))
+    links = link_groups(sorted(set(roster) | seen), staff, tables, part)
+    roster_left, daka_left = unmatched_names(roster, seen, links)
+    return not roster_left and not daka_left
 
 
 def mark_late_checked(info):

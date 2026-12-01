@@ -13,6 +13,10 @@ def page_leave():
     show_logo()
     info, _readonly, _draft, staff, _table = _context(payroll=False)
     page_header("假期", _month_label(info["key"]), "年假和休假餘額。這頁只供查看。")
+    from payroll.staff.carry import carry_note
+    note = carry_note(info)
+    if note:
+        st.caption(note)
     try:
         rows = staff_directory(info, staff)
     except SystemExit as error:

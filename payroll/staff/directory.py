@@ -1,18 +1,15 @@
 """A read-only staff master: employment, pay, leave, and the staff-file record.
 
 Salary comes from the pay tables. Annual leave still to take, and unused rest,
-come from the month's closing balance, or the opening balance when the slips
-are not made yet. Annual leave already taken this year comes from the Staff
-Holiday Record in the accounting folder.
+are carried forward from the last salary. Annual leave already taken this year
+comes from the Staff Holiday Record in the accounting folder.
 """
 
 import calendar
-import re
 from datetime import date, timedelta
 
 import pandas as pd
 
-from payroll.core.config import book_info, home, opening_balance_path
 from payroll.core.labels import BOOKS
 from payroll.core.settings import groups as group_rows
 from payroll.staff.leave_record import annual_leave_taken
@@ -39,42 +36,8 @@ def _date_text(value):
     return f"{found.year}-{found.month:02d}-{found.day:02d}"
 
 
-def _balance_path(info, book):
-    suffix = "" if book == "bg" else f"_{book}"
-    key = str(info["key"]).replace("-", "_")
-    close = home() / "data" / "balances" / f"{key}_close{suffix}.xlsx"
-    if close.exists():
-        return close
-    return opening_balance_path(book_info(info, book))
-
-
 def _blank_pay():
     return {"salary": None, "book": "", "book_key": "", "annual": None, "annual_detail": "", "rest": None}
-
-
-def _short_leave_label(label):
-    text = _text(label).rstrip(":：").strip()
-    if not text:
-        return ""
-    if "合約" in text:
-        return re.sub(r"未使用年假", "", text).strip()
-    year = re.search(r"20\d{2}", text)
-    return year.group(0) if year else text
-
-
-def _annual(row):
-    parts = []
-    total = None
-    for index in (1, 2):
-        days = _optional_number(row.get(f"al_{index}_opening"))
-        label = _short_leave_label(row.get(f"al_{index}_label"))
-        if days is None and not label:
-            continue
-        if days is not None:
-            total = days if total is None else total + days
-        shown = "" if days is None else f"{days:g}"
-        parts.append(f"{label} {shown}".strip() if label else shown)
-    return total, "、".join(part for part in parts if part)
 
 
 def _pay_and_leave(info):
@@ -85,28 +48,25 @@ def _pay_and_leave(info):
         if not path.exists():
             continue
         table = pd.read_excel(path, engine="openpyxl")
-        numbers = {}
         for _, row in table.iterrows():
             number = _text(row.get("employee_no"))
             if not number or number.lower() == "nan" or number in found:
                 continue
-            numbers[_text(row.get("staff_id"))] = number
             found[number] = _blank_pay()
             found[number]["salary"] = _optional_number(row.get("basic_salary"))
             found[number]["book"] = label
             found[number]["book_key"] = book
-        balance_path = _balance_path(info, book)
-        if balance_path is None or not balance_path.exists():
+    from payroll.staff.carry import carried_leave
+    try:
+        carried = carried_leave(info)
+    except SystemExit:
+        carried = {}
+    for number, item in carried.items():
+        if number not in found:
             continue
-        frame = pd.read_excel(balance_path, engine="openpyxl")
-        for _, row in frame.iterrows():
-            number = numbers.get(_text(row.get("staff_id")))
-            if not number:
-                continue
-            annual, detail = _annual(row)
-            found[number]["annual"] = annual
-            found[number]["annual_detail"] = detail
-            found[number]["rest"] = _optional_number(row.get("opening_rest"))
+        found[number]["annual"] = item.get("annual")
+        found[number]["annual_detail"] = item.get("annual_detail", "")
+        found[number]["rest"] = item.get("rest")
     return found
 
 

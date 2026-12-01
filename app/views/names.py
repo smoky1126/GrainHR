@@ -131,7 +131,7 @@ def _ignored(roster_names, daka_names, roster_shops, daka_places, readonly):
 def page_names():
     info, readonly, _draft, staff, _table = _context(payroll=False)
     page_header("名字配對", _month_label(info["key"]), purpose="把更表或打卡上的名字對到一位員工。")
-    st.caption("更表或 DAKA 上的寫法對不上員工檔時，在這裡記成同一個人。本月離職的同事也可以選。別名存在公司設定，下次計算會用。")
+    st.caption("更表或 DAKA 上的寫法對不上員工檔時，在這裡記成同一個人。已經配對的寫法會沿用，不用每月再配。")
     days = _days(info)
     roster_names = _roster_names(days)
     punches = load_daka(info["daka"]) if info["daka"].exists() else {}
@@ -140,8 +140,9 @@ def page_names():
         part_time = staff[staff["part_time"].fillna(False).astype(bool)].to_dict("records")
     else:
         part_time = []
-    links = link_groups(roster_names, staff, _tables(), part_time)
     seen_daka = daka_names(punches)
+    spellings = sorted(set(roster_names) | {_text(name) for name in seen_daka if _text(name)})
+    links = link_groups(spellings, staff, _tables(), part_time)
     if not roster_names and not seen_daka:
         st.info("這個月還沒有更表或 DAKA，所以沒有名字要配對。")
         return

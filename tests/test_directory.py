@@ -178,8 +178,45 @@ def test_eight_groups_and_one_service_text():
         os.environ.pop("PAYROLL_HOME", None)
 
 
+def test_leave_carries_from_the_last_salary_through_later_months():
+    home = scratch_dir("carry-leave")
+    os.environ["PAYROLL_HOME"] = str(home)
+    try:
+        from payroll.staff.carry import _CACHE, carry_note, carried_leave
+        _CACHE.clear()
+        (home / "data" / "balances").mkdir(parents=True)
+        pd.DataFrame([{
+            "employee_no": "B010", "staff_id": "243-9", "roster_name": "甲",
+            "basic_salary": 10000, "rest_days_month": 4,
+        }]).to_excel(home / "data" / "pay_table.xlsx", index=False)
+        pd.DataFrame([{
+            "staff_id": "243-9", "opening_rest": 2,
+            "al_1_label": "2025", "al_1_opening": 3,
+            "al_2_label": "2026", "al_2_opening": 4,
+        }]).to_excel(home / "data" / "balances" / "2026_10_close.xlsx", index=False)
+        november = parse_month("2026-11")
+        november["system"].mkdir(parents=True, exist_ok=True)
+        pd.DataFrame([
+            {"Name": "甲", "Leave kind": "rest", "Status": "休假"},
+            {"Name": "甲", "Leave kind": "annual", "Status": "年假"},
+        ]).to_excel(november["system"] / "days.xlsx", index=False)
+        info = parse_month("2026-12")
+        leave = carried_leave(info)
+        person = leave["B010"]
+        if person["rest"] != 5 or person["annual"] != 6:
+            raise SystemExit(f"carried leave {person}")
+        if "2025 3" not in person["annual_detail"] or "2026 3" not in person["annual_detail"]:
+            raise SystemExit(f"annual detail {person['annual_detail']}")
+        note = carry_note(info)
+        if "2026年10月" not in note or "2026年11月" not in note:
+            raise SystemExit(f"note {note}")
+    finally:
+        os.environ.pop("PAYROLL_HOME", None)
+
+
 if __name__ == "__main__":
     test_directory_lists_leavers_and_joins_pay()
+    test_leave_carries_from_the_last_salary_through_later_months()
     test_annual_leave_taken_from_holiday_record()
     test_annual_entitlement_steps()
     test_eight_groups_and_one_service_text()
