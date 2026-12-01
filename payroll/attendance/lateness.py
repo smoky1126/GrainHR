@@ -93,6 +93,43 @@ def _tables(pay_tables):
     return list(pay_tables)
 
 
+def department_choices(locations):
+    """全部, then every retail site, then every production site, then the rest.
+
+    A building with a shop and a workshop stays as two departments.
+    """
+    retail, production, other = [], [], []
+    for label, code in locations:
+        label = str(label or "").strip()
+        code = str(code or "").strip()
+        if not label:
+            continue
+        if "Retail" in code or "零售" in label:
+            retail.append((label, code))
+        elif "Bread" in code or "生產" in label:
+            production.append((label, code))
+        else:
+            other.append((label, code))
+    return (("全部", ""), *retail, *production, *other)
+
+
+def rows_in_department(days, code):
+    """Rows rostered at one retail or production site. An empty code keeps every row."""
+    code = str(code or "").strip()
+    if not code or days is None or not len(days):
+        return days
+    parts = []
+    for column in ("Chosen shop", "Rosters"):
+        if column in days.columns:
+            parts.append(days[column].fillna("").astype(str))
+    if not parts:
+        return days.iloc[0:0]
+    text = parts[0]
+    for part in parts[1:]:
+        text = text.str.cat(part, sep=" ")
+    return days[text.str.contains(code, regex=False)]
+
+
 def shops_by_name(days):
     """Chosen shop for each roster name, in the order the rows appear."""
     found = {}

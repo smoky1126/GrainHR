@@ -13,15 +13,15 @@ from app.components.tables import style_days as _day_style
 from app.context import DEMO, _context, _daka_chip, _month_label, _pull_daka, _text, refresh_rosters
 from app.state import roster_report, step_status
 from app.views.overview import _mark
-from payroll.attendance.lateness import add_punch_counts, late_summary, link_groups, shops_by_name
+from payroll.attendance.lateness import (
+    add_punch_counts, department_choices, late_summary, link_groups, rows_in_department, shops_by_name,
+)
 from payroll.core.config import parse_month
 from payroll.core.money import LATE_GRACE_MINUTES
-from payroll.core.settings import shops as shop_rows
+from payroll.core.settings import locations as location_rows
 from payroll.pay.run import run_check
 from payroll.staff.directory import GROUPS
 from payroll.staff.staff import pay_table_path
-
-_SHOPS = shop_rows()
 _LATE_LABELS = {
     "group_label": "組別",
     "employee_no": "員工編號",
@@ -106,25 +106,6 @@ def _days_for(info, roster_name):
     if frame is None or "Name" not in frame.columns:
         return None
     return frame[frame["Name"].astype(str) == roster_name]
-
-
-def _row_shop(row, code):
-    from payroll.core.settings import code_for_shop, shares_site
-
-    roster = " ".join(str(row.get(column) or "") for column in ("Chosen shop", "Rosters"))
-    places = " ".join(
-        str(row.get(column) or "")
-        for column in ("DAKA in place", "DAKA out place", "DAKA place")
-    )
-    blob = f"{roster} {places}"
-    if not code:
-        return False
-    row_code = code_for_shop(blob)
-    if row_code == code:
-        return True
-    if shares_site(code, row_code):
-        return False
-    return code in blob
 
 
 def _month_starts(start, end):
@@ -363,18 +344,18 @@ def _daily_record(info, status, staff, readonly):
     if "Name" not in days.columns or not len(days):
         _empty("沒有出勤紀錄", "這段日期還沒有打卡，或 DAKA 還沒有同步。")
         return
-    names = ["全部", *sorted({_text(name) for name in days["Name"] if _text(name)})]
-    shop_labels = [label for label, _code in _SHOPS]
+    places = department_choices(location_rows())
+    place_labels = [label for label, _code in places]
     with st.container(border=True):
         picked_filters = st.columns(2)
+        _choose("attendance-dept", place_labels, place_labels[0])
+        dept_label = picked_filters[0].selectbox("部門", place_labels, key="attendance-dept")
+        dept_code = dict(places)[dept_label]
+        in_dept = rows_in_department(days, dept_code)
+        names = ["全部", *sorted({_text(name) for name in in_dept["Name"] if _text(name)})]
         _choose("attendance-person", names, "全部")
-        _choose("attendance-shop", shop_labels, shop_labels[0])
-        chosen = picked_filters[0].selectbox("員工", names, key="attendance-person")
-        shop_label = picked_filters[1].selectbox("店鋪", shop_labels, key="attendance-shop")
-    shop_code = dict(_SHOPS)[shop_label]
-    shown = days if chosen == "全部" else days[days["Name"].astype(str) == chosen]
-    if shop_code:
-        shown = shown[shown.apply(lambda row: _row_shop(row, shop_code), axis=1)]
+        chosen = picked_filters[1].selectbox("員工", names, key="attendance-person")
+    shown = in_dept if chosen == "全部" else in_dept[in_dept["Name"].astype(str) == chosen]
     late, late_over, early, missing, absent = _day_counts(shown)
     if late_over:
         late_tone = "block"
@@ -390,9 +371,9 @@ def _daily_record(info, status, staff, readonly):
     ])
     legend()
     if not len(shown):
-        _empty("沒有符合的出勤", "試下改日期、員工或店鋪。")
+        _empty("沒有符合的出勤", "試下改日期、部門或員工。")
         return
-    if whole and not shop_code and chosen == "全部":
+    if whole and not dept_code and chosen == "全部":
         st.caption(f"整月全部員工，共 {len(shown)} 行。")
     _day_table(_page_rows(_with_hours(shown), "attendance-page"))
 

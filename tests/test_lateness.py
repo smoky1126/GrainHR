@@ -8,7 +8,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import pandas as pd
 
 from payroll.attendance.days import merge_days
-from payroll.attendance.lateness import late_summary, link_groups, shops_by_name
+from payroll.attendance.lateness import (
+    department_choices, late_summary, link_groups, rows_in_department, shops_by_name,
+)
 from payroll.core.money import LATE_GRACE_MINUTES
 from payroll.staff.directory import GROUP_LABEL
 
@@ -307,7 +309,31 @@ def test_october_totals_match_the_attendance_check():
     print(f"october lateness matches for {len(summaries)} people, {len(shown)} of them late")
 
 
+def test_departments_split_retail_and_production():
+    choices = department_choices([
+        ("甲生產", "S1_Bread"),
+        ("甲零售", "S1_Retail"),
+        ("乙生產", "S2_Bread"),
+        ("寫字樓", "OF"),
+    ])
+    labels = [label for label, _code in choices]
+    if labels != ["全部", "甲零售", "甲生產", "乙生產", "寫字樓"]:
+        raise SystemExit(f"retail should come before production: {labels}")
+    days = _days([
+        {"Name": "甲", "Chosen shop": "S1_Retail", "Rosters": ""},
+        {"Name": "乙", "Chosen shop": "S1_Bread", "Rosters": ""},
+        {"Name": "丙", "Chosen shop": "S1_Bread、S2_Bread", "Rosters": ""},
+    ])
+    retail = set(rows_in_department(days, "S1_Retail")["Name"])
+    production = set(rows_in_department(days, "S1_Bread")["Name"])
+    if retail != {"甲"} or production != {"乙", "丙"}:
+        raise SystemExit(f"a shop and a workshop should not share rows: {retail} {production}")
+    if set(rows_in_department(days, "")["Name"]) != {"甲", "乙", "丙"}:
+        raise SystemExit("an empty department should keep every row")
+
+
 if __name__ == "__main__":
+    test_departments_split_retail_and_production()
     test_grace_rule_and_dates()
     test_two_shifts_and_missing_daka_use_the_scored_row()
     test_linking_order()
