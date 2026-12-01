@@ -14,7 +14,10 @@ def page_leave():
     info, _readonly, _draft, staff, _table = _context(payroll=False)
     page_header("假期", _month_label(info["key"]), "年假和休假餘額。這頁只供查看。")
     from payroll.staff.carry import carry_note
+    from payroll.staff.rest_month import known_rest
+    rests = known_rest(info)
     note = carry_note(info)
+    st.caption("休假是這個月更表已經寫上的休假日。還沒排的日子不算。")
     if note:
         st.caption(note)
     try:
@@ -38,7 +41,7 @@ def page_leave():
             "員工編號": row.get("employee_no", ""),
             "姓名": row.get("name", ""),
             "年假": row.get("annual", ""),
-            "休假": row.get("rest", ""),
+            "休假": rests.get(row.get("employee_no"), ""),
             "年資": row.get("service", ""),
         }
         for row in rows

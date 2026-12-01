@@ -147,7 +147,7 @@ def _note(sources, rolled, early_months):
         seen.add(key)
         months.append(f"{item.year}年{item.month}月")
     if months:
-        text += f"未出糧的{'、'.join(months)}已扣已放的假，並加上該月例假。"
+        text += f"未出糧的{'、'.join(months)}已扣已放的年假。"
     if early_months:
         text += "提前出糧的同事用該張糧單的結餘。"
     return text

@@ -14,6 +14,7 @@ from payroll.core.config import parse_month, scratch_dir
 from openpyxl import Workbook
 
 from payroll.staff.directory import GROUPS, annual_entitlement, staff_directory, staff_group
+from payroll.staff.rest_month import rest_on_grid
 from payroll.core.labels import BOOKS
 from payroll.staff.leave_record import annual_leave_taken
 
@@ -231,9 +232,25 @@ def test_leave_carries_from_the_last_salary_through_later_months():
         os.environ.pop("PAYROLL_HOME", None)
 
 
+def test_rest_counts_only_days_the_roster_already_has():
+    from datetime import datetime
+    rows = [
+        ["店", None],
+        [datetime(2026, 12, 1), datetime(2026, 12, 2), datetime(2026, 12, 3)],
+        ["Name", "Tuesday", "Wednesday", "Thursday"],
+        ["甲", "休假", "09:00-18:00", None],
+        ["乙", "09:00-18:00", "09:00-18:00", None],
+        [None, None, None, None],
+    ]
+    counted = rest_on_grid(rows, 2026, 12)
+    if counted.get("甲") != 1 or counted.get("乙") != 0:
+        raise SystemExit(f"partial roster rest {counted}")
+
+
 if __name__ == "__main__":
     test_directory_lists_leavers_and_joins_pay()
     test_leave_carries_from_the_last_salary_through_later_months()
+    test_rest_counts_only_days_the_roster_already_has()
     test_annual_leave_taken_from_holiday_record()
     test_annual_entitlement_steps()
     test_eight_groups_and_one_service_text()
