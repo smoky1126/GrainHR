@@ -210,6 +210,23 @@ def test_leave_carries_from_the_last_salary_through_later_months():
         note = carry_note(info)
         if "2026年10月" not in note or "2026年11月" not in note:
             raise SystemExit(f"note {note}")
+        pd.DataFrame([{
+            "employee_no": "A002", "staff_id": "197-3", "roster_name": "乙",
+            "basic_salary": 10000, "rest_days_month": 0,
+        }]).to_excel(home / "data" / "pay_table_admin.xlsx", index=False)
+        pd.DataFrame([{
+            "staff_id": "197-3", "opening_rest": 0,
+            "al_1_label": "2026", "al_1_opening": 9.5,
+        }]).to_excel(home / "data" / "balances" / "2026_10_open_admin.xlsx", index=False)
+        pd.DataFrame([
+            {"Name": "乙", "Leave kind": "rest", "Status": "休假"},
+            {"Name": "乙", "Leave kind": "rest", "Status": "休假"},
+            {"Name": "乙", "Leave kind": "annual", "Status": "年假"},
+        ]).to_excel(november["system"] / "days.xlsx", index=False)
+        _CACHE.clear()
+        office = carried_leave(info)["A002"]
+        if office["rest"] != 0 or office["annual"] != 8.5:
+            raise SystemExit(f"office days off are not a rest-day debt: {office}")
     finally:
         os.environ.pop("PAYROLL_HOME", None)
 

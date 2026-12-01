@@ -253,10 +253,11 @@ def _apply_month(balances, table, book, info, already):
         item = balances.get(number)
         if item is None:
             continue
-        opening = item.get("rest") or 0
-        item["rest"] = unused_rest(
-            opening, entitlement.get(number, 0), statutory, taken_rest.get(number, 0),
-        )
+        granted = entitlement.get(number, 0)
+        # Office staff have no monthly rest-day bank. Roster days off are not a debt.
+        if granted or statutory:
+            opening = item.get("rest") or 0
+            item["rest"] = unused_rest(opening, granted, statutory, taken_rest.get(number, 0))
         _spend_annual(item, taken_annual.get(number, 0))
 
 
