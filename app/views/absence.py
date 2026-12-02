@@ -28,8 +28,9 @@ def _stored(booked, staff_id, row):
     path = booked.get("adjustments") if isinstance(booked, dict) else None
     if not path or not Path(path).exists():
         return absence, worked
+    from payroll.pay.lines import load_path
     try:
-        lines = pd.read_excel(path, sheet_name="lines")
+        lines, _meta = load_path(path)
     except (OSError, ValueError):
         return absence, worked
     if "staff_id" not in lines.columns:

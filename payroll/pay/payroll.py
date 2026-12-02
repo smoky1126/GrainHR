@@ -1324,7 +1324,8 @@ def reprice_ids(info, draft, staff_ids):
     book = info.get("book", "bg")
     staff = load_staff()
     pay_table = ensure_pay_table(staff, book=book)
-    lines = pd.read_excel(info["adjustments"], sheet_name="lines")
+    from payroll.pay.lines import load
+    lines, _meta = load(info)
     opening_path = opening_balance_path(info)
     opening = pd.read_excel(opening_path) if opening_path else pd.DataFrame()
     employed = employed_in(staff, info)
@@ -1371,8 +1372,8 @@ def _build_draft(info, facts, book):
     staff = load_staff()
     pay_table = ensure_pay_table(staff, book=book)
     ensure_adjustments(info, pay_table)
-    lines = pd.read_excel(info["adjustments"], sheet_name="lines")
-    meta = pd.read_excel(info["adjustments"], sheet_name="meta")
+    from payroll.pay.lines import load
+    lines, meta = load(info)
     opening_path = opening_balance_path(info)
     opening = pd.read_excel(opening_path) if opening_path else pd.DataFrame()
     if facts is None:

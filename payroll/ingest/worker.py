@@ -87,6 +87,8 @@ def _run_body(months, books, force, excel):
             changed = True
         if _rebuild_stale():
             changed = True
+        _export_saved()
+        store.snapshot_if_due()
     except (Exception, SystemExit) as error:
         message = str(error) or "更新中斷"
         store.meta_set("last_error", message)
@@ -104,6 +106,41 @@ def _run_body(months, books, force, excel):
     elapsed = time.perf_counter() - started
     print(f"GRAINHR_INGEST {elapsed:.3f}s changed={int(changed)}", flush=True)
     return changed
+
+
+def _export_saved():
+    """Copy saved adjustment lines and the audit log out to Excel. A failed copy is retried."""
+    from pathlib import Path
+
+    import pandas as pd
+
+    from payroll.core.config import home
+    from payroll.core.excel_io import save_excel
+
+    for path, _month, _book, updated in store.dirty_adjustments():
+        loaded = store.load_adjustments(path)
+        if loaded is None:
+            store.finish_adjustment_export(path, updated)
+            continue
+        lines, meta, _when = loaded
+        try:
+            save_excel(Path(path), sheets={"lines": lines, "meta": meta})
+        except (OSError, SystemExit):
+            continue
+        store.finish_adjustment_export(path, updated)
+    pending = store.pending_audit()
+    if not pending:
+        return
+    frame = pd.DataFrame([item[1] for item in pending])
+    path = home() / "data" / "payroll_audit.xlsx"
+    try:
+        if path.exists():
+            old = pd.read_excel(path, engine="openpyxl")
+            frame = pd.concat([old, frame], ignore_index=True)
+        save_excel(path, frame)
+    except (OSError, SystemExit):
+        return
+    store.mark_audit([item[0] for item in pending])
 
 
 def _file_inbox():

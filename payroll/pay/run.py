@@ -120,8 +120,8 @@ def pd_read_facts(info):
 
 def _pay_date(info):
     import pandas as pd
-    from payroll.core.excel_io import read_excel
-    meta = read_excel(info["adjustments"], sheet_name="meta")
+    from payroll.pay.lines import load
+    _lines, meta = load(info)
     if meta.empty or "pay_date" not in meta.columns:
         return ""
     value = meta.iloc[0]["pay_date"]

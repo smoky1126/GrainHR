@@ -168,9 +168,18 @@ def test_a_salary_change_records_who_did_it():
     path = home() / "data" / "payroll_audit.xlsx"
     if path.exists():
         path.unlink()
+    from datetime import datetime
+    started = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     log_changes("2026-10", "S1", [("basic_salary", "100", "120")])
     log_changes("2026-10", "S1", [("basic_salary", "120", "120")])
+    from payroll.ingest.worker import _export_saved
+    _export_saved()
     found = pd.read_excel(path, engine="openpyxl")
+    found = found[
+        found["field"].astype(str).eq("basic_salary")
+        & found["staff_id"].astype(str).eq("S1")
+        & found["time"].astype(str).ge(started)
+    ]
     row = found.iloc[0]
     if len(found) != 1 or str(row["new"]) != "120" or not str(row["user"]):
         _fail(found.to_dict("records"))

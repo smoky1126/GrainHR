@@ -141,20 +141,34 @@ def test_month_checklist_and_audit():
         "lines": pd.DataFrame([{"staff_id": "S1", "manual_delta": 0, "note": ""}]),
         "meta": pd.DataFrame([{"pay_date": ""}]),
     })
+    from datetime import datetime
+    started = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     apply_review({"key": "2026-10", "adjustments": adjustments}, [{
         "staff_id": "S1", "manual_delta": 12, "slip_name": "甲",
     }])
+    from payroll.ingest.worker import _export_saved
+    _export_saved()
     audit = pd.read_excel(HOME / "data" / "payroll_audit.xlsx")
-    hit = audit[audit["field"].astype(str).eq("manual_delta")]
+    hit = audit[
+        audit["field"].astype(str).eq("manual_delta")
+        & audit["staff_id"].astype(str).eq("S1")
+        & audit["time"].astype(str).ge(started)
+    ]
     if len(hit) != 1 or str(hit.iloc[0]["new"]) not in {"12", "12.0"}:
-        _fail(audit.to_dict("records"))
+        _fail(hit.to_dict("records"))
     if str(hit.iloc[0]["old"]) not in {"0", "0.0"}:
         _fail(hit.iloc[0].to_dict())
     apply_review({"key": "2026-10", "adjustments": adjustments}, [{
         "staff_id": "S1", "manual_delta": 12,
     }])
+    _export_saved()
     again = pd.read_excel(HOME / "data" / "payroll_audit.xlsx")
-    if len(again) != 1:
+    logged = again[
+        again["field"].astype(str).eq("manual_delta")
+        & again["staff_id"].astype(str).eq("S1")
+        & again["time"].astype(str).ge(started)
+    ]
+    if len(logged) != 1:
         _fail("the same adjustment was logged twice")
 
 

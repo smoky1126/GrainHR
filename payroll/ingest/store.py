@@ -4,8 +4,9 @@ import json
 import os
 import pickle
 import sqlite3
+import time
 from contextlib import contextmanager
-from datetime import datetime
+from datetime import date, datetime
 from pathlib import Path
 
 
@@ -125,6 +126,46 @@ def _schema(db):
             payload BLOB NOT NULL,
             updated_at TEXT NOT NULL,
             PRIMARY KEY (kind, month, book)
+        )
+        """
+    )
+    db.execute(
+        """
+        CREATE TABLE IF NOT EXISTS adjustment_meta (
+            path TEXT PRIMARY KEY,
+            month TEXT NOT NULL,
+            book TEXT NOT NULL,
+            payload TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        )
+        """
+    )
+    db.execute(
+        """
+        CREATE TABLE IF NOT EXISTS adjustment_lines (
+            path TEXT NOT NULL,
+            staff_id TEXT NOT NULL,
+            payload TEXT NOT NULL,
+            PRIMARY KEY (path, staff_id)
+        )
+        """
+    )
+    db.execute(
+        """
+        CREATE TABLE IF NOT EXISTS adjustment_dirty (
+            path TEXT PRIMARY KEY,
+            month TEXT NOT NULL,
+            book TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        )
+        """
+    )
+    db.execute(
+        """
+        CREATE TABLE IF NOT EXISTS audit_rows (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            payload TEXT NOT NULL,
+            exported INTEGER NOT NULL DEFAULT 0
         )
         """
     )
@@ -642,6 +683,250 @@ def _release(handle):
         return
     import fcntl
     fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+
+
+def _adjustment_key(path):
+    return str(Path(path).resolve())
+
+
+def _json_cell(value):
+    if value is None:
+        return ""
+    try:
+        if value != value:
+            return ""
+    except TypeError:
+        pass
+    if hasattr(value, "item"):
+        try:
+            value = value.item()
+        except (ValueError, AttributeError):
+            pass
+    if hasattr(value, "isoformat"):
+        return value.isoformat()
+    return value
+
+
+def _payload(row):
+    return json.dumps(
+        {str(key): _json_cell(value) for key, value in row.to_dict().items()},
+        ensure_ascii=False,
+    )
+
+
+def load_adjustments(path):
+    """(lines, meta, updated_at) or None when this file has never been stored."""
+    key = _adjustment_key(path)
+    db = _connect(create=False)
+    if db is None:
+        return None
+    try:
+        meta = db.execute(
+            "SELECT payload, updated_at FROM adjustment_meta WHERE path = ?", (key,),
+        ).fetchone()
+        if meta is None:
+            return None
+        rows = db.execute(
+            "SELECT staff_id, payload FROM adjustment_lines WHERE path = ? ORDER BY staff_id",
+            (key,),
+        ).fetchall()
+    finally:
+        db.close()
+    import pandas as pd
+    records = [json.loads(row["payload"]) for row in rows]
+    lines = pd.DataFrame(records) if records else pd.DataFrame(columns=["staff_id"])
+    meta_rows = json.loads(meta["payload"])
+    return lines, pd.DataFrame(meta_rows), str(meta["updated_at"])
+
+
+def save_adjustments(path, month, book, lines, meta, dirty=True, updated_at=None):
+    """Replace the stored lines. A dirty file is copied to Excel by the worker."""
+    import pandas as pd
+    key = _adjustment_key(path)
+    when = f"{time.time():.6f}" if updated_at is None else str(updated_at)
+    if not isinstance(lines, pd.DataFrame):
+        lines = pd.DataFrame(lines)
+    if not isinstance(meta, pd.DataFrame):
+        meta = pd.DataFrame(meta)
+    meta_payload = json.dumps(
+        [{str(name): _json_cell(value) for name, value in row.items()} for row in meta.to_dict("records")],
+        ensure_ascii=False,
+    )
+    db = _connect()
+    try:
+        db.execute("BEGIN IMMEDIATE")
+        db.execute("DELETE FROM adjustment_lines WHERE path = ?", (key,))
+        seen = set()
+        for index, row in lines.iterrows():
+            staff_id = "" if row.get("staff_id") is None else str(row.get("staff_id")).strip()
+            if staff_id.endswith(".0") and staff_id[:-2].lstrip("-").isdigit():
+                staff_id = staff_id[:-2]
+            if not staff_id or staff_id.lower() == "nan":
+                staff_id = f"blank-{index}"
+            if staff_id in seen:
+                staff_id = f"{staff_id}-{index}"
+            seen.add(staff_id)
+            db.execute(
+                "INSERT INTO adjustment_lines(path, staff_id, payload) VALUES(?, ?, ?)",
+                (key, staff_id, _payload(row)),
+            )
+        db.execute(
+            """
+            INSERT INTO adjustment_meta(path, month, book, payload, updated_at)
+            VALUES(?, ?, ?, ?, ?)
+            ON CONFLICT(path) DO UPDATE SET
+                month = excluded.month,
+                book = excluded.book,
+                payload = excluded.payload,
+                updated_at = excluded.updated_at
+            """,
+            (key, month or "", book or "", meta_payload, when),
+        )
+        if dirty:
+            db.execute(
+                """
+                INSERT INTO adjustment_dirty(path, month, book, updated_at)
+                VALUES(?, ?, ?, ?)
+                ON CONFLICT(path) DO UPDATE SET
+                    month = excluded.month,
+                    book = excluded.book,
+                    updated_at = excluded.updated_at
+                """,
+                (key, month or "", book or "", when),
+            )
+        db.execute("COMMIT")
+    except BaseException:
+        try:
+            db.execute("ROLLBACK")
+        except sqlite3.Error:
+            pass
+        raise
+    finally:
+        db.close()
+    return when
+
+
+def dirty_adjustments():
+    db = _connect(create=False)
+    if db is None:
+        return []
+    try:
+        rows = db.execute(
+            "SELECT path, month, book, updated_at FROM adjustment_dirty"
+        ).fetchall()
+    finally:
+        db.close()
+    return [(row["path"], row["month"], row["book"], str(row["updated_at"])) for row in rows]
+
+
+def finish_adjustment_export(path, updated_at):
+    """Drop the dirty mark only if nothing newer was saved while the file was written."""
+    key = _adjustment_key(path)
+    now = f"{time.time():.6f}"
+    db = _connect(create=False)
+    if db is None:
+        return
+    try:
+        db.execute("BEGIN IMMEDIATE")
+        db.execute(
+            "UPDATE adjustment_meta SET updated_at = ? WHERE path = ? AND updated_at = ?",
+            (now, key, str(updated_at)),
+        )
+        db.execute(
+            "DELETE FROM adjustment_dirty WHERE path = ? AND updated_at = ?",
+            (key, str(updated_at)),
+        )
+        db.execute("COMMIT")
+    except BaseException:
+        try:
+            db.execute("ROLLBACK")
+        except sqlite3.Error:
+            pass
+        raise
+    finally:
+        db.close()
+
+
+def append_audit(rows):
+    if not rows:
+        return
+    db = _connect()
+    try:
+        db.execute("BEGIN IMMEDIATE")
+        db.executemany(
+            "INSERT INTO audit_rows(payload, exported) VALUES(?, 0)",
+            [(json.dumps(row, ensure_ascii=False),) for row in rows],
+        )
+        db.execute("COMMIT")
+    except BaseException:
+        try:
+            db.execute("ROLLBACK")
+        except sqlite3.Error:
+            pass
+        raise
+    finally:
+        db.close()
+
+
+def pending_audit():
+    db = _connect(create=False)
+    if db is None:
+        return []
+    try:
+        rows = db.execute(
+            "SELECT id, payload FROM audit_rows WHERE exported = 0 ORDER BY id"
+        ).fetchall()
+    finally:
+        db.close()
+    return [(int(row["id"]), json.loads(row["payload"])) for row in rows]
+
+
+def mark_audit(ids):
+    if not ids:
+        return
+    db = _connect(create=False)
+    if db is None:
+        return
+    try:
+        db.executemany("UPDATE audit_rows SET exported = 1 WHERE id = ?", [(item,) for item in ids])
+    finally:
+        db.close()
+
+
+def snapshot_if_due():
+    """Copy grainhr.db into the payroll data folder at most once a day."""
+    try:
+        _snapshot_if_due()
+    except (OSError, sqlite3.Error):
+        return None
+
+
+def _snapshot_if_due():
+    from payroll.core.config import home
+    folder = home() / "data" / "grainhr_db_backups"
+    folder.mkdir(parents=True, exist_ok=True)
+    copies = [path for path in folder.glob("grainhr_*.db") if path.is_file()]
+    if copies:
+        newest = max(copies, key=lambda item: item.stat().st_mtime)
+        if time.time() - newest.stat().st_mtime < 24 * 60 * 60:
+            return newest
+    dest = folder / f"grainhr_{date.today():%Y%m%d}.db"
+    if dest.exists():
+        dest = folder / f"grainhr_{datetime.now():%Y%m%d_%H%M%S}.db"
+    source = sqlite3.connect(db_path())
+    target = sqlite3.connect(dest)
+    try:
+        source.backup(target)
+    finally:
+        target.close()
+        source.close()
+    copies = sorted(
+        [path for path in folder.glob("grainhr_*.db") if path.is_file()],
+        key=lambda item: item.stat().st_mtime,
+    )
+    while len(copies) > 30:
+        copies.pop(0).unlink(missing_ok=True)
+    return dest
 
 
 @contextmanager

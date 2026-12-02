@@ -443,14 +443,12 @@ def read_pay_date(path):
 
 
 def apply_pay_date(info, pay_date):
-    lines = pd.read_excel(info["adjustments"], sheet_name="lines")
-    meta = pd.read_excel(info["adjustments"], sheet_name="meta")
+    from payroll.pay.lines import load, save
+    lines, meta = load(info)
     if "pay_date" not in meta.columns:
         meta["pay_date"] = ""
     meta.loc[0, "pay_date"] = "" if _blank(pay_date) else str(pay_date).strip()
-    with pd.ExcelWriter(info["adjustments"], engine="openpyxl") as writer:
-        lines.to_excel(writer, sheet_name="lines", index=False)
-        meta.to_excel(writer, sheet_name="meta", index=False)
+    save(info, lines, meta)
 
 
 def read_pay(path):
@@ -732,14 +730,8 @@ def log_changes(month, staff_id, pairs):
 def _record_audit(info, rows):
     if not rows:
         return
-    from payroll.core.config import home
-    from payroll.core.excel_io import save_excel
-    path = home() / "data" / "payroll_audit.xlsx"
-    frame = pd.DataFrame(rows)
-    if path.exists():
-        old = pd.read_excel(path, engine="openpyxl")
-        frame = pd.concat([old, frame], ignore_index=True)
-    save_excel(path, frame)
+    from payroll.ingest.store import append_audit
+    append_audit(rows)
 
 
 def apply_review(info, edits):
@@ -748,11 +740,10 @@ def apply_review(info, edits):
     ensure_owner(info)
     from datetime import datetime
 
-    from payroll.core.excel_io import save_excel
     from payroll.core.settings import actor
+    from payroll.pay.lines import load, save
     from payroll.staff.staff import blank_adjustment
-    lines = pd.read_excel(info["adjustments"], sheet_name="lines")
-    meta = pd.read_excel(info["adjustments"], sheet_name="meta")
+    lines, meta = load(info)
     lines["staff_id"] = lines["staff_id"].map(lambda value: "" if _blank(value) else str(value).strip())
     for key in ("ot_choice", "ot_hours_paid"):
         if key not in lines.columns:
@@ -792,7 +783,7 @@ def apply_review(info, edits):
                     "old": old,
                     "new": new,
                 })
-    save_excel(info["adjustments"], sheets={"lines": lines, "meta": meta})
+    save(info, lines, meta)
     _record_audit(info, audit)
     try:
         from payroll.ingest.worker import after_edit

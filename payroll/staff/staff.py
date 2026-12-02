@@ -613,16 +613,8 @@ _meta_cache = {}
 
 
 def _meta_frame(path):
-    from payroll.core.excel_io import file_stamp
-    try:
-        stamp = file_stamp(path)
-    except OSError:
-        return None
-    found = _meta_cache.get(str(path))
-    if found and found[0] == stamp:
-        return found[1]
-    meta = pd.read_excel(path, sheet_name="meta")
-    _meta_cache[str(path)] = (stamp, meta)
+    from payroll.pay.lines import load_path
+    _lines, meta = load_path(path)
     return meta
 
 
@@ -639,13 +631,11 @@ def read_refs(info):
 
 
 def set_refs(info, salary, allowance):
-    lines = pd.read_excel(info["adjustments"], sheet_name="lines")
-    meta = pd.read_excel(info["adjustments"], sheet_name="meta")
+    from payroll.pay.lines import load, save
+    lines, meta = load(info)
     meta.loc[0, "salary_reference"] = _text(salary)
     meta.loc[0, "allowance_reference"] = _text(allowance)
-    with pd.ExcelWriter(info["adjustments"], engine="openpyxl") as writer:
-        lines.to_excel(writer, sheet_name="lines", index=False)
-        meta.to_excel(writer, sheet_name="meta", index=False)
+    save(info, lines, meta)
     _meta_cache.pop(str(info["adjustments"]), None)
 
 
@@ -703,12 +693,10 @@ def suggested_batch(info):
 
 
 def set_batch(info, number):
-    lines = pd.read_excel(info["adjustments"], sheet_name="lines")
-    meta = pd.read_excel(info["adjustments"], sheet_name="meta")
+    from payroll.pay.lines import load, save
+    lines, meta = load(info)
     meta.loc[0, "batch"] = int(number)
-    with pd.ExcelWriter(info["adjustments"], engine="openpyxl") as writer:
-        lines.to_excel(writer, sheet_name="lines", index=False)
-        meta.to_excel(writer, sheet_name="meta", index=False)
+    save(info, lines, meta)
 
 
 def _match_person(person, staff):

@@ -41,6 +41,7 @@ def test_one_person_matches_a_full_draft():
     os.environ["PAYROLL_HOME"] = str(home)
     os.environ["PAYROLL_STAFF"] = str(home / "staff.xlsx")
     os.environ["GRAINHR_NO_INGEST"] = "1"
+    os.environ["GRAINHR_DATA"] = str(home / "grainhr.db")
     book = Workbook()
     sheet = book.active
     sheet.title = "BG & MD"
@@ -84,6 +85,14 @@ def test_one_person_matches_a_full_draft():
         "salary_deduct_minutes": 10,
         "approved": "Y",
     })
+    on_disk = pd.read_excel(info["adjustments"], sheet_name="lines")
+    if "2/11:20" in str(on_disk.to_dict("records")):
+        raise SystemExit("the save wrote the workbook immediately")
+    from payroll.ingest.worker import _export_saved
+    _export_saved()
+    copied = pd.read_excel(info["adjustments"], sheet_name="lines")
+    if "2/11:20" not in str(copied.to_dict("records")):
+        raise SystemExit(copied.to_dict("records"))
     fast = reprice_ids(info, before, ["243-1"])
     full = build_draft(info, write=False)
     if fast is None:
