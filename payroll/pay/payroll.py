@@ -71,29 +71,16 @@ def _hour_text(hours):
 
 
 def suggest_ot(detected):
-    """OT dates from DAKA, and early leave rounded up to the next half hour, as 已補."""
+    """Overtime dates from DAKA. Early leave is deducted from salary, not from these hours."""
     if not detected:
         return ""
     ot_dates = list(detected.get("ot_dates") or [])
-    early = []
-    for part in _text(detected.get("early_dates")).split("、"):
-        match = re.match(r"(\d{1,2}/\d{1,2})\s+(\d+)分鐘", part.strip())
-        if not match:
-            continue
-        hours = math.ceil(int(match.group(2)) / 30) * 0.5
-        if hours:
-            early.append((match.group(1), hours))
-    if not ot_dates and not early:
+    if not ot_dates:
         return ""
     ot_total = sum(float(hours) for _label, hours in ot_dates)
-    early_total = sum(hours for _label, hours in early)
-    lines = [
-        f"OT (Hours): {_hour_text(ot_total)} \u2013 {_hour_text(early_total)} = {_hour_text(ot_total - early_total)}"
-    ]
+    lines = [f"OT (Hours): {_hour_text(ot_total)}"]
     for label, hours in ot_dates:
         lines.append(f"{label} : {_hour_text(hours)}")
-    for label, hours in early:
-        lines.append(f"{label} 已補{_hour_text(hours)}")
     return "\n".join(lines)
 
 
@@ -236,9 +223,15 @@ def update_worked_time(text, updates):
 
 
 def payable_late(days):
-    """Salary is not deducted for a day that is only one or two minutes late."""
-    from payroll.core.money import PAY_LATE_BUFFER
-    return [(label, minutes) for label, minutes in days if int(minutes) > PAY_LATE_BUFFER]
+    """Minutes of 10 or more are deducted from salary. Shorter days are only listed."""
+    from payroll.core.money import PAY_DEDUCT_MINUTES
+    return [(label, int(minutes)) for label, minutes in days if int(minutes) >= PAY_DEDUCT_MINUTES]
+
+
+def noted_minutes(days):
+    """The shorter days. They are printed on the slip and are not deducted."""
+    from payroll.core.money import PAY_DEDUCT_MINUTES
+    return [(label, int(minutes)) for label, minutes in days if 0 < int(minutes) < PAY_DEDUCT_MINUTES]
 
 
 def worked_charges(absence, text):
@@ -721,6 +714,7 @@ def _blank_row(name, shops, problem, roster_name=""):
         "late_deduct_mins": 0,
         "late_deduct_text": "",
         "late_buffer_text": "",
+        "early_buffer_text": "",
         "early_deduct_mins": 0,
         "early_deduct_text": "",
         "cctv_dates": "",
@@ -950,11 +944,15 @@ def price_person(
         late_days, early_days, late_worst = charge_worked(
             True, absence, adj.get("worked_time"), late_days, early_days, late_worst,
         )
-    from payroll.core.money import PAY_LATE_BUFFER
-    late_buffer = [
-        (label, minutes) for label, minutes in late_days if 0 < int(minutes) <= PAY_LATE_BUFFER
-    ]
+        seen_early = {label for label, _minutes in early_days}
+        for label, minutes in _minute_parts(detected.get("early_text")):
+            if label not in seen_early:
+                early_days.append((label, minutes))
+                seen_early.add(label)
+    late_buffer = noted_minutes(late_days)
+    early_buffer = noted_minutes(early_days)
     late_days = payable_late(late_days)
+    early_days = payable_late(early_days)
     late_found = sum(minutes for _label, minutes in late_days)
     late_charged = 0 if time_choice == "cover" else late_found
     early_charged = sum(minutes for _label, minutes in early_days)
@@ -1216,6 +1214,9 @@ def price_person(
         ),
         "late_buffer_text": "" if left else "、".join(
             f"{label} {int(minutes)}分鐘" for label, minutes in late_buffer
+        ),
+        "early_buffer_text": "" if left else "、".join(
+            f"{label} {int(minutes)}分鐘" for label, minutes in early_buffer
         ),
         "early_deduct_mins": 0 if salary_deduct_minutes else early_charged,
         "early_deduct_text": "" if salary_deduct_minutes or not early_charged else "、".join(

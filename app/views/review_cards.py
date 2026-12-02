@@ -167,15 +167,15 @@ def _clock_panel(booked, draft, row, book, staff_id, readonly):
             lines.append(f"遲到 {_text(row.get('late_deduct_text'))}")
         if _text(row.get("early_deduct_text")):
             lines.append(f"早走 {_text(row.get('early_deduct_text'))}")
-    from payroll.core.money import PAY_LATE_BUFFER
+    from payroll.core.money import PAY_DEDUCT_MINUTES
     from payroll.pay.payroll import _minute_parts
     buffered = [
         f"{label} {minutes}分鐘"
         for label, minutes in _minute_parts(row.get("late_text"))
-        if 0 < int(minutes) <= PAY_LATE_BUFFER
+        if 0 < int(minutes) < PAY_DEDUCT_MINUTES
     ]
     if buffered and not office:
-        lines.append(f"{'、'.join(buffered)} 不扣薪（{PAY_LATE_BUFFER} 分鐘或以內）。")
+        lines.append(f"{'、'.join(buffered)} 不扣薪（{PAY_DEDUCT_MINUTES} 分鐘以下）。")
     st.markdown("  \n".join(lines))
     forgot = facts["forgot"] if office else []
     if forgot:
@@ -383,7 +383,8 @@ def _advanced(info, draft, row, staff_id, readonly, book="bg"):
             help_text = "半天或整天。0 是不扣。0.5 是半天。"
         elif key == "salary_deduct_minutes":
             help_text = (
-                "店舖和工場。寫字樓不適用。1 至 2 分鐘的遲到不扣薪，3 分鐘或以上按實際分鐘扣。"
+                "店舖和工場。寫字樓不適用。10 分鐘以下的遲到或早退只列在糧單，不扣薪。"
+                "10 分鐘或以上按實際分鐘扣薪，糧單印金額和公式。"
                 "0 是按這個規則自動扣（CCTV 核對過的日子用你填的分鐘）。"
                 "填了就改用這個總數。金額 = 月薪 ÷ 當月日數 ÷ 9.5 小時 ÷ 60 × 分鐘。"
             )

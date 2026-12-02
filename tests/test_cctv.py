@@ -118,7 +118,7 @@ def test_the_slip_lists_each_late_day_and_early_leave():
         "net": 19800 - amount,
         "mpf_employee": 0,
     })
-    days = ["2/11 遲到15分鐘", "3/11 上班缺卡，遲到20分鐘", "9/11 早退29分鐘（扣加班）", "18/11 下班缺卡"]
+    days = ["2/11 遲到15分鐘", "3/11 上班缺卡，遲到20分鐘", "9/11 早退29分鐘", "18/11 下班缺卡"]
     content = slip_content(row, {"year": 2026, "month": 11})
     if content["punch_marks"] != days:
         raise SystemExit(content["punch_marks"])
