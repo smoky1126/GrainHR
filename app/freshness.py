@@ -4,10 +4,13 @@ import streamlit as st
 
 
 def caption():
-    from payroll.ingest.store import meta_get
+    from payroll.ingest.store import meta_get, meta_keys
+    from payroll.ingest.worker import STALE
 
     when = meta_get("updated_at") or "尚未更新"
     st.caption(f"資料更新時間：{when}")
+    if meta_keys(STALE):
+        st.caption("剛才儲存的改動已記錄。系統正在更新考勤，完成後會重新計算金額（約一兩分鐘）。")
 
 
 def offer(month_key):

@@ -160,6 +160,29 @@ def meta_set(key, value):
         db.close()
 
 
+def meta_keys(prefix):
+    db = _connect(create=False)
+    if db is None:
+        return []
+    try:
+        rows = db.execute("SELECT key FROM meta WHERE key LIKE ? ESCAPE '\\'", (
+            prefix.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%",
+        )).fetchall()
+    finally:
+        db.close()
+    return [str(row["key"]) for row in rows]
+
+
+def meta_delete(key):
+    db = _connect(create=False)
+    if db is None:
+        return
+    try:
+        db.execute("DELETE FROM meta WHERE key = ?", (key,))
+    finally:
+        db.close()
+
+
 def revision():
     return meta_get("revision") or "0"
 
@@ -582,11 +605,14 @@ def get_frame(kind, month, book=""):
 def _acquire(handle, block):
     if os.name == "nt":
         import msvcrt
-        handle.seek(0)
-        if handle.read(1) != b"1":
+        try:
             handle.seek(0)
-            handle.write(b"1")
-            handle.flush()
+            if handle.read(1) != b"1":
+                handle.seek(0)
+                handle.write(b"1")
+                handle.flush()
+        except OSError:
+            pass
         handle.seek(0)
         mode = msvcrt.LK_LOCK if block else msvcrt.LK_NBLCK
         try:

@@ -94,9 +94,13 @@ def editor(booked, row, prefix, readonly, days=None):
                 merged[label] = int(value)
         changes[field] = cctv_text(merged)
     from payroll.pay.review import save_one
-    save_one(booked, staff_id, changes)
+    with st.spinner("儲存中…"):
+        rebuilt = save_one(booked, staff_id, changes)
     st.session_state["dirty"] = True
-    st.toast("已儲存 CCTV 核對")
+    if rebuilt is False:
+        st.toast("已儲存 CCTV 核對。系統正在更新考勤，扣薪金額會在一兩分鐘內更新。")
+    else:
+        st.toast("已儲存 CCTV 核對")
     return True
 
 

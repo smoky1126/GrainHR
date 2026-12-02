@@ -795,9 +795,9 @@ def apply_review(info, edits):
     _record_audit(info, audit)
     try:
         from payroll.ingest.worker import after_edit
-        after_edit(info, books=[info.get("book") or "bg"])
+        return after_edit(info, books=[info.get("book") or "bg"], edits=edits)
     except Exception:
-        pass
+        return None
 
 
 def approve_all(info, staff_ids):
@@ -813,4 +813,4 @@ def save_one(info, staff_id, changes):
             item[key] = store(OT_STORED, value)
         else:
             item[key] = value
-    apply_review(info, [item])
+    return apply_review(info, [item])

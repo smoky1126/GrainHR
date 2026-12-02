@@ -85,6 +85,8 @@ def _run_body(months, books, force, excel):
                 changed = True
         if _staff_changed(chosen):
             changed = True
+        if _rebuild_stale():
+            changed = True
     except (Exception, SystemExit) as error:
         message = str(error) or "更新中斷"
         store.meta_set("last_error", message)
@@ -378,8 +380,63 @@ def _staff_changed(months):
     return changed
 
 
-def after_edit(info, books=None):
-    """Rebuild the drafts for a save. Attendance is not read again."""
+STALE = "stale:"
+
+
+def _rebuild_stale():
+    """Drafts whose month was saved while an update held the lock. The lock is held here."""
+    from payroll.core.config import parse_month
+
+    changed = False
+    for flag in store.meta_keys(STALE):
+        store.meta_delete(flag)
+        key, _sep, book = flag[len(STALE):].partition(":")
+        if not key or not store.has_frame("facts", key):
+            continue
+        try:
+            _rebuild_drafts(parse_month(key), [book] if book else None, excel=False)
+        except (Exception, SystemExit) as error:
+            store.meta_set("last_error", str(error))
+            continue
+        changed = True
+    return changed
+
+
+def _patch_cctv(key, book, edits):
+    """Show saved CCTV answers before the draft is rebuilt. The money follows with the rebuild."""
+    from payroll.pay.payroll import cctv_days, parse_cctv
+
+    fields = {"cctv_late", "cctv_early"}
+    edits = [edit for edit in edits or [] if fields & set(edit)]
+    if not edits:
+        return
+    draft = store.get_frame("draft", key, book)
+    if draft is None or "staff_id" not in draft.columns or "cctv_pending" not in draft.columns:
+        return
+    ids = draft["staff_id"].astype(str).str.strip()
+    for edit in edits:
+        for index in draft.index[ids == str(edit.get("staff_id") or "").strip()]:
+            for field in fields & set(edit):
+                if field in draft.columns:
+                    draft[field] = draft[field].astype("object")
+                    draft.at[index, field] = edit[field]
+            row = draft.loc[index]
+            late = parse_cctv(row.get("cctv_late"))
+            early = parse_cctv(row.get("cctv_early"))
+            draft.at[index, "cctv_pending"] = "、".join(
+                [f"{label}上班" for label, _shown in cctv_days(row.get("cctv_dates")) if label not in late]
+                + [f"{label}下班" for label, _shown in cctv_days(row.get("cctv_out_dates")) if label not in early]
+            )
+    store.put_frame("draft", key, draft, book)
+    store.bump()
+
+
+def after_edit(info, books=None, edits=None):
+    """Rebuild the drafts for a save. Attendance is not read again.
+
+    A save never waits for a running update: the month is marked and that
+    update rebuilds it before it lets go. Returns False in that case.
+    """
     if os.environ.get("GRAINHR_NO_INGEST") == "1":
         return None
     if not isinstance(info, dict) or not info.get("key"):
@@ -388,13 +445,19 @@ def after_edit(info, books=None):
         return None
     chosen = list(books or [info.get("book") or "bg"])
     try:
-        with store.exclusive(block=True):
+        with store.exclusive(block=False):
             from payroll.core.config import parse_month
             _rebuild_drafts(parse_month(info["key"]), chosen, excel=False)
             store.meta_set("updated_at", _now())
             store.bump()
     except store.Busy:
-        return None
+        for book in chosen:
+            store.meta_set(f"{STALE}{info['key']}:{book}", _now())
+            try:
+                _patch_cctv(info["key"], book, edits)
+            except Exception as error:
+                store.meta_set("last_error", str(error))
+        return False
     except Exception as error:
         store.meta_set("last_error", str(error))
         return None

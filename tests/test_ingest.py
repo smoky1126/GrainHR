@@ -109,8 +109,47 @@ def test_frame_round_trip():
         _fail(loaded)
 
 
+def test_a_save_does_not_wait_for_a_running_update():
+    import time
+
+    import pandas as pd
+    from payroll.ingest import worker
+
+    store.put_frame("facts", "2026-11", pd.DataFrame([{"name": "甲"}]))
+    store.put_frame("draft", "2026-11", pd.DataFrame([{
+        "staff_id": "243-1", "slip_name": "甲",
+        "cctv_dates": "18/11 上班缺卡", "cctv_late": "",
+        "cctv_out_dates": "18/11 下班缺卡、24/11 下班缺卡", "cctv_early": "",
+        "cctv_pending": "18/11上班、18/11下班、24/11下班",
+    }]), "bg")
+    with store.exclusive():
+        started = time.perf_counter()
+        result = worker.after_edit(
+            {"key": "2026-11", "book": "bg"}, edits=[{"staff_id": "243-1", "cctv_late": "18/11:30"}],
+        )
+        waited = time.perf_counter() - started
+    if result is not False or waited > 5:
+        _fail((result, waited, store.meta_get("last_error")))
+    if store.meta_keys("stale:") != ["stale:2026-11:bg"]:
+        _fail(store.meta_keys("stale:"))
+    row = store.get_frame("draft", "2026-11", "bg").iloc[0]
+    if row["cctv_late"] != "18/11:30" or row["cctv_pending"] != "18/11下班、24/11下班":
+        _fail(row.to_dict())
+    rebuilt = []
+    real = worker._rebuild_drafts
+    worker._rebuild_drafts = lambda info, books, excel=False: rebuilt.append((info["key"], books))
+    try:
+        if not worker._rebuild_stale():
+            _fail("the marked month was not rebuilt")
+    finally:
+        worker._rebuild_drafts = real
+    if rebuilt != [("2026-11", ["bg"])] or store.meta_keys("stale:"):
+        _fail((rebuilt, store.meta_keys("stale:")))
+
+
 if __name__ == "__main__":
     test_roster_day_comes_from_the_database()
     test_frame_round_trip()
+    test_a_save_does_not_wait_for_a_running_update()
     test_worker_imports_a_daka_file_once()
     print("ingest ok")
