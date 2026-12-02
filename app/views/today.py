@@ -404,11 +404,11 @@ def render():
         st.markdown(f'<h1 class="gh-greet">{_greeting()}</h1><p class="gh-date">今日出勤</p>', unsafe_allow_html=True)
     with head[1]:
         live_clock()
+    from app.views.cctv import home_panel
+    home_panel()
     _freshness(updated, exported)
     from app.freshness import caption
     caption()
-    from app.views.cctv import home_panel
-    home_panel()
     st.caption("在 DAKA 刪除員工後，之後的打卡會停止。已經入到 GrainHR 的打卡會保留，用來計最後一個月的糧。")
     _month_progress()
     with st.container(horizontal=True, vertical_alignment="bottom"):
