@@ -291,6 +291,16 @@ def _original(row, column):
     return _text(value)
 
 
+def _date_bounds(column):
+    """Birth dates go back to 1920. Other dates can be in the past or a few years ahead."""
+    today = date.today()
+    if column == "出生日期":
+        return date(1920, 1, 1), today
+    if column in {"離職日期", "合約完結日期"}:
+        return date(1990, 1, 1), date(today.year + 30, 12, 31)
+    return date(1990, 1, 1), date(today.year + 2, 12, 31)
+
+
 def _collect(options, group, row, prefix, hide_bank=False):
     fields = {}
     hidden = {"銀行名稱", "銀行賬號"}
@@ -303,8 +313,10 @@ def _collect(options, group, row, prefix, hide_bank=False):
             help_text = "可留空，不是必須填寫。" if column == "個人電郵" else None
             fields[column] = st.text_input(column, value=current, key=key, help=help_text)
         elif kind == "date":
+            earliest, latest = _date_bounds(column)
             picked = st.date_input(
-                column, value=date.fromisoformat(current) if current else None, key=key, format="YYYY-MM-DD",
+                column, value=date.fromisoformat(current) if current else None,
+                min_value=earliest, max_value=latest, key=key, format="YYYY-MM-DD",
             )
             fields[column] = picked.isoformat() if isinstance(picked, date) else ""
         else:
