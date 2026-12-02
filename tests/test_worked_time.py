@@ -133,10 +133,18 @@ def test_one_or_two_minutes_late_is_not_deducted():
     test_one_or_two_minutes_are_listed_but_not_deducted()
 
 
+def test_the_overtime_note_includes_the_clock_times():
+    from payroll.pay.payroll import suggest_ot
+    text = suggest_ot({"ot_dates": [("2/11", 1.5, "09:00", "19:30"), ("4/11", 0.5)]})
+    if text != "OT (Hours): 2\n2/11 : 1.5  上班 09:00  下班 19:30\n4/11 : 0.5":
+        raise SystemExit(text)
+
+
 def main():
     test_minutes_are_charged_and_a_normal_day_is_not()
     test_a_partial_save_keeps_earlier_days()
     test_one_or_two_minutes_late_is_not_deducted()
+    test_the_overtime_note_includes_the_clock_times()
     test_the_form_saves_normal_minutes_or_leave_and_skips_a_blank_day()
     print("worked time ok")
     return 0

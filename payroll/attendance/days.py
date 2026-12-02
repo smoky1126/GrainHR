@@ -416,7 +416,7 @@ def merge_days(facts, punches, assume_until=None):
                 person["worked_shops"][chosen_shop] += 1
                 person["ot"] += overtime
                 if overtime:
-                    person["ot_dates"].append((label, overtime))
+                    person["ot_dates"].append((label, overtime, clock_in, clock_out))
                 bits = []
                 if late:
                     bits.append(f"遲到 {int(late)} 分鐘")

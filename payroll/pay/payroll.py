@@ -71,17 +71,34 @@ def _hour_text(hours):
 
 
 def suggest_ot(detected):
-    """Overtime dates from DAKA. Early leave is deducted from salary, not from these hours."""
+    """Overtime dates from DAKA, with that day's clock-in and clock-out."""
     if not detected:
         return ""
     ot_dates = list(detected.get("ot_dates") or [])
     if not ot_dates:
         return ""
-    ot_total = sum(float(hours) for _label, hours in ot_dates)
-    lines = [f"OT (Hours): {_hour_text(ot_total)}"]
-    for label, hours in ot_dates:
-        lines.append(f"{label} : {_hour_text(hours)}")
-    return "\n".join(lines)
+    lines = []
+    total = 0.0
+    for item in ot_dates:
+        if not isinstance(item, (list, tuple)) or len(item) < 2:
+            continue
+        label, hours = item[0], item[1]
+        clock_in = item[2] if len(item) > 2 else ""
+        clock_out = item[3] if len(item) > 3 else ""
+        total += float(hours)
+        clocks = "  ".join(
+            part for part in (
+                f"上班 {_text(clock_in)}" if _text(clock_in) else "",
+                f"下班 {_text(clock_out)}" if _text(clock_out) else "",
+            ) if part
+        )
+        line = f"{label} : {_hour_text(hours)}"
+        if clocks:
+            line = f"{line}  {clocks}"
+        lines.append(line)
+    if not lines:
+        return ""
+    return "\n".join([f"OT (Hours): {_hour_text(total)}", *lines])
 
 
 FORGOT_MINUTES = 180

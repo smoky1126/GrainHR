@@ -264,6 +264,9 @@ def _problem_card(info, book, staff_id, readonly):
                 st.session_state[base_key] = suggested
                 st.session_state[f"otkept-{book}-{staff_id}"] = True
             memo = st.text_area("加班備註", key=memo_key, disabled=readonly)
+            punch_lines = [line for line in suggested.splitlines() if "上班" in line or "下班" in line]
+            if punch_lines and "上班" not in memo and "下班" not in memo:
+                st.caption("打卡：" + "；".join(punch_lines))
             if suggested and not saved_memo:
                 st.caption("未確認。這是按打卡預算的時數，批准後才會印上糧單。")
             elif suggested and saved_memo != suggested:
