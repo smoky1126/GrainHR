@@ -813,6 +813,7 @@ def blank_adjustment(person):
         "time_choice": "",
         "cctv_late": "",
         "cctv_early": "",
+        "worked_time": "",
     }
 
 

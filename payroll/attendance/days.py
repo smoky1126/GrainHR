@@ -388,13 +388,12 @@ def merge_days(facts, punches, assume_until=None):
         leave_kind = ""
         cctv = False
         cctv_out = ""
+        if name not in names_in_daka:
+            person["not_in_daka"] = True
         if _open_shift(date, name, assume_until) and kind == "shift" and not (has_in and has_out):
             person["worked"] += 1
             person["worked_shops"][chosen_shop] += 1
             status = "先按更表"
-        elif name not in names_in_daka:
-            status = STATUS["not in DAKA"]
-            person["not_in_daka"] = True
         elif kind == "shift" and has_in and has_out:
             if jumped:
                 late, early, overtime, left_very_early = _split_metrics(morning, afternoon, clock_in, clock_out)
@@ -558,20 +557,6 @@ def _fresh():
 
 
 def _finish(person):
-    if person["not_in_daka"]:
-        person["missing"] = []
-        person["late"] = 0
-        person["late_dates"] = []
-        person["early"] = 0
-        person["early_dates"] = []
-        person["ot"] = 0
-        person["ot_dates"] = []
-        person["absent_shifts"] = []
-        person["wrong"] = []
-        person["day_off"] = []
-        person["no_shift"] = []
-        person["cctv"] = []
-        person["cctv_out"] = []
     assigned = [(shop, count) for shop, count in sorted(person["assigned"].items()) if count]
     leave_parts = []
     for kind, count in (

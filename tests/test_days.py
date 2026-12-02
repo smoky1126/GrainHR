@@ -101,6 +101,27 @@ def test_clock_review_flags_a_missed_clock_in_and_overtime_cover():
         raise SystemExit(compared)
 
 
+def test_a_person_missing_from_daka_keeps_the_shift_and_the_rest_day():
+    from payroll.attendance.days import problem_lines
+    facts = _facts([
+        {"shop": "S1_Make", "name": "Ada", "date": "2026-10-06", "roster": "09:00-18:00", "late_mins": 0,
+         "early_mins": 0, "ot_hours": 0, "wrong_site": 0},
+        {"shop": "S1_Make", "name": "Ada", "date": "2026-10-07", "roster": "休假", "late_mins": 0,
+         "early_mins": 0, "ot_hours": 0, "wrong_site": 0},
+    ])
+    summaries, days = merge_days(facts, {"__names__": set()})
+    summary = summaries["Ada"]
+    if not summary["not_in_daka"] or summary["absent_dates"] != "6/10" or summary["rest_days"] != 1:
+        raise SystemExit(summary)
+    if summary["missing_dates"] != "6/10":
+        raise SystemExit(summary["missing_dates"])
+    status = dict(zip(days["Date"].astype(str), days["Status"]))
+    if status.get("2026-10-06") != "全天缺卡" or status.get("2026-10-07") != "休假":
+        raise SystemExit(status)
+    if problem_lines(summary) != ["DAKA 沒有此人"]:
+        raise SystemExit(problem_lines(summary))
+
+
 def test_a_future_shift_is_not_an_absence():
     from datetime import date, timedelta
     tomorrow = (date.today() + timedelta(days=1)).isoformat()
@@ -331,6 +352,7 @@ def main():
     test_sick_without_punch_is_leave()
     test_rest_with_punch_is_day_off()
     test_shift_without_punch_is_missing()
+    test_a_person_missing_from_daka_keeps_the_shift_and_the_rest_day()
     test_a_future_shift_is_not_an_absence()
     test_clock_review_flags_a_missed_clock_in_and_overtime_cover()
     test_rest_without_punch_says_rest()

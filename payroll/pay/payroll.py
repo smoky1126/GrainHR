@@ -199,6 +199,85 @@ def parse_absence_choices(text):
     return found
 
 
+def absence_text(choices):
+    return "、".join(f"{label}:{kind}" for label, kind in choices.items())
+
+
+def parse_worked_time(text):
+    """`18/11:normal、19/11:30/15` into {label: (late, early)}. normal is on time."""
+    found = {}
+    for part in re.split(r"[、,;；\n]", _text(text)):
+        match = re.fullmatch(r"\s*(\d{1,2}/\d{1,2})\s*[:：]\s*(normal|\d+\s*/\s*\d+)\s*", part, re.I)
+        if not match:
+            continue
+        body = match.group(2)
+        if body.lower() == "normal":
+            found[match.group(1)] = (0, 0)
+        else:
+            late, early = body.split("/")
+            found[match.group(1)] = (int(late), int(early))
+    return found
+
+
+def update_worked_time(text, updates):
+    """Merge `{label: 'normal' or '30/15' or ''}` into the stored text. '' removes that day."""
+    marks = {}
+    for part in re.split(r"[、,;；\n]", _text(text)):
+        match = re.fullmatch(r"\s*(\d{1,2}/\d{1,2})\s*[:：]\s*(\S+)\s*", part)
+        if match:
+            marks[match.group(1)] = match.group(2)
+    for label, body in updates.items():
+        if body:
+            marks[label] = body
+        else:
+            marks.pop(label, None)
+    return "、".join(f"{label}:{body}" for label, body in marks.items())
+
+
+def worked_charges(absence, text):
+    """Minutes typed for a no-punch day that counts as worked. Unpaid and sick days add nothing."""
+    late = {}
+    early = {}
+    worst = 0
+    for label, (late_mins, early_mins) in parse_worked_time(text).items():
+        if absence.get(label) != "worked":
+            continue
+        if late_mins:
+            late[label] = late_mins
+            worst = max(worst, late_mins)
+        if early_mins:
+            early[label] = early_mins
+    order = lambda item: _day_order(item[0])
+    return sorted(late.items(), key=order), sorted(early.items(), key=order), worst
+
+
+def worked_hour_summary(absence, text):
+    """Hours saved for a confirmed no-punch day. A normal day is 9.5; late and early minutes come off it."""
+    from payroll.core.config import HOUR_STANDARD
+
+    parts = []
+    for label, (late_mins, early_mins) in parse_worked_time(text).items():
+        if absence.get(label) != "worked":
+            continue
+        hours = max(0.0, float(HOUR_STANDARD) - (late_mins + early_mins) / 60.0)
+        shown = f"{hours:.2f}".rstrip("0").rstrip(".")
+        parts.append((label, f"{label} {shown}小時"))
+    parts.sort(key=lambda item: _day_order(item[0]))
+    return "、".join(shown for _label, shown in parts)
+
+
+def charge_worked(late_rule, absence, text, late_days, early_days, late_worst):
+    """Add those minutes to the salary deduction. Admin staff are not charged."""
+    if not late_rule:
+        return list(late_days), list(early_days), late_worst
+    extra_late, extra_early, extra_worst = worked_charges(absence, text)
+    late_days = sorted([*late_days, *extra_late], key=lambda item: _day_order(item[0]))
+    early_days = sorted([*early_days, *extra_early], key=lambda item: _day_order(item[0]))
+    if extra_worst:
+        late_worst = max(late_worst or 0, extra_worst)
+    return late_days, early_days, late_worst
+
+
 def parse_cctv(text):
     """`2/11:15、5/11:0` into {label: minutes late seen on CCTV}. 0 means on time."""
     found = {}
@@ -641,6 +720,10 @@ def _blank_row(name, shops, problem, roster_name=""):
         "cctv_out_dates": "",
         "cctv_early": "",
         "cctv_pending": "",
+        "absence_choices": "",
+        "worked_time": "",
+        "worked_hours": "",
+        "hours_only": "",
         "late_mins_detected": 0,
         "early_mins_detected": 0,
         "ot_hours_detected": 0,
@@ -874,6 +957,12 @@ def _build_draft(info, facts, book):
             if time_choice == "forgot":
                 cctv_pending = []
             early_days, out_pending = early_charges(detected.get("cctv_out_dates"), out_marks)
+        if late_rule and not (partial and record is not None and (
+            _as_date(record.get("leave_date")) is not None or planned is not None
+        )):
+            late_days, early_days, late_worst = charge_worked(
+                True, absence, adj.get("worked_time"), late_days, early_days, late_worst,
+            )
         late_found = sum(minutes for _label, minutes in late_days)
         late_charged = 0 if time_choice == "cover" else late_found
         early_charged = sum(minutes for _label, minutes in early_days)
@@ -1144,6 +1233,12 @@ def _build_draft(info, facts, book):
             "cctv_pending": "、".join(
                 [f"{label}上班" for label in cctv_pending] + [f"{label}下班" for label in out_pending]
             ),
+            "absence_choices": "" if left else _text(adj.get("absence_choices")),
+            "worked_time": "" if left else _text(adj.get("worked_time")),
+            "worked_hours": "" if left else worked_hour_summary(absence, adj.get("worked_time")),
+            "hours_only": "" if left or not partial or record is None or (
+                _as_date(record.get("leave_date")) is None and planned is None
+            ) else "Y",
             "other_income": other_income,
             "leave_pay": leave_pay,
             "unused_annual_days": leave_days if not left else 0,

@@ -63,6 +63,7 @@ EDITABLE = {
     "final_transport", "final_health", "unused_annual_days", "note", "salary_reference",
     "allowance_reference",
     "absence_choices", "sick_hours", "bonus_leaver", "time_choice", "cctv_late", "cctv_early",
+    "worked_time",
     "water_override", "electricity_override",
 }
 NUMBER_FIELDS = {

@@ -83,6 +83,11 @@ def day_marks(row, month=None):
     if _text(row, "book") != "admin" and not _number(row, "salary_deduct_minutes"):
         for label, minutes in _day_minutes(_text(row, "early_text"), month).items():
             days.setdefault(label, []).append(f"早退{minutes}分鐘（扣加班）")
+    if _text(row, "hours_only").upper() == "Y":
+        for part in re.split(r"[、,，;；]", dates_in_month(_text(row, "worked_hours"), month) if month else _text(row, "worked_hours")):
+            match = re.match(r"\s*(\d{1,2}/\d{1,2})\s+(\S+)", part.strip())
+            if match:
+                days.setdefault(match.group(1), []).append(match.group(2))
     return [f"{label} {'，'.join(days[label])}" for label in sorted(days, key=_day_key)]
 
 

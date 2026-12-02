@@ -700,46 +700,14 @@ def _confirm_cctv(info, row, person, readonly):
 def _confirm_absence(info, row, person, readonly):
     """Answer each missing punch here. The review page can still be locked."""
     _confirm_cctv(info, row, person, readonly)
-    pending = [part for part in _text(row.get("absence_pending")).split("、") if part and part.lower() != "nan"]
-    if not pending or readonly:
-        return
     from payroll.core.config import book_info
-    from payroll.pay.payroll import parse_absence_choices
-    from payroll.pay.review import save_one
+    from app.views.absence import editor
     staff_id = _text(row.get("staff_id"))
-    if not staff_id:
-        return
-    st.caption("更表有更但沒有打卡。每一天選無薪假、病假，或有上班但忘記打卡。")
-    stored = parse_absence_choices(row.get("absence_choices"))
-    options = ["無薪假", "病假", "有上班（忘記打卡）"]
-    codes = {"無薪假": "unpaid", "病假": "sick", "有上班（忘記打卡）": "worked"}
-    reverse = {value: key for key, value in codes.items()}
-    picked = {}
-    with st.form(f"early-abs-form-{info['key']}-{person['book']}-{staff_id}", border=False):
-        for label in pending:
-            current = reverse.get(stored.get(label), options[0])
-            picked[label] = st.radio(
-                label, options, index=options.index(current) if current in options else 0,
-                horizontal=True, key=f"early-abs-{info['key']}-{person['book']}-{staff_id}-{label}",
-            )
-        saved = st.form_submit_button("儲存缺勤確認")
-    if not saved:
-        return
-    merged = dict(stored)
-    for label, choice in picked.items():
-        merged[label] = codes[choice]
-    text = "、".join(f"{label}:{kind}" for label, kind in merged.items())
-    try:
-        save_one(book_info(info, person["book"]), staff_id, {"absence_choices": text})
-    except SystemExit as error:
-        st.error(str(error))
-        return
-    st.session_state["dirty"] = True
-    st.session_state.pop("drafts", None)
-    st.session_state.pop("draft_stamps", None)
-    st.session_state.pop("early-preview", None)
-    st.toast("已儲存缺勤")
-    st.rerun()
+    if editor(book_info(info, person["book"]), row, f"early-{info['key']}-{person['book']}-{staff_id}", readonly):
+        st.session_state.pop("drafts", None)
+        st.session_state.pop("draft_stamps", None)
+        st.session_state.pop("early-preview", None)
+        st.rerun()
 
 
 def _saved_text(label, key, current, disabled):

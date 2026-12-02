@@ -131,30 +131,8 @@ def step_problems(info, status, draft, readonly):
 
 def _absence_editor(booked, draft, row, book, staff_id, readonly):
     del draft
-    pending = [part for part in _text(row.get("absence_pending")).split("、") if part]
-    if not pending or readonly:
-        return
-    st.caption("更表有更但沒有打卡。請確認每一天是無薪假、病假，還是有上班但忘記打卡。")
-    from payroll.pay.payroll import parse_absence_choices
-    stored = parse_absence_choices(row.get("absence_choices"))
-    options = ["無薪假", "病假", "有上班（忘記打卡）"]
-    codes = {"無薪假": "unpaid", "病假": "sick", "有上班（忘記打卡）": "worked"}
-    reverse = {value: key for key, value in codes.items()}
-    picked = {}
-    for label in pending:
-        current = reverse.get(stored.get(label), options[0])
-        picked[label] = st.radio(
-            label, options, index=options.index(current) if current in options else 0,
-            horizontal=True, key=f"abs-{book}-{staff_id}-{label}",
-        )
-    if st.button("儲存缺勤確認", key=f"abs-save-{book}-{staff_id}"):
-        merged = dict(stored)
-        for label, choice in picked.items():
-            merged[label] = codes[choice]
-        text = "、".join(f"{label}:{kind}" for label, kind in merged.items())
-        save_one(booked, staff_id, {"absence_choices": text})
-        st.session_state["dirty"] = True
-        st.toast("已儲存缺勤")
+    from app.views.absence import editor
+    if editor(booked, row, f"{book}-{staff_id}", readonly):
         st.rerun()
 
 def _clock_panel(booked, draft, row, book, staff_id, readonly):
