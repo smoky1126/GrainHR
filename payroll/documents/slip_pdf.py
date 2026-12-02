@@ -77,17 +77,13 @@ def _minute_lines(row, info, late_pay):
     if late_days or early_days:
         early_part = int(round(_num(row, "early_deduct_mins")))
         parts = []
-        for label, minutes, days_text in (
-            ("遲到", charged - early_part, late_days),
-            ("早退", early_part, early_days),
-        ):
+        for label, minutes in (("遲到", charged - early_part), ("早退", early_part)):
             if minutes <= 0:
                 continue
-            shown = dates_in_month(days_text, month) if month else days_text
             parts.append((
                 f"{label} {minutes} 分鐘",
                 minute_deduction(full, month_days, minutes),
-                _minute_note(shown, _minute_formula(full, month_days, minutes)),
+                _minute_formula(full, month_days, minutes),
             ))
         if parts:
             difference = round(late_pay - sum(amount for _label, amount, _note in parts), 2)
@@ -198,10 +194,9 @@ def _holiday_dates(row, info):
 
 
 def _punch_marks(row, info):
-    from payroll.documents.breakdown import missing_punch_marks
+    from payroll.documents.breakdown import day_marks
     month = info.get("month") if isinstance(info, dict) else None
-    text = _text(row, "punch_missing") or _text(row, "missing_text")
-    return missing_punch_marks(text, month)
+    return day_marks(row, month)
 
 
 def _detail_lines(row, info):
@@ -665,19 +660,17 @@ def allowance_rows(content):
 
 
 def deduction_sequence(deductions, marks):
-    """Missing-punch dates sit directly under NPL, before lateness, rent and water."""
+    """Attendance days (missing punches, late, early) sit under NPL and the lateness lines, before rent and water."""
     marks = [mark for mark in (marks or []) if mark]
     ordered = []
-    placed = False
+    at = 0
     for item in deductions:
         label, amount = item[0], item[1]
         note = item[2] if len(item) > 2 else ""
         ordered.append(("money", label, amount, note))
-        if not placed and str(label).startswith("NPL"):
-            ordered.extend(("mark", mark, None, "") for mark in marks)
-            placed = True
-    if not placed:
-        ordered.extend(("mark", mark, None, "") for mark in marks)
+        if str(label).startswith(("NPL", "遲到", "早退")):
+            at = len(ordered)
+    ordered[at:at] = [("mark", mark, None, "") for mark in marks]
     return ordered
 
 

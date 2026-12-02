@@ -49,6 +49,43 @@ def missing_punch_marks(text, month=None):
     return marks
 
 
+def _day_minutes(text, month):
+    """`2/11 334分鐘、4/11 30分鐘` into {'2/11': 334, '4/11': 30} for this pay month."""
+    found = {}
+    for part in re.split(r"[、,，;；]", dates_in_month(text, month) if month else str(text or "")):
+        match = re.match(r"\s*(\d{1,2}/\d{1,2})\s*(\d+)", part)
+        if match:
+            found[match.group(1)] = found.get(match.group(1), 0) + int(match.group(2))
+    return found
+
+
+def _day_key(label):
+    day, month = (int(part) for part in label.split("/"))
+    return month, day
+
+
+def day_marks(row, month=None):
+    """One line per day with a missing punch, lateness or early leave: `18/11 上班缺卡，遲到30分鐘`.
+
+    Lateness and early leave only appear when they cost pay or overtime, so
+    admin staff only get their missing punches.
+    """
+    if row is None:
+        return []
+    days = {}
+    for mark in missing_punch_marks(_text(row, "punch_missing") or _text(row, "missing_text"), month):
+        label, _space, what = mark.partition(" ")
+        days.setdefault(label, []).append(what)
+    for label, minutes in _day_minutes(_text(row, "late_deduct_text"), month).items():
+        days.setdefault(label, []).append(f"遲到{minutes}分鐘")
+    for label, minutes in _day_minutes(_text(row, "early_deduct_text"), month).items():
+        days.setdefault(label, []).append(f"早退{minutes}分鐘")
+    if _text(row, "book") != "admin" and not _number(row, "salary_deduct_minutes"):
+        for label, minutes in _day_minutes(_text(row, "early_text"), month).items():
+            days.setdefault(label, []).append(f"早退{minutes}分鐘（扣加班）")
+    return [f"{label} {'，'.join(days[label])}" for label in sorted(days, key=_day_key)]
+
+
 def _number(row, key):
     try:
         number = float(_text(row, key) or 0)
@@ -60,8 +97,9 @@ def _number(row, key):
 def breakdown_lines(row, month=None, year=None, late=True):
     """Only what the rest of the slip does not already show.
 
-    The shop slip template has one minute total, so `late` adds the dates
-    behind it. The PDF slip prints them on its own deduction line.
+    The shop slip template has one minute total, so `late` adds the day by
+    day attendance behind it. The PDF slip prints those days in its
+    deduction column instead.
     """
     if row is None:
         return []
@@ -70,15 +108,7 @@ def breakdown_lines(row, month=None, year=None, late=True):
     sick_dates = dates_in_month(_text(row, "sick_dates"), month)
     if sick_dates:
         lines.append(f"病假 Sick leave: {sick_dates}")
-    late_dates = dates_in_month(_text(row, "late_deduct_text"), month)
-    early_part = int(round(_number(row, "early_deduct_mins")))
-    if late and late_dates:
-        total = int(round(_number(row, "late_deduct_mins"))) - early_part
-        lines.append(f"遲到 Late: {late_dates}（共 {total} 分鐘，已扣薪）")
-    left_early = dates_in_month(_text(row, "early_deduct_text"), month)
-    if late and left_early:
-        lines.append(f"早退 Left early: {left_early}（共 {early_part} 分鐘，已扣薪）")
-    early_dates = dates_in_month(_text(row, "early_text"), month)
-    if early_dates and _text(row, "book") != "admin" and not _number(row, "salary_deduct_minutes"):
-        lines.append(f"早退 Early leave: {early_dates}（已從加班時數扣減）")
+    marks = day_marks(row, month) if late else []
+    if marks:
+        lines.append("考勤 Attendance: " + "；".join(marks))
     return lines

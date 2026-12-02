@@ -112,29 +112,32 @@ def test_the_slip_lists_each_late_day_and_early_leave():
         "late_deduct_text": "2/11 15分鐘、3/11 20分鐘",
         "minute_deduct_amount": amount,
         "unpaid_amount": amount,
-        "late_text": "2/11 334分鐘、3/11 20分鐘",
+        "late_text": "2/11 334分鐘",
         "early_text": "9/11 29分鐘",
+        "missing_text": "3/11上班、18/11下班、30/10下班",
         "net": 19800 - amount,
         "mpf_employee": 0,
     })
+    days = ["2/11 遲到15分鐘", "3/11 上班缺卡，遲到20分鐘", "9/11 早退29分鐘（扣加班）", "18/11 下班缺卡"]
     content = slip_content(row, {"year": 2026, "month": 11})
+    if content["punch_marks"] != days:
+        raise SystemExit(content["punch_marks"])
     late = [item for item in content["deductions"] if item[0].startswith("遲到")]
     if len(late) != 1 or late[0][0] != "遲到 35 分鐘" or late[0][1] != amount:
         raise SystemExit(content["deductions"])
-    if "2/11 15分鐘、3/11 20分鐘" not in late[0][2]:
+    if "2/11" in late[0][2] or "/30/9.5/60*35" not in late[0][2]:
         raise SystemExit(late[0][2])
     if any(item[0].startswith("早退") for item in content["deductions"]):
         raise SystemExit("early leave is taken off overtime, not charged as money")
-    details = " | ".join(content["details"])
-    if "早退 Early leave: 9/11 29分鐘" not in details or "遲到 Late" in details:
-        raise SystemExit(details)
-    shop = " | ".join(breakdown_lines(row, 11, 2026))
-    if "遲到 Late: 2/11 15分鐘、3/11 20分鐘（共 35 分鐘" not in shop or "早退 Early leave" not in shop:
+    if content["details"]:
+        raise SystemExit(content["details"])
+    shop = breakdown_lines(row, 11, 2026)
+    if shop != ["考勤 Attendance: " + "；".join(days)]:
         raise SystemExit(shop)
     office = row.copy()
     office["book"] = "admin"
     office["late_deduct_text"] = ""
-    if breakdown_lines(office, 11, 2026):
+    if breakdown_lines(office, 11, 2026) != ["考勤 Attendance: 3/11 上班缺卡；18/11 下班缺卡"]:
         raise SystemExit(breakdown_lines(office, 11, 2026))
     both = row.copy()
     total = minute_deduction(19800, 30, 80)
@@ -148,10 +151,12 @@ def test_the_slip_lists_each_late_day_and_early_leave():
     charged = [item for item in content["deductions"] if item[0].startswith(("遲到", "早退"))]
     if [item[0] for item in charged] != ["遲到 35 分鐘", "早退 45 分鐘"]:
         raise SystemExit(charged)
-    if round(sum(item[1] for item in charged), 2) != total or "6/11 45分鐘" not in charged[1][2]:
+    if round(sum(item[1] for item in charged), 2) != total:
         raise SystemExit(charged)
+    if "6/11 早退45分鐘" not in content["punch_marks"]:
+        raise SystemExit(content["punch_marks"])
     shop = " | ".join(breakdown_lines(both, 11, 2026))
-    if "遲到 Late: 2/11 15分鐘、3/11 20分鐘（共 35 分鐘" not in shop or "早退 Left early: 6/11 45分鐘（共 45 分鐘" not in shop:
+    if "6/11 早退45分鐘" not in shop or "3/11 上班缺卡，遲到20分鐘" not in shop:
         raise SystemExit(shop)
 
 

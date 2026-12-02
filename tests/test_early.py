@@ -461,7 +461,7 @@ def test_slip_shows_the_staff_number_and_puts_a_missing_punch_under_npl():
         [("NPL 無薪假", 556), ("遲到 38 分鐘", 37.07), ("Rent 租金", 1497.49), ("Water 水費", 4.3)],
         ["8/11 全天缺卡"],
     )]
-    if order != ["NPL 無薪假", "8/11 全天缺卡", "遲到 38 分鐘", "Rent 租金", "Water 水費"]:
+    if order != ["NPL 無薪假", "遲到 38 分鐘", "8/11 全天缺卡", "Rent 租金", "Water 水費"]:
         raise SystemExit(order)
     content = slip_content(pd.Series({
         "employee_no": "ESL004",
