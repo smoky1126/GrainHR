@@ -1,7 +1,7 @@
 """Detail lines printed on every salary slip.
 
-Figures already printed on the slip itself, such as annual leave, NPL,
-lateness and early leave, are not repeated here.
+Figures already printed on the slip itself, such as annual leave and NPL,
+are not repeated here.
 """
 
 import re
@@ -49,8 +49,20 @@ def missing_punch_marks(text, month=None):
     return marks
 
 
-def breakdown_lines(row, month=None, year=None):
-    """Only what the rest of the slip does not already show."""
+def _number(row, key):
+    try:
+        number = float(_text(row, key) or 0)
+    except ValueError:
+        return 0.0
+    return number if number == number else 0.0
+
+
+def breakdown_lines(row, month=None, year=None, late=True):
+    """Only what the rest of the slip does not already show.
+
+    The shop slip template has one minute total, so `late` adds the dates
+    behind it. The PDF slip prints them on its own deduction line.
+    """
     if row is None:
         return []
     del year
@@ -58,4 +70,11 @@ def breakdown_lines(row, month=None, year=None):
     sick_dates = dates_in_month(_text(row, "sick_dates"), month)
     if sick_dates:
         lines.append(f"病假 Sick leave: {sick_dates}")
+    late_dates = dates_in_month(_text(row, "late_deduct_text"), month)
+    if late and late_dates:
+        total = int(round(_number(row, "late_deduct_mins")))
+        lines.append(f"遲到 Late: {late_dates}（共 {total} 分鐘，已扣薪）")
+    early_dates = dates_in_month(_text(row, "early_text"), month)
+    if early_dates and _text(row, "book") != "admin" and not _number(row, "salary_deduct_minutes"):
+        lines.append(f"早退 Early leave: {early_dates}（已從加班時數扣減）")
     return lines

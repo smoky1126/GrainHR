@@ -637,6 +637,10 @@ def page_attendance():
     info, readonly, draft, staff, _table = _context(steps=True, edit=True, build=False)
     status = step_status(info, draft, staff, _table)
     page_header("出勤紀錄", _month_label(info["key"]), purpose="核對打卡、更表、遲到和加班。已出糧的月份只供查看。")
+    from app.views.cctv import month_alert
+    from payroll.core.history import is_issued
+    if not is_issued(info["key"]):
+        month_alert(draft)
     daily, late = st.tabs(["每日紀錄", "遲到統計"], on_change="rerun", key="attendance-tabs")
     if daily.open:
         with daily:

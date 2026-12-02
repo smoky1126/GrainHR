@@ -69,9 +69,17 @@ def _minute_lines(row, info, late_pay):
     if late_pay <= 0.009:
         return []
     month = info.get("month") if isinstance(info, dict) else None
-    charged = int(round(_num(row, "salary_deduct_minutes")))
+    charged = int(round(_num(row, "late_deduct_mins") or _num(row, "salary_deduct_minutes")))
     full = _num(row, "full_salary") or _num(row, "basic_salary")
     month_days = int(_num(row, "month_days") or 0)
+    by_day = _text(row, "late_deduct_text")
+    if by_day:
+        shown = dates_in_month(by_day, month) if month else by_day
+        return [(
+            f"遲到 {charged} 分鐘",
+            late_pay,
+            _minute_note(shown, _minute_formula(full, month_days, charged)),
+        )]
 
     def total(text):
         kept = dates_in_month(text, month) if month else str(text or "")
@@ -186,7 +194,7 @@ def _detail_lines(row, info):
     from payroll.documents.breakdown import breakdown_lines
     month = info.get("month") if isinstance(info, dict) else None
     year = info.get("year") if isinstance(info, dict) else None
-    return breakdown_lines(row, month, year)
+    return breakdown_lines(row, month, year, late=False)
 
 
 def _plain(value):
@@ -307,7 +315,7 @@ def slip_content(row, info=None):
         "holiday_dates": _holiday_dates(row, info),
         "unpaid_days": _num(row, "unpaid_days"),
         "birthday_days": _num(row, "birthday_days"),
-        "absent_mins": _num(row, "salary_deduct_minutes") or _num(row, "absent_mins"),
+        "absent_mins": _num(row, "late_deduct_mins") or _num(row, "salary_deduct_minutes") or _num(row, "absent_mins"),
         "payments": payments,
         "deductions": deductions,
         "punch_marks": _punch_marks(row, info),

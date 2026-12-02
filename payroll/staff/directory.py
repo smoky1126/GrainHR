@@ -293,6 +293,8 @@ def staff_directory(info, staff):
             "birth_date": _date_text(record.get("birth_date")),
             "marital": _person_text(record, "marital"),
             "phone": _person_text(record, "phone"),
+            "email": _person_text(record, "email"),
+            "briefing": _person_text(record, "briefing"),
             "address": _person_text(record, "address"),
             "hkid": _person_text(record, "hkid"),
             "bank_name": _person_text(record, "bank_name"),

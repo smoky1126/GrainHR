@@ -135,6 +135,8 @@ LATE_DEDUCT_MINUTES = 15
 OFFICE_HALF_DAY_MINUTES = 240
 BONUS_MONTHS = (3, 6, 9, 12)
 LATE_GRACE_MINUTES = 5
+# A first clock-in this late is usually the punch after lunch. HR checks CCTV for the real arrival.
+CCTV_LATE_MINUTES = 60
 
 
 def serious_late(text, limit=LATE_DEDUCT_MINUTES):

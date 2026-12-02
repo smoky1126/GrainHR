@@ -198,6 +198,60 @@ def test_import_edit_export_and_two_saves():
                 os.environ[key] = value
 
 
+def test_optional_email_and_mainland_briefing():
+    from payroll.staff.staff import briefing_code, clear_staff_cache, load_staff
+    from payroll.staff.staff_write import add_staff
+    from payroll.staff.store import import_from_excel
+
+    if briefing_code(["簡介會", "", "員工編號"], ["", "ELS2024-1", "ESL001"]) != "ELS2024-1":
+        _fail("briefing code was not read from the untitled column")
+    home = scratch_dir("staff-briefing")
+    saved = {key: os.environ.get(key) for key in ("PAYROLL_HOME", "PAYROLL_STAFF", "GRAINHR_DB")}
+    os.environ["PAYROLL_HOME"] = str(home)
+    os.environ["GRAINHR_DB"] = str(home / "staff.db")
+    os.environ["PAYROLL_STAFF"] = str(home / "missing.xlsx")
+    clear_staff_cache()
+    try:
+        path = home / "Staff_info_20260101.xlsx"
+        book = Workbook()
+        sheet = book.active
+        sheet.title = "BG & MD"
+        for column, name in enumerate(["員工編號", "中文姓名", "僱傭狀況", "個人電郵"], start=1):
+            sheet.cell(5, column, name)
+        sheet.cell(6, 1, "A001")
+        sheet.cell(6, 2, "甲")
+        sheet.cell(6, 3, "在職")
+        mainland = book.create_sheet("內地勞工")
+        for column, name in enumerate(["簡介會", None, "員工編號", "中文姓名", "僱傭狀況"], start=1):
+            if name:
+                mainland.cell(5, column, name)
+        mainland.cell(6, 2, "ELS2024-1")
+        mainland.cell(6, 3, "ESL001")
+        mainland.cell(6, 4, "乙")
+        mainland.cell(6, 5, "已離職")
+        book.save(path)
+        import_from_excel(path)
+        clear_staff_cache()
+        people = _people(load_staff())
+        if _text(people["ESL001"]["briefing"]) != "ELS2024-1":
+            _fail(people["ESL001"].get("briefing"))
+        if _text(people["A001"].get("email")) != "":
+            _fail("a blank email should stay blank")
+        add_staff("BG & MD", "A010", "丙", {"僱傭狀況": "在職", "個人電郵": ""})
+        clear_staff_cache()
+        added = _people(load_staff())["A010"]
+        if _text(added.get("email")) != "":
+            _fail(added.get("email"))
+    finally:
+        clear_staff_cache()
+        for key, value in saved.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
+
+
 if __name__ == "__main__":
     test_import_edit_export_and_two_saves()
+    test_optional_email_and_mainland_briefing()
     print("staff store ok")

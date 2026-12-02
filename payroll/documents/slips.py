@@ -188,7 +188,7 @@ def _join_text(value):
 
 def _charged_minutes(row):
     """Minutes typed for a pay deduction, or the older absent-minute note."""
-    for key in ("salary_deduct_minutes", "absent_mins"):
+    for key in ("late_deduct_mins", "salary_deduct_minutes", "absent_mins"):
         try:
             number = float(row.get(key) or 0)
         except (TypeError, ValueError, AttributeError):

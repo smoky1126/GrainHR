@@ -21,7 +21,7 @@ from payroll.core.settings import prefixes
 _PREFIX = prefixes()
 _PERSONAL = (
     ("gender", "性別"), ("birth_date", "出生日期"), ("marital", "婚姻狀況"),
-    ("hkid", "身份證號碼"), ("phone", "手提電話"), ("address", "住址"),
+    ("hkid", "身份證號碼"), ("phone", "手提電話"), ("email", "個人電郵"), ("address", "住址"),
     ("bank_name", "銀行"), ("bank_account", "銀行賬號"),
     ("emergency_name", "緊急聯絡人"), ("emergency_relation", "關係"), ("emergency_phone", "聯絡電話"),
     ("emergency_name_2", "緊急聯絡人 2"), ("emergency_relation_2", "關係 2"), ("emergency_phone_2", "聯絡電話 2"),
@@ -204,8 +204,14 @@ def _profile(row, info, locked, salary_locked=None):
                 continue
             value = row.get(key)
             shown = _iso(value) if key == "birth_date" else _text(value)
+            if key == "email":
+                st.write(f"{label}：{shown or '—'}")
+                continue
             if shown:
                 st.write(f"{label}：{shown}")
+        if row.get("group") in {"bg_esl", "md_esl"} or row.get("sheet") == "內地勞工":
+            code = _text(row.get("briefing"))
+            st.write(f"簡介會：{'已出席（' + code + '）' if code else '未出席'}")
     with history:
         _history(row["employee_no"], see_private=_office_open(row.get("group")))
     return action
@@ -213,20 +219,25 @@ def _profile(row, info, locked, salary_locked=None):
 
 def _field_map(group):
     join = "到職日期" if group in {"bg_esl", "md_esl"} else "入職日期"
-    return [
+    fields = [
         ("員工名稱", "text"), ("英文姓名", "text"), ("性別", "性別"), ("出生日期", "date"),
         ("婚姻狀況", "婚姻狀況"), ("住址", "text"), ("身份證號碼", "text"), ("手提電話號碼", "text"),
+        ("個人電郵", "text"),
         ("職位", "text"), ("就業形式", "就業形式"), (join, "date"), ("離職日期", "date"), ("部門", "部門"),
         ("銀行名稱", "銀行名稱"), ("銀行賬號", "text"),
         ("緊急聯絡人", "text"), ("緊急聯絡人關係", "text"), ("緊急聯絡人電話號碼", "text"),
         ("合約編號", "text"), ("批准信地址", "text"), ("合約完結日期", "date"),
     ]
+    if group in {"bg_esl", "md_esl"}:
+        fields.append(("簡介會", "text"))
+    return fields
 
 
 def _row_value(row, column):
     mapping = {
         "員工名稱": "roster_hint", "英文姓名": "name_en", "性別": "gender", "出生日期": "birth_date",
         "婚姻狀況": "marital", "住址": "address", "身份證號碼": "hkid", "手提電話號碼": "phone",
+        "個人電郵": "email", "簡介會": "briefing",
         "職位": "position", "就業形式": "employment", "入職日期": "join_date", "到職日期": "join_date",
         "離職日期": "leave_date",
         "部門": "department", "銀行名稱": "bank_name", "銀行賬號": "bank_account",
@@ -289,7 +300,8 @@ def _collect(options, group, row, prefix, hide_bank=False):
         current = _original(row, column) if row else ""
         key = f"staff-{prefix}-{column}"
         if kind == "text":
-            fields[column] = st.text_input(column, value=current, key=key)
+            help_text = "可留空，不是必須填寫。" if column == "個人電郵" else None
+            fields[column] = st.text_input(column, value=current, key=key, help=help_text)
         elif kind == "date":
             picked = st.date_input(
                 column, value=date.fromisoformat(current) if current else None, key=key, format="YYYY-MM-DD",
@@ -421,6 +433,8 @@ _EXPORT_COLUMNS = (
     ("annual", "剩餘年假"),
     ("rest", "剩餘休假"),
     ("phone", "手提電話"),
+    ("email", "個人電郵"),
+    ("briefing", "簡介會"),
     ("bank_name", "銀行名稱"),
 )
 
@@ -594,6 +608,9 @@ def render(info, readonly, staff, demo, month_label, salary_locked=None):
         if group_key in {"bg_esl", "md_esl"} and "contract_end" in view.columns:
             view["合約完結"] = view["contract_end"].map(_iso)
             order.insert(6, "合約完結")
+        if group_key in {"bg_esl", "md_esl"}:
+            view["簡介會"] = ["已出席" if _text(row.get("briefing")) else "未出席" for row in shown]
+            order.append("簡介會")
         st.dataframe(
             view, hide_index=True, width="stretch",
             column_order=order,

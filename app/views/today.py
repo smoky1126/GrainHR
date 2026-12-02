@@ -428,8 +428,10 @@ def render():
                 st.rerun()
     if notice:
         st.warning(notice)
-    query = st.text_input("搜尋姓名", key="today-query").strip()
     frame, missing = _load_board(picked)
+    from app.views.cctv import today_alert
+    today_alert(frame)
+    query = st.text_input("搜尋姓名", key="today-query").strip()
     if query and len(frame):
         frame = frame[frame["Name"].astype(str).str.contains(query, regex=False)]
     _due, late, overtime, absent = _counts(frame, picked)

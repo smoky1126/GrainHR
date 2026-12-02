@@ -33,7 +33,9 @@ from payroll.staff.staff import (
 )
 
 from app.views.attendance import _days_for
-from app.context import DEMO, _absence_pending, _number, _ot_pending, _patch, _pull_daka, _remember, _text
+from app.context import (
+    DEMO, _absence_pending, _cctv_pending, _number, _ot_pending, _patch, _pull_daka, _remember, _text,
+)
 from app.views.overview import _mark
 
 @st.dialog("全部批准")
@@ -41,7 +43,7 @@ def _confirm_approve_all(month_key, pairs, skipped):
     count = len(pairs)
     st.write(f"將批准 {count} 人。")
     if skipped:
-        st.write(f"有 {skipped} 人的加班備註或缺勤未確認，會跳過。")
+        st.write(f"有 {skipped} 人的加班備註、缺勤或 CCTV 未確認，會跳過。")
     if not st.button("確定批准", type="primary"):
         return
     info = parse_month(month_key)
@@ -78,10 +80,14 @@ def step_problems(info, status, draft, readonly):
     else:
         _mark("4. 審核", "todo", f"還有 {len(waiting)} 人未批准。")
     st.progress((len(people) - len(waiting)) / len(people), text=f"{len(people) - len(waiting)} / {len(people)} 已批准")
-    pending = waiting[waiting.apply(lambda row: _ot_pending(row) or _absence_pending(row), axis=1)] if len(waiting) else waiting
+    from app.views.cctv import review_alert
+    review_alert(people)
+    pending = waiting[waiting.apply(
+        lambda row: _ot_pending(row) or _absence_pending(row) or _cctv_pending(row), axis=1,
+    )] if len(waiting) else waiting
     ready = waiting.drop(index=pending.index) if len(waiting) else waiting
     if len(pending):
-        st.warning(f"有 {len(pending)} 人的加班備註或缺勤未確認，全部批准會跳過他們。")
+        st.warning(f"有 {len(pending)} 人的加班備註、缺勤或 CCTV 未確認，全部批准會跳過他們。")
     if not readonly and len(ready) and st.button("全部批准"):
         pairs = []
         from app.access import books as visible_books
@@ -173,17 +179,27 @@ def _clock_panel(booked, draft, row, book, staff_id, readonly):
             lines.append(_text(row.get("early_text")))
     if facts["compare"]:
         lines.append(facts["compare"])
+    office = book == "admin"
+    charged = _number(row.get("late_deduct_mins"))
+    if not office and charged:
+        lines.append(f"扣薪：遲到 {int(charged)} 分鐘，{hk(row.get('minute_deduct_amount'))}")
+        if _text(row.get("late_deduct_text")):
+            lines.append(_text(row.get("late_deduct_text")))
     st.markdown("  \n".join(lines))
-    if facts["forgot"]:
-        shown = "、".join(f"{day} {minutes}分鐘" for day, minutes in facts["forgot"])
+    forgot = facts["forgot"] if office else []
+    if forgot:
+        shown = "、".join(f"{day} {minutes}分鐘" for day, minutes in forgot)
         st.warning(f"這些遲到很長，可能是忘記打上班卡：{shown}")
     if facts["can_cover"]:
         st.info(f"加班 {facts['ot_span']}。遲到可以用這些時間補鐘。")
-    if not (facts["forgot"] or facts["can_cover"]):
+    if not (forgot or facts["can_cover"]):
         return
     stored = _text(row.get("time_choice"))
     labels = ["未確認", "真的遲到", "用加班補鐘", "忘記打上班卡"]
     codes = {"未確認": "", "真的遲到": "real", "用加班補鐘": "cover", "忘記打上班卡": "forgot"}
+    if not office:
+        labels = labels[:3]
+        codes.pop("忘記打上班卡")
     current = next((label for label, code in codes.items() if code == stored), "未確認")
     if readonly:
         st.caption(f"遲到確認：{current}")
@@ -215,6 +231,8 @@ def _problem_card(info, draft, row, book, readonly):
             badges.append(("加班未確認", "todo"))
         if _absence_pending(row):
             badges.append(("缺勤未確認", "block"))
+        if _cctv_pending(row):
+            badges.append(("要看 CCTV", "block"))
         if approved_now:
             badges.append(("已批准", "ok"))
         if badges:
@@ -223,6 +241,9 @@ def _problem_card(info, draft, row, book, readonly):
         note = html.escape(chinese_note(row.review) or "有加班，請選擇支薪或補鐘。")
         callout(note)
         _clock_panel(booked, draft, row, book, staff_id, readonly)
+        from app.views.cctv import editor as cctv_editor
+        if cctv_editor(booked, row, f"{book}-{staff_id}", readonly, _days_for(info, _text(row.roster_name))):
+            st.rerun()
         saved_memo = _text(row.get("ot_text"))
         suggested = _text(row.get("ot_suggest"))
         memo = saved_memo
@@ -316,9 +337,11 @@ def _problem_card(info, draft, row, book, readonly):
         else:
             if _absence_pending(row):
                 foot[0].caption("缺勤未確認，暫時不能批准。")
+            elif _cctv_pending(row):
+                foot[0].caption("CCTV 未核對，暫時不能批准。")
             toggled = foot[1].toggle(
                 "批准", value=approved, key=f"yes-{book}-{staff_id}",
-                disabled=_absence_pending(row),
+                disabled=_absence_pending(row) or _cctv_pending(row),
             )
             edited = memo != st.session_state.get(f"otbase-{book}-{staff_id}", memo)
             if toggled != approved or (toggled and edited):
@@ -359,7 +382,10 @@ def _advanced(info, draft, row, staff_id, readonly, book="bg"):
         if key == "salary_deduct_days":
             help_text = "半天或整天。0 是不扣。0.5 是半天。"
         elif key == "salary_deduct_minutes":
-            help_text = "店舖和工場。寫字樓不適用。金額 = 月薪 ÷ 當月日數 ÷ 9.5 小時 ÷ 60 × 分鐘。0 是不扣。"
+            help_text = (
+                "店舖和工場。寫字樓不適用。0 是按遲到分鐘自動扣（CCTV 核對過的日子用你填的分鐘）。"
+                "填了就改用這個總數。金額 = 月薪 ÷ 當月日數 ÷ 9.5 小時 ÷ 60 × 分鐘。"
+            )
         elif key == "statutory_days":
             count = holiday_count(info, book)
             if book == "admin":

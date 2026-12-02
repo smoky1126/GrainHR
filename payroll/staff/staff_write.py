@@ -27,6 +27,8 @@ _CHECK = {
     "住址": "address",
     "身份證號碼": "hkid",
     "手提電話號碼": "phone",
+    "個人電郵": "email",
+    "簡介會": "briefing",
     "銀行賬號": "bank_account",
     "銀行名稱": "bank_name",
     "緊急聯絡人": "emergency_name",

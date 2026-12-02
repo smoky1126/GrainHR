@@ -500,7 +500,10 @@ def _breakdown(row, office=False):
             detail = "、".join(f"{day} {minutes}分鐘" for day, minutes in found)
             notes.append(f"{label} {detail}，共 {total} 分鐘")
         if notes:
-            st.caption("。".join(notes) + "。店舖和工場在「扣薪分鐘」填要扣的分鐘，按實際分鐘計薪。0 是不扣。")
+            st.caption("。".join(notes) + "。遲到會自動按分鐘扣薪；早退已從加班時數扣減。要改總數就在「扣薪分鐘」填。")
+        charged = _amount(row.get("late_deduct_mins"))
+        if charged:
+            st.caption(f"現在扣遲到 {int(charged)} 分鐘：{_text(row.get('late_deduct_text')) or '按扣薪分鐘'}。")
 
 
 def _amount(value):
@@ -630,7 +633,10 @@ def _adjustment_inputs(row, person, readonly, prefix):
     if _text(person.get("book")) != "admin":
         deduct_mins = st.number_input(
             "扣薪分鐘", value=_amount(row.get("salary_deduct_minutes")), step=1.0, min_value=0.0, disabled=readonly,
-            help="店舖和工場。寫字樓不適用。金額 = 月薪 ÷ 當月日數 ÷ 9.5 小時 ÷ 60 × 分鐘。0 是不扣。",
+            help=(
+                "店舖和工場。寫字樓不適用。0 是按遲到分鐘自動扣（CCTV 核對過的日子用核對的分鐘）。"
+                "填了就改用這個總數。金額 = 月薪 ÷ 當月日數 ÷ 9.5 小時 ÷ 60 × 分鐘。"
+            ),
             format="%.0f",
             key=f"early-deduct-mins-{prefix}",
         )
@@ -669,8 +675,26 @@ def _adjustment_inputs(row, person, readonly, prefix):
     }
 
 
+def _confirm_cctv(info, row, person, readonly):
+    from app.views.cctv import editor
+    from payroll.core.config import book_info
+    prefix = f"early-{info['key']}-{person['book']}-{_text(row.get('staff_id'))}"
+    try:
+        saved = editor(book_info(info, person["book"]), row, prefix, readonly)
+    except SystemExit as error:
+        st.error(str(error))
+        return
+    if not saved:
+        return
+    st.session_state.pop("drafts", None)
+    st.session_state.pop("draft_stamps", None)
+    st.session_state.pop("early-preview", None)
+    st.rerun()
+
+
 def _confirm_absence(info, row, person, readonly):
     """Answer each missing punch here. The review page can still be locked."""
+    _confirm_cctv(info, row, person, readonly)
     pending = [part for part in _text(row.get("absence_pending")).split("、") if part and part.lower() != "nan"]
     if not pending or readonly:
         return

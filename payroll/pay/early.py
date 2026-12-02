@@ -189,6 +189,9 @@ def early_hold(row):
     pending = _text(row.get("absence_pending"))
     if pending:
         return f"請先確認缺勤：{pending}。"
+    cctv = _text(row.get("cctv_pending"))
+    if cctv:
+        return f"請先看 CCTV 核對上班時間：{cctv}。"
     return ""
 
 
@@ -206,6 +209,8 @@ def needs_approval(row, prior=False):
         return "請先在審核選擇勤工獎發放或不發放。"
     if _text(row.get("absence_pending")):
         return "請先在審核確認缺勤。"
+    if _text(row.get("cctv_pending")):
+        return "請先在審核看 CCTV 核對上班時間。"
     approved = _text(row.get("approved")).upper() in {"Y", "是"}
     if not approved and review and review.lower() != "nan":
         return "請先在審核批准這個人。"

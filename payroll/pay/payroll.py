@@ -199,6 +199,70 @@ def parse_absence_choices(text):
     return found
 
 
+def parse_cctv(text):
+    """`2/11:15、5/11:0` into {label: minutes late seen on CCTV}. 0 means on time."""
+    found = {}
+    for part in re.split(r"[、,;；\n]", _text(text)):
+        match = re.fullmatch(r"\s*(\d{1,2}/\d{1,2})\s*[:：]\s*(\d+)\s*", part)
+        if match:
+            found[match.group(1)] = int(match.group(2))
+    return found
+
+
+def cctv_text(marks):
+    return "、".join(f"{label}:{int(minutes)}" for label, minutes in marks.items())
+
+
+def cctv_days(text):
+    """Flagged days from attendance: [(label, what DAKA shows)]."""
+    found = []
+    for part in _text(text).split("、"):
+        match = re.match(r"\s*(\d{1,2}/\d{1,2})\s*(.*)", part)
+        if match:
+            found.append((match.group(1), match.group(2).strip()))
+    return found
+
+
+def _day_order(label):
+    day, month = (int(part) for part in label.split("/"))
+    return month, day
+
+
+def late_charges(late_text, flagged_text, marks):
+    """Late minutes to charge per day, the flagged days still waiting for CCTV, and the worst lateness.
+
+    A flagged day uses the CCTV minutes once they are saved. Until then it is
+    not charged, but it still counts against the attendance bonus.
+    """
+    flagged = dict(cctv_days(flagged_text))
+    parts = _minute_parts(late_text)
+    charged = {}
+    pending = []
+    worst = 0
+    for label, minutes in parts:
+        if label in flagged:
+            if label not in marks:
+                pending.append(label)
+                worst = max(worst, minutes)
+                continue
+            minutes = marks[label]
+        worst = max(worst, minutes)
+        if minutes > 0:
+            charged[label] = charged.get(label, 0) + minutes
+    seen = {label for label, _minutes in parts}
+    for label in flagged:
+        if label in seen:
+            continue
+        if label not in marks:
+            pending.append(label)
+            continue
+        worst = max(worst, marks[label])
+        if marks[label] > 0:
+            charged[label] = marks[label]
+    days = sorted(charged.items(), key=lambda item: _day_order(item[0]))
+    return days, pending, worst
+
+
 def _link_office(pay_table, facts):
     """Fill a blank office roster name. Never overwrite one that is already set."""
     if facts is None or facts.empty or "name" not in facts.columns:
@@ -556,6 +620,11 @@ def _blank_row(name, shops, problem, roster_name=""):
         "absent_days": 0,
         "absent_mins": 0,
         "absent_text": "",
+        "late_deduct_mins": 0,
+        "late_deduct_text": "",
+        "cctv_dates": "",
+        "cctv_late": "",
+        "cctv_pending": "",
         "late_mins_detected": 0,
         "early_mins_detected": 0,
         "ot_hours_detected": 0,
@@ -776,8 +845,21 @@ def _build_draft(info, facts, book):
         salary_deduct_days = 0 if left else _num(adj.get("salary_deduct_days"))
         if salary_deduct_days:
             unpaid = round_money(unpaid + unpaid_amount(full_basic, days, salary_deduct_days))
+        time_choice = _text(adj.get("time_choice"))
+        cctv_marks = parse_cctv(adj.get("cctv_late"))
+        late_rule = not left and not manual_case and book != "admin"
+        late_days, cctv_pending, late_worst = [], [], None
+        if late_rule:
+            late_days, cctv_pending, late_worst = late_charges(
+                detected.get("late_text"), detected.get("cctv_dates"), cctv_marks,
+            )
+            if time_choice == "forgot":
+                cctv_pending = []
+        late_found = sum(minutes for _label, minutes in late_days)
+        auto_minutes = 0 if time_choice == "cover" else late_found
         salary_deduct_minutes = 0 if left else minutes_for_pay(book, adj.get("salary_deduct_minutes"))
-        minute_amount = minute_deduction(full_basic, days, salary_deduct_minutes) if salary_deduct_minutes else 0
+        charged_minutes = salary_deduct_minutes or auto_minutes
+        minute_amount = minute_deduction(full_basic, days, charged_minutes) if charged_minutes else 0
         if minute_amount:
             unpaid = round_money(unpaid + minute_amount)
         mainland = scheme == "rent"
@@ -832,6 +914,8 @@ def _build_draft(info, facts, book):
         worst_late = _worst_minutes(detected["late_dates"])
         if not worst_late and detected["late_mins"]:
             worst_late = detected["late_mins"]
+        if late_worst is not None:
+            worst_late = late_worst
         if left or manual_case or (partial and _override(adj.bonus_override) is None):
             bonus = 0
         else:
@@ -913,7 +997,6 @@ def _build_draft(info, facts, book):
             reason = _bonus_reason(
                 bonus_ok, partial, worst_late, detected, unpaid_days, sick_days, pending_absence,
             )
-            time_choice = _text(adj.get("time_choice"))
             if time_choice in {"cover", "forgot"} and str(reason).startswith("遲到"):
                 reason = _bonus_reason(
                     bonus_ok, partial, 0, detected, unpaid_days, sick_days, pending_absence,
@@ -935,13 +1018,31 @@ def _build_draft(info, facts, book):
                 detected.get("late_text"), detected.get("early_text"),
                 detected.get("late_mins"), detected.get("early_mins"), detected.get("ot_hours"),
             )
-            if clock["forgot"] or clock["can_cover"]:
+            if late_rule:
+                flagged = dict(cctv_days(detected.get("cctv_dates")))
+                if cctv_pending:
+                    flags.append(
+                        "請看 CCTV 核對上班時間："
+                        + "、".join(f"{label}（{flagged.get(label) or '打卡不齊'}）" for label in cctv_pending)
+                    )
+                checked = [(label, cctv_marks[label]) for label in flagged if label in cctv_marks]
+                if checked:
+                    flags.append(
+                        "CCTV 已核對："
+                        + "、".join(f"{label} 遲到 {minutes} 分鐘" if minutes else f"{label} 準時" for label, minutes in checked)
+                    )
+                ask = bool(late_found) and _num(detected.get("ot_hours")) > 0
+            else:
+                ask = clock["forgot"] or clock["can_cover"]
+            if ask:
                 if time_choice == "forgot":
                     flags.append("已確認：過長遲到是忘記打上班卡，不算遲到。")
                 elif time_choice == "cover":
                     flags.append("已確認：遲到用加班補鐘。")
                 elif time_choice == "real":
                     flags.append("已確認：這是遲到。")
+                elif late_rule:
+                    flags.append("有加班。遲到會按分鐘扣薪；如用加班補鐘，請選擇。")
                 else:
                     flags.append("請確認遲到。過長的分鐘可能是忘記打卡；有加班可以補鐘。")
             if leaving and prior_total and leaver_choice not in {"pay", "skip"}:
@@ -998,6 +1099,13 @@ def _build_draft(info, facts, book):
             "salary_deduct_days": 0 if left else salary_deduct_days,
             "salary_deduct_minutes": 0 if left else salary_deduct_minutes,
             "minute_deduct_amount": 0 if left else minute_amount,
+            "late_deduct_mins": 0 if left else charged_minutes,
+            "late_deduct_text": "" if salary_deduct_minutes or not auto_minutes else "、".join(
+                f"{label} {minutes}分鐘" for label, minutes in late_days
+            ),
+            "cctv_dates": _text(detected.get("cctv_dates")) if late_rule else "",
+            "cctv_late": cctv_text(cctv_marks) if late_rule else "",
+            "cctv_pending": "、".join(cctv_pending),
             "other_income": other_income,
             "leave_pay": leave_pay,
             "unused_annual_days": leave_days if not left else 0,

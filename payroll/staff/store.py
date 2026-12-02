@@ -245,13 +245,20 @@ def _sheet_people(path, sheet):
         else:
             seen[name] = 0
         headers.append(name)
+    from payroll.staff.staff import briefing_code
+
     people = []
     for _, row in raw.iloc[header_index + 1:].iterrows():
+        values = row.tolist()
         data = {}
-        for name, value in zip(headers, row.tolist()):
-            if not name:
+        for name, value in zip(headers, values):
+            title = _text(name).rstrip("*")
+            if not title:
                 continue
-            data[name] = _stored(value)
+            data[title] = _stored(value)
+        code = briefing_code(headers, values)
+        if code:
+            data["簡介會"] = code
         if not _text(data.get("員工編號")):
             continue
         people.append(data)
@@ -339,6 +346,70 @@ def import_from_excel(path, force=False):
     clear_staff_cache()
     snapshot_if_due()
     return path
+
+
+def fill_briefings(path=None):
+    """Copy 簡介會 from the staff workbook into mainland rows that do not have one yet."""
+    if not imported():
+        return 0
+    with connect() as db:
+        if _meta(db, "briefing_filled") == "1":
+            return 0
+    from payroll.staff.staff import _text, latest_staff_file
+
+    if path is None:
+        try:
+            path = latest_staff_file()
+        except SystemExit:
+            return 0
+    path = Path(path)
+    if not path.exists():
+        return 0
+    try:
+        _headers_row, people = _sheet_people(path, "內地勞工")
+    except (OSError, ValueError):
+        return 0
+    found = {}
+    for data in people:
+        number = _text(data.get("員工編號"))
+        code = _text(data.get("簡介會"))
+        if number and code:
+            found[number] = code
+    updated = 0
+    when = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    with immediate() as db:
+        if _meta(db, "briefing_filled") == "1":
+            return 0
+        rows = db.execute(
+            "SELECT id, employee_no, data FROM staff WHERE sheet = ?",
+            ("內地勞工",),
+        ).fetchall()
+        for row in rows:
+            code = found.get(_text(row["employee_no"]))
+            if not code:
+                continue
+            try:
+                data = json.loads(row["data"] or "{}")
+            except json.JSONDecodeError:
+                data = {}
+            if _text(data.get("簡介會")):
+                continue
+            data["簡介會"] = code
+            db.execute(
+                "UPDATE staff SET data = ?, updated_at = ? WHERE id = ?",
+                (json.dumps(data, ensure_ascii=False), when, row["id"]),
+            )
+            updated += 1
+        for sheet in ("BG & MD", "內地勞工"):
+            _ensure_columns(db, sheet, ["個人電郵"])
+        _ensure_columns(db, "內地勞工", ["簡介會"])
+        _set_meta(db, "briefing_filled", "1")
+        if updated:
+            bump(db)
+    if updated:
+        from payroll.staff.staff import clear_staff_cache
+        clear_staff_cache()
+    return updated
 
 
 def _person(row):

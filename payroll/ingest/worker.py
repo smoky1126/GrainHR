@@ -130,10 +130,15 @@ def _one_month(key, books, force, excel):
     pay_changed = _import_pay(info, force)
     leave_changed = _import_leave(info, force)
     changed = daka_changed or roster_changed or pay_changed or leave_changed
-    need_attendance = force or daka_changed or roster_changed or not store.has_frame("facts", key)
+    from payroll.core.settings import app_version
+    version = app_version()
+    inputs = info["daka"].exists() and info["rosters"].exists()
+    new_code = inputs and store.meta_get(f"built_with:{key}") != version
+    need_attendance = force or new_code or daka_changed or roster_changed or not store.has_frame("facts", key)
     need_drafts = need_attendance or pay_changed or not _drafts_ready(key)
-    if need_attendance and info["daka"].exists() and info["rosters"].exists():
+    if need_attendance and inputs:
         _rebuild_attendance(info, books, excel)
+        store.meta_set(f"built_with:{key}", version)
         changed = True
     elif need_drafts and store.has_frame("facts", key):
         _rebuild_drafts(info, books, excel=False)

@@ -55,6 +55,7 @@ def empty_summary():
         "early_text": "",
         "ot_dates": [],
         "absent_dates": "",
+        "cctv_dates": "",
     }
 
 
@@ -312,6 +313,7 @@ def merge_days(facts, punches, assume_until=None):
         return {}, pd.DataFrame()
     from payroll.attendance.daka import daka_names, punch_for
     from payroll.core.labels import STATUS, punch_label
+    from payroll.core.money import CCTV_LATE_MINUTES
 
     names_in_daka = daka_names(punches)
     grouped = {}
@@ -383,6 +385,7 @@ def merge_days(facts, punches, assume_until=None):
             roster_cell = f"{_text(morning.get('roster'))} / {_text(afternoon.get('roster'))}"
         late = early = overtime = 0
         leave_kind = ""
+        cctv = False
         if _open_shift(date, name, assume_until) and kind == "shift" and not (has_in and has_out):
             person["worked"] += 1
             person["worked_shops"][chosen_shop] += 1
@@ -421,6 +424,7 @@ def merge_days(facts, punches, assume_until=None):
             if early:
                 person["early"] += early
                 person["early_dates"].append(f"{label} {int(early)}分鐘")
+            cctv = late >= CCTV_LATE_MINUTES
             punch_code = in_code or punch.get("code") or ""
             shift_codes = {shop_code(row.get("shop")) for row in shifts} or {shop_code(chosen_shop)}
             mismatched = []
@@ -446,6 +450,7 @@ def merge_days(facts, punches, assume_until=None):
         elif kind == "shift" and not has_in:
             status = STATUS["missing clock-in"]
             person["missing"].append(punch_label(label, "in"))
+            cctv = True
         elif kind == "shift" and not has_out:
             roster_for_late = chosen.get("roster")
             if two_shifts and morning is not None:
@@ -457,6 +462,7 @@ def merge_days(facts, punches, assume_until=None):
                 person["late"] += late
                 person["late_dates"].append(f"{label} {int(late)}分鐘")
                 status = f"遲到 {int(late)} 分鐘、{status}"
+            cctv = late >= CCTV_LATE_MINUTES
         elif kind == "leave" and not has_in and not has_out:
             leave_kind = detail
             status = LEAVE_LABEL.get(detail, STATUS["leave"])
@@ -486,6 +492,8 @@ def merge_days(facts, punches, assume_until=None):
             status = f"{status}、{transfer}" if status else transfer
         elif two_shifts:
             status = f"{STATUS['two shifts']}；{status}"
+        if cctv:
+            person["cctv"].append(f"{label} {int(late)}分鐘" if late else f"{label} 上班缺卡")
         evidence.append({
             "Name": name,
             "Date": date,
@@ -502,6 +510,7 @@ def merge_days(facts, punches, assume_until=None):
             "Early": int(early) if early else 0,
             "OT": overtime or 0,
             "Leave kind": leave_kind,
+            "CCTV": 1 if cctv else 0,
         })
     summaries = {name: _finish(person) for name, person in people.items()}
     return summaries, pd.DataFrame(evidence)
@@ -534,6 +543,7 @@ def _fresh():
         "not_in_daka": False,
         "ot_dates": [],
         "absent_shifts": [],
+        "cctv": [],
     }
 
 
@@ -550,6 +560,7 @@ def _finish(person):
         person["wrong"] = []
         person["day_off"] = []
         person["no_shift"] = []
+        person["cctv"] = []
     assigned = [(shop, count) for shop, count in sorted(person["assigned"].items()) if count]
     leave_parts = []
     for kind, count in (
@@ -594,6 +605,7 @@ def _finish(person):
         "shops": ",".join(shop for shop, count in assigned),
         "assigned_shops": len(assigned),
         "absent_dates": _join(person["absent_shifts"]),
+        "cctv_dates": _join(person["cctv"]),
     })
     return summary
 

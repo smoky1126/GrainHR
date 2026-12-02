@@ -76,6 +76,21 @@ def pick_staff_file(files):
     return max(ranked)[1]
 
 
+def staff_record_folders():
+    """The configured staff folder, then Staff Record under the HR drive."""
+    folders = []
+    if STAFF_RECORD_DIR:
+        folders.append(Path(STAFF_RECORD_DIR))
+    from payroll.core.settings import server_settings
+    server = server_settings()
+    root = server.get("linux_root") if os.name != "nt" else server.get("windows_root")
+    if root:
+        extra = Path(str(root)) / "Staff Record"
+        if extra not in folders:
+            folders.append(extra)
+    return folders
+
+
 def latest_staff_file():
     override = os.environ.get("PAYROLL_STAFF", "").strip()
     if override:
@@ -83,17 +98,30 @@ def latest_staff_file():
         if not path.exists():
             raise SystemExit(f"找不到員工檔：{path}")
         return path
-    if not STAFF_RECORD_DIR.exists():
-        raise SystemExit(f"找不到員工資料夾：{STAFF_RECORD_DIR}")
+    for folder in staff_record_folders():
+        if not folder.exists():
+            continue
+        files = list(folder.glob("Staff_info_*.xlsx"))
+        if files:
+            return pick_staff_file(files)
+    shown = STAFF_RECORD_DIR or "員工資料夾"
+    raise SystemExit(f"找不到員工檔：{shown}")
 
-    def build():
-        files = list(STAFF_RECORD_DIR.glob("Staff_info_*.xlsx"))
-        if not files:
-            raise SystemExit(f"{STAFF_RECORD_DIR} 沒有 Staff_info_*.xlsx")
-        return pick_staff_file(files)
 
-    from payroll.core.listings import remember
-    return remember(("staff-file", str(STAFF_RECORD_DIR)), STAFF_RECORD_DIR, build)
+def briefing_code(headers, values):
+    """The 簡介會 code. The file keeps it in the next column when that column has no title."""
+    titles = [_text(name).rstrip("*") for name in headers]
+    for index, title in enumerate(titles):
+        if title != "簡介會":
+            continue
+        own = _text(values[index]) if index < len(values) else ""
+        if own:
+            return own
+        nxt = index + 1
+        if nxt < len(titles) and not titles[nxt] and nxt < len(values):
+            return _text(values[nxt])
+        return ""
+    return ""
 
 
 def _header_row(raw):
@@ -112,6 +140,7 @@ _KEEP = [
     "緊急聯絡人", "緊急聯絡人關係", "緊急聯絡人電話號碼",
     "緊急聯絡人_1", "緊急聯絡人關係_1", "緊急聯絡人電話號碼_1",
     "合約完結日期", "合約編號", "批准信地址",
+    "個人電郵", "簡介會",
 ]
 
 
@@ -132,6 +161,10 @@ def _read_sheet(path, sheet):
     data = raw.iloc[header_index + 1:].copy()
     data.columns = headers
     data = data.dropna(how="all")
+    data["簡介會"] = [
+        briefing_code(list(data.columns), list(row))
+        for row in data.itertuples(index=False, name=None)
+    ]
     join_column = "入職日期" if "入職日期" in data.columns else "到職日期"
     keep = [join_column if column == "入職日期" else column for column in _KEEP]
     for column in keep:
@@ -237,6 +270,8 @@ def _annotate(staff, source, grey):
     staff["contract_end"] = staff["合約完結日期"]
     staff["contract_no"] = staff["合約編號"].map(_text)
     staff["permit_address"] = staff["批准信地址"].map(_text)
+    staff["email"] = staff["個人電郵"].map(_text)
+    staff["briefing"] = staff["簡介會"].map(_text)
     staff["active"] = staff["status"].eq("在職")
     staff["part_time"] = staff["employment"].str.contains("兼職", na=False)
     staff["_zh"] = staff["name_zh"].map(chinese)
@@ -280,6 +315,11 @@ def _load_from_store():
         raise SystemExit("請先儲存並關閉員工檔，然後再執行。")
     if not imported():
         latest_staff_file()
+    try:
+        from payroll.staff.store import fill_briefings
+        fill_briefings()
+    except (OSError, SystemExit):
+        pass
     rev = revision()
     key = ("db", str(db_path()))
     found = _loaded.get(key)
@@ -771,6 +811,7 @@ def blank_adjustment(person):
         "sick_hours": "",
         "bonus_leaver": "",
         "time_choice": "",
+        "cctv_late": "",
     }
 
 
