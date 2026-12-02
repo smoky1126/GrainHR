@@ -9,19 +9,31 @@ def caption():
 
     when = meta_get("updated_at") or "尚未更新"
     st.caption(f"資料更新時間：{when}")
+    error = (meta_get("last_error") or "").strip()
+    attempt = (meta_get("worker_at") or "").strip()
+    if error:
+        st.warning(f"上次更新沒有完成：{error}")
+    elif attempt and when != "尚未更新" and attempt > when:
+        st.caption(f"更新已開始（{attempt}），尚未完成。完成後時間才會前進。")
     if meta_keys(STALE):
         st.caption("剛才儲存的改動已記錄。系統正在更新考勤，完成後會重新計算金額（約一兩分鐘）。")
 
 
 def offer(month_key):
-    """Sidebar control. A click runs one update and reloads the page."""
+    """Sidebar control. A click reloads the roster for the month on screen."""
+    from app.context import _month_label
+
     caption()
-    if st.button("立即更新", key="ingest-now", help="立刻讀新的打卡和更表，不用等下一分鐘。"):
+    label = _month_label(month_key)
+    if st.button("立即更新", key="ingest-now", help=f"重新讀取{label}的更表和打卡。"):
+        from payroll.ingest.store import Busy
         from payroll.ingest.worker import run_once
 
         try:
-            with st.spinner("正在更新資料"):
-                run_once(months=[month_key], force=True)
+            with st.spinner(f"正在更新{label}的更表和出勤"):
+                run_once(months=[month_key], force=True, excel=False, wait=False)
+        except Busy:
+            st.warning("上一個更新還未結束，所以這次沒有開始。稍後再按一次。")
         except Exception as error:
             st.error(str(error))
         else:

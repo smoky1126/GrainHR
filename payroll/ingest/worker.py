@@ -63,11 +63,11 @@ def ensure(month=None):
         return
 
 
-def run_once(months=None, books=None, force=False, excel=True, locked=False):
+def run_once(months=None, books=None, force=False, excel=True, locked=False, wait=True):
     """File new exports, import what changed, and rebuild drafts."""
     if locked:
         return _run_body(months, books, force, excel)
-    with store.exclusive(block=True):
+    with store.exclusive(block=wait):
         return _run_body(months, books, force, excel)
 
 
@@ -235,12 +235,14 @@ def _import_rosters(info, force):
     from datetime import date as date_cls
     from payroll.attendance.today import cells_from_book, roster_files
 
-    _info, found, missing = roster_files(date_cls(info["year"], info["month"], 1))
+    day = date_cls(info["year"], info["month"], 1)
+    _info, found, missing = roster_files(day)
     changed = force or any(store.file_changed(path) for _shop, path, _sheet in found)
     if not changed and store.roster_ready(info["key"]):
         return False
     if found and (force or changed):
         _copy_rosters(info)
+        _info, found, missing = roster_files(day)
     rows = []
     failed = list(missing)
     for shop, path, sheet in found:

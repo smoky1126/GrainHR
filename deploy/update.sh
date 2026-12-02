@@ -22,4 +22,5 @@ if [ -f "$ROOT/deploy/install_ingest.sh" ]; then
   bash "$ROOT/deploy/install_ingest.sh" || echo "Ingest timer was not installed."
 fi
 sudo systemctl restart grainhr
+sudo systemctl restart grainhr-ingest.service || true
 echo "GrainHR restarted."
