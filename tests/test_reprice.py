@@ -1,0 +1,117 @@
+"""A save reprices one person from the stored attendance and matches a full rebuild."""
+
+import os
+import sys
+from datetime import datetime
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+import pandas as pd
+from openpyxl import Workbook
+
+from payroll.core.config import parse_month, scratch_dir
+
+
+def _same(left, right):
+    keys = list(left.index)
+    for key in keys:
+        if key not in right.index:
+            return key, "missing", ""
+        one, other = left[key], right[key]
+        if pd.isna(one) and pd.isna(other):
+            continue
+        if key == "detected_raw":
+            import json
+            if json.loads(one) != json.loads(other):
+                return key, one, other
+            continue
+        try:
+            if abs(float(one) - float(other)) < 0.05:
+                continue
+        except (TypeError, ValueError):
+            pass
+        if str(one) != str(other):
+            return key, one, other
+    return None
+
+
+def test_one_person_matches_a_full_draft():
+    home = scratch_dir("reprice")
+    os.environ["PAYROLL_HOME"] = str(home)
+    os.environ["PAYROLL_STAFF"] = str(home / "staff.xlsx")
+    os.environ["GRAINHR_NO_INGEST"] = "1"
+    book = Workbook()
+    sheet = book.active
+    sheet.title = "BG & MD"
+    sheet.append(["員工編號", "中文姓名", "英文姓名", "職位", "部門", "入職日期", "離職日期", "僱傭狀況", "就業形式"])
+    sheet.append(["C1", "全勤", "Ada", "", "", datetime(2020, 1, 1), None, "在職", "全職"])
+    book.save(home / "staff.xlsx")
+    data = home / "data"
+    data.mkdir(parents=True, exist_ok=True)
+    pd.DataFrame([{
+        "employee_no": "C1", "staff_id": "243-1", "slip_name": "全勤", "roster_name": "Ada",
+        "basic_salary": 20000, "scheme": "mpf", "rent_rate": 0, "rent_base": "basic",
+        "water": 0, "bonus_eligible": 1, "rest_days_month": 4,
+        "allowance_desc": "", "allowance_amount": 0, "allowance_note": "", "allowance_section": "",
+    }]).to_excel(data / "pay_table.xlsx", index=False)
+    info = parse_month("2026-11")
+    info["folder"].mkdir(parents=True, exist_ok=True)
+    info["system"].mkdir(parents=True, exist_ok=True)
+    facts = []
+    punches = ["姓名,日期,上班,下班"]
+    for day, roster, clock_in, clock_out in (
+        (2, "07:00-16:30", "12:34", "16:30"),
+        (3, "09:00-18:00", "", ""),
+        (4, "09:00-18:00", "09:00", "18:00"),
+    ):
+        facts.append({
+            "name": "Ada", "date": datetime(2026, 11, day), "roster": roster,
+            "shop": "S3_Make", "wrong_site": 0,
+        })
+        if clock_in:
+            punches.append(f"Ada,2026-11-{day:02d},{clock_in},{clock_out}")
+    pd.DataFrame(facts).to_excel(info["system"] / "daily_facts.xlsx", index=False)
+    info["daka"].write_text("\n".join(punches), encoding="utf-8")
+    from payroll.pay.payroll import build_draft, reprice_ids
+    from payroll.pay.review import save_one
+    before = build_draft(info, write=False)
+    if "detected_raw" not in before.columns or not str(before.iloc[0]["detected_raw"]):
+        raise SystemExit("the draft did not keep the attendance snapshot")
+    save_one(info, "243-1", {
+        "cctv_late": "2/11:20",
+        "absence_choices": "3/11:worked",
+        "salary_deduct_minutes": 10,
+        "approved": "Y",
+    })
+    fast = reprice_ids(info, before, ["243-1"])
+    full = build_draft(info, write=False)
+    if fast is None:
+        raise SystemExit("reprice refused a draft that has a snapshot")
+    left = fast[fast["staff_id"].astype(str) == "243-1"].iloc[0]
+    right = full[full["staff_id"].astype(str) == "243-1"].iloc[0]
+    differ = _same(left, right)
+    if differ:
+        raise SystemExit(differ)
+    if float(left["salary_deduct_minutes"]) != 10 or str(left["approved"]) not in {"Y", "是"}:
+        raise SystemExit((left["salary_deduct_minutes"], left["approved"]))
+    if "3/11" in str(left["absence_pending"]):
+        raise SystemExit(left["absence_pending"])
+    others = fast[fast["staff_id"].astype(str) != "243-1"].reset_index(drop=True)
+    original = before[before["staff_id"].astype(str) != "243-1"].reset_index(drop=True)
+    if len(others) != len(original):
+        raise SystemExit((len(others), len(original)))
+    for index in range(len(others)):
+        differ = _same(others.iloc[index], original.iloc[index])
+        if differ:
+            raise SystemExit(("other", differ))
+
+
+def main():
+    test_one_person_matches_a_full_draft()
+    print("reprice ok")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

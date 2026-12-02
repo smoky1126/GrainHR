@@ -431,6 +431,27 @@ def _patch_cctv(key, book, edits):
     store.bump()
 
 
+def _reprice_books(info, books, edits):
+    """Update the saved people in the stored draft. False when a full rebuild is needed."""
+    from payroll.core.config import book_info
+    from payroll.pay.payroll import reprice_ids
+
+    staff_ids = []
+    for edit in edits or []:
+        staff_id = str(edit.get("staff_id") or "").strip()
+        if staff_id and staff_id not in staff_ids:
+            staff_ids.append(staff_id)
+    if not staff_ids:
+        return False
+    for book in books:
+        draft = store.get_frame("draft", info["key"], book)
+        updated = reprice_ids(book_info(info, book), draft, staff_ids)
+        if updated is None:
+            return False
+        store.put_frame("draft", info["key"], updated, book)
+    return True
+
+
 def after_edit(info, books=None, edits=None):
     """Rebuild the drafts for a save. Attendance is not read again.
 
@@ -446,8 +467,13 @@ def after_edit(info, books=None, edits=None):
     chosen = list(books or [info.get("book") or "bg"])
     try:
         with store.exclusive(block=False):
-            from payroll.core.config import parse_month
-            _rebuild_drafts(parse_month(info["key"]), chosen, excel=False)
+            from payroll.core.config import book_info, parse_month
+            base = parse_month(info["key"])
+            repriced = _reprice_books(base, chosen, edits)
+            if not repriced:
+                if not store.has_frame("facts", info["key"]):
+                    return None
+                _rebuild_drafts(base, chosen, excel=False)
             store.meta_set("updated_at", _now())
             store.bump()
     except store.Busy:

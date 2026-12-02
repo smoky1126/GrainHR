@@ -1,5 +1,6 @@
 """Turn attendance facts, the pay table and the adjustments sheet into a payroll draft."""
 
+import copy
 import math
 import re
 from datetime import date
@@ -835,6 +836,526 @@ def pay_sheet_rows(staff, pay_table, info=None):
     return pd.DataFrame(rows)
 
 
+def _dump_detected(detected):
+    """Attendance facts for one person, saved on the draft so a later save can reprice without DAKA."""
+    import json
+
+    def fix(value):
+        if isinstance(value, tuple):
+            return [fix(item) for item in value]
+        if isinstance(value, list):
+            return [fix(item) for item in value]
+        if isinstance(value, dict):
+            return {key: fix(item) for key, item in value.items()}
+        if isinstance(value, float) and value != value:
+            return None
+        return value
+
+    return json.dumps(fix(dict(detected)), ensure_ascii=False)
+
+
+def _load_detected(text):
+    import json
+    if not text or str(text).lower() == "nan":
+        return None
+    try:
+        return json.loads(str(text))
+    except json.JSONDecodeError:
+        return None
+
+
+def price_person(
+    info, book, person, by_number, opening, line_by_id, summaries,
+    days, duplicate_ids, early_ids, early_numbers, outside_monthly,
+):
+    """One payroll row from the attendance summary and this person's adjustments."""
+    from payroll.pay.early import EARLY_NOTE, include_in_month_pay
+    staff_id = _text(person.staff_id)
+    employee_no = _text(person.employee_no)
+    record = by_number.get(employee_no)
+    window = _employment_window(record, info, employee_no)
+    if window is None and record is None:
+        window = _month_bounds(info)
+    left = record is not None and window is None
+    planned = _planned_last(info, employee_no)
+    missing_record = record is None
+    adj = line_by_id.get(staff_id)
+    if adj is None:
+        adj = pd.Series(blank_adjustment(person))
+    bal = _lookup_balance(opening, staff_id, employee_no)
+    if bal is None:
+        bal = _empty_balance()
+    roster_name = _text(person.roster_name)
+    detected = summaries.get(roster_name, empty_summary()) if roster_name else empty_summary()
+    manual_case = employee_no in MANUAL_PAY
+    if manual_case:
+        detected = empty_summary()
+    raw_detected = copy.deepcopy(detected)
+    detected = copy.deepcopy(raw_detected)
+    full_basic = _num(person.basic_salary)
+    partial = (not left) and _partial(window, info)
+    basic = 0 if left else (full_basic if not partial else round_money(full_basic / days * ((window[1] - window[0]).days + 1)))
+    scheme = _text(person.scheme) or "mpf"
+    punch_missing = _text(detected.get("missing_dates"))
+    absence_labels = [part.strip() for part in _text(detected.get("absent_dates")).split("、") if part.strip()]
+    absence = parse_absence_choices(adj.get("absence_choices"))
+    pending_absence = [label for label in absence_labels if label not in absence]
+    confirmed_unpaid = sum(1 for label in absence_labels if absence.get(label) == "unpaid")
+    confirmed_sick = sum(1 for label in absence_labels if absence.get(label) == "sick")
+    confirmed_worked = sum(1 for label in absence_labels if absence.get(label) == "worked")
+    if not left and (confirmed_unpaid or confirmed_sick or confirmed_worked or pending_absence):
+        detected = dict(detected)
+        still = [
+            part for part in _text(detected.get("missing_dates")).split("、")
+            if part.strip() and part.strip() not in absence
+        ]
+        detected["missing_dates"] = "、".join(still)
+        detected["missing_days"] = len([part for part in still if part])
+        detected["unpaid_days"] = _num(detected.get("unpaid_days")) + confirmed_unpaid
+        detected["sick_days"] = _num(detected.get("sick_days")) + confirmed_sick
+        detected["days_worked"] = _num(detected.get("days_worked")) + confirmed_worked
+    unpaid_days = 0 if left else _picked_number(adj.unpaid_days, detected["unpaid_days"])
+    sick_days = 0 if left else _picked_number(adj.sick_days, detected["sick_days"])
+    sick_hours = 0 if left else _num(adj.get("sick_hours"))
+    charge_days = unpaid_days
+    if not left and _is_blank(adj.unpaid_days):
+        charge_days += sick_days
+    unpaid = 0 if left else unpaid_amount(full_basic, days, charge_days) + overtime_pay(full_basic, days, sick_hours)
+    salary_deduct_days = 0 if left else _num(adj.get("salary_deduct_days"))
+    if salary_deduct_days:
+        unpaid = round_money(unpaid + unpaid_amount(full_basic, days, salary_deduct_days))
+    time_choice = _text(adj.get("time_choice"))
+    cctv_marks = parse_cctv(adj.get("cctv_late"))
+    out_marks = parse_cctv(adj.get("cctv_early"))
+    late_rule = not left and not manual_case and book != "admin"
+    late_days, cctv_pending, late_worst = [], [], None
+    early_days, out_pending = [], []
+    if late_rule:
+        late_days, cctv_pending, late_worst = late_charges(
+            detected.get("late_text"), detected.get("cctv_dates"), cctv_marks,
+        )
+        if time_choice == "forgot":
+            cctv_pending = []
+        early_days, out_pending = early_charges(detected.get("cctv_out_dates"), out_marks)
+    if late_rule and not (partial and record is not None and (
+        _as_date(record.get("leave_date")) is not None or planned is not None
+    )):
+        late_days, early_days, late_worst = charge_worked(
+            True, absence, adj.get("worked_time"), late_days, early_days, late_worst,
+        )
+    late_found = sum(minutes for _label, minutes in late_days)
+    late_charged = 0 if time_choice == "cover" else late_found
+    early_charged = sum(minutes for _label, minutes in early_days)
+    auto_minutes = late_charged + early_charged
+    salary_deduct_minutes = 0 if left else minutes_for_pay(book, adj.get("salary_deduct_minutes"))
+    charged_minutes = salary_deduct_minutes or auto_minutes
+    minute_amount = minute_deduction(full_basic, days, charged_minutes) if charged_minutes else 0
+    if minute_amount:
+        unpaid = round_money(unpaid + minute_amount)
+    mainland = scheme == "rent"
+    electricity = 0 if left or not mainland else chosen_charge(adj.get("electricity_override"), person.get("electricity"))
+    water = 0 if left or not mainland else chosen_charge(adj.get("water_override"), person.get("water"))
+    if left or not mainland:
+        rent = 0
+    else:
+        rent = mainland_rent(basic, unpaid)
+    mpf_income = basic
+    if not left and book == "admin":
+        mpf_income = round_money(max(0, basic - unpaid))
+    mpf_ee = 0 if left else employee_mpf(mpf_income, scheme)
+    mpf_er = 0 if left else employer_mpf(mpf_income, scheme)
+    other_income = 0 if left else _num(adj.other_income)
+    paid_hours = 0 if left else _hours_paid(adj, detected["ot_hours"])
+    from payroll.staff.contracts import term_cutoff
+    contract = term_cutoff(record, window[1]) if record is not None and window is not None else None
+    contract_ends = contract is not None and window is not None and window[0] <= contract <= window[1]
+    leaving = partial and record is not None and (
+        _as_date(record.get("leave_date")) is not None or planned is not None or contract_ends
+    )
+    if left or not pay_detected_overtime(adj.get("ot_choice"), leaving, office=book == "admin"):
+        ot_pay = 0
+    else:
+        ot_pay = overtime_pay(full_basic, days, paid_hours)
+    manual = 0 if left else _num(adj.manual_delta)
+    subtotal = round_money(basic + other_income + ot_pay - rent - unpaid - water - electricity) if not left else 0
+    opening_rest = _num(bal.opening_rest) if not left else 0
+    entitlement = _num(person.rest_days_month) if not left else 0
+    joined = _as_date(record.get("join_date")) if record is not None else None
+    month_start, month_end = _month_bounds(info)
+    new_joiner = joined is not None and month_start <= joined <= month_end
+    if not left and book != "admin" and new_joiner:
+        entitlement = float(math.floor(_num(detected.get("days_worked")) / 5))
+    fewer_rest = False
+    if not left and book != "admin" and _num(bal.get("had_sick") if hasattr(bal, "get") else 0):
+        entitlement = max(0, entitlement - 1)
+        fewer_rest = True
+    statutory = 0 if left else _picked_number(adj.statutory_days, holiday_count(info, book))
+    taken = 0 if left else _picked_number(adj.taken_rest, detected["rest_days"])
+    rest_extra = 0 if book == "admin" else statutory
+    unused_calc = unused_rest(opening_rest, entitlement, rest_extra, taken) if not left else 0
+    unused = unused_calc if left or _override(adj.rest_override) is None else _override(adj.rest_override)
+    part_time = record is not None and bool(record.get("part_time"))
+    bonus_ok = (
+        bool(int(_num(person.bonus_eligible)))
+        and scheme != "rent"
+        and book != "admin"
+        and not part_time
+    )
+    worst_late = _worst_minutes(detected["late_dates"])
+    if not worst_late and detected["late_mins"]:
+        worst_late = detected["late_mins"]
+    if late_worst is not None:
+        worst_late = late_worst
+    if left or manual_case or (partial and _override(adj.bonus_override) is None):
+        bonus = 0
+    else:
+        bonus = attendance_bonus(
+            bonus_ok,
+            worst_late,
+            _num(detected["early_mins"]) + early_charged,
+            unpaid_days + (sick_days if _is_blank(adj.unpaid_days) else 0),
+            _num(adj.absent_days) + len(pending_absence),
+            _override(adj.bonus_override),
+        )
+    history = []
+    payout_month = int(info["month"]) in BONUS_MONTHS
+    if not left and book != "admin" and (payout_month or leaving):
+        history = quarter_history(info, staff_id, employee_no)
+    prior_total = sum(amount for _month, amount in history)
+    leaver_choice = _text(adj.get("bonus_leaver"))
+    typed_bonus = 0 if left else (_override(adj.bonus_override) or 0)
+    resigning = record is not None and (
+        _as_date(record.get("leave_date")) is not None or planned is not None or contract_ends
+    )
+    bonus_paid = 0 if left else final_bonus_paid(
+        leaving, payout_month, prior_total, leaver_choice, bonus, typed_bonus, resigning,
+    )
+    net = net_pay(basic, other_income, ot_pay, rent, unpaid, water, mpf_ee, manual, bonus_paid, electricity) if not left else 0
+    labels, closings = _annual_closing(bal, 0 if left else _picked_number(adj.annual_taken, detected["annual_days"]))
+    annual_taken = 0 if left else _picked_number(adj.annual_taken, detected["annual_days"])
+    leave_days = 0.0
+    for value in closings:
+        try:
+            leave_days += float(value or 0)
+        except (TypeError, ValueError):
+            continue
+    if not _is_blank(adj.get("unused_annual_days")):
+        leave_days = _num(adj.get("unused_annual_days"))
+    elif leaving and not leave_days and _num(adj.get("annual_taken")):
+        # The early-pay 年假 box was used for the unused days to be paid.
+        leave_days = _num(adj.get("annual_taken"))
+    leave_pay = 0.0 if left or not leaving else annual_leave_pay(full_basic, leave_days)
+    if leave_pay:
+        other_income = round_money(float(other_income or 0) + leave_pay)
+    if not left and leaving:
+        # Payment 收入: basic salary plus the other income lines. Allowances and deductions are outside it.
+        income = float(basic or 0) + float(other_income or 0) + float(ot_pay or 0) + float(bonus_paid or 0)
+        if manual > 0:
+            income += manual
+        mpf_income = round_money(max(0, income))
+        mpf_ee = employee_mpf(mpf_income, scheme)
+        mpf_er = employer_mpf(mpf_income, scheme)
+    if not left and (leave_pay or leaving):
+        subtotal = round_money(basic + other_income + ot_pay - rent - unpaid - water - electricity)
+        net = net_pay(basic, other_income, ot_pay, rent, unpaid, water, mpf_ee, manual, bonus_paid, electricity)
+    birthday_days = 0 if left else _picked_number(adj.birthday_days, detected["birthday_days"])
+    taken_dates = "" if left else _picked_text(adj.taken_dates, detected["rest_dates"])
+    flags = []
+    varying = _varying_pay(record, person.slip_name)
+    if varying:
+        flags.append(VARYING_PAY_NOTE)
+    elif missing_record:
+        flags.append(NOT_IN_STAFF)
+    elif left:
+        flags.append(LEFT)
+    elif not roster_name:
+        flags.append(NO_ROSTER_NAME)
+    if partial:
+        flags.append(_partial_note(record, window, planned=planned is not None))
+    if planned is not None and planned >= date.today() and not left:
+        flags.append("未到最後工作日的更表，先按更表計算，不當作缺卡。")
+    if fewer_rest:
+        flags.append("上月有病假，本月休假少一天")
+    if pending_absence:
+        flags.append("缺勤未確認：" + "、".join(pending_absence))
+    if employee_no in duplicate_ids:
+        flags.append(f"{DUPLICATE} {employee_no}")
+    if manual_case:
+        flags.append(MANUAL_PAY[employee_no])
+    elif not left:
+        flags.extend(problem_lines(detected))
+        reason = _bonus_reason(
+            bonus_ok, partial, worst_late, detected, unpaid_days, sick_days, pending_absence,
+        )
+        if time_choice in {"cover", "forgot"} and str(reason).startswith("遲到"):
+            reason = _bonus_reason(
+                bonus_ok, partial, 0, detected, unpaid_days, sick_days, pending_absence,
+            )
+            bonus = 0 if left or manual_case or (partial and _override(adj.bonus_override) is None) else attendance_bonus(
+                bonus_ok, 0, _num(detected["early_mins"]) + early_charged,
+                unpaid_days + (sick_days if _is_blank(adj.unpaid_days) else 0),
+                _num(adj.absent_days) + len(pending_absence),
+                _override(adj.bonus_override),
+            )
+        override = _override(adj.bonus_override)
+        if override is not None and reason:
+            flags.append(
+                f"舊糧單有勤工獎 ${override:g}，但按規則應為 $0（{reason}），已沿用舊糧單金額。"
+            )
+        elif reason and bonus_ok and override is None and not bonus:
+            flags.append(f"本月沒有勤工獎：{reason}")
+        clock = clock_review(
+            detected.get("late_text"), detected.get("early_text"),
+            detected.get("late_mins"), detected.get("early_mins"), detected.get("ot_hours"),
+        )
+        if late_rule:
+            flagged = dict(cctv_days(detected.get("cctv_dates")))
+            if cctv_pending:
+                flags.append(
+                    "請看 CCTV 核對上班時間："
+                    + "、".join(f"{label}（{flagged.get(label) or '打卡不齊'}）" for label in cctv_pending)
+                )
+            flagged_out = dict(cctv_days(detected.get("cctv_out_dates")))
+            if out_pending:
+                flags.append(
+                    "請看 CCTV 核對下班時間："
+                    + "、".join(f"{label}（{flagged_out.get(label) or '下班缺卡'}）" for label in out_pending)
+                )
+            checked = [
+                f"{label} 遲到 {cctv_marks[label]} 分鐘" if cctv_marks[label] else f"{label} 準時上班"
+                for label in flagged if label in cctv_marks
+            ] + [
+                f"{label} 早走 {out_marks[label]} 分鐘" if out_marks[label] else f"{label} 準時下班"
+                for label in flagged_out if label in out_marks
+            ]
+            if checked:
+                flags.append("CCTV 已核對：" + "、".join(checked))
+            ask = bool(late_found) and _num(detected.get("ot_hours")) > 0
+        else:
+            ask = clock["forgot"] or clock["can_cover"]
+        if ask:
+            if time_choice == "forgot":
+                flags.append("已確認：過長遲到是忘記打上班卡，不算遲到。")
+            elif time_choice == "cover":
+                flags.append("已確認：遲到用加班補鐘。")
+            elif time_choice == "real":
+                flags.append("已確認：這是遲到。")
+            elif late_rule:
+                flags.append("有加班。遲到會按分鐘扣薪；如用加班補鐘，請選擇。")
+            else:
+                flags.append("請確認遲到。過長的分鐘可能是忘記打卡；有加班可以補鐘。")
+        if leaving and prior_total and leaver_choice not in {"pay", "skip"}:
+            detail = "、".join(f"{month}月 ${amount:g}" for month, amount in history if amount)
+            flags.append(f"{detail} 已累積，未發放。請選擇發放或不發放。")
+    if not left and _text(adj.note):
+        note = chinese_note(_text(adj.note))
+        if note and not any("勤工獎" in flag for flag in flags):
+            flags.append(note)
+    suggestion = "" if left or manual_case else suggest_ot(detected)
+    final_transport = 0 if left else _num(adj.get("final_transport"))
+    final_health = 0 if left else _num(adj.get("final_health"))
+    if not left and leaving:
+        from payroll.pay.review import _allowance_desc
+        allowance_amount = final_transport + final_health
+        allowance_desc = _allowance_desc("", final_transport, final_health)
+    else:
+        allowance_amount = 0 if left else _num(person.allowance_amount)
+        allowance_desc = "" if left else _text(person.allowance_desc)
+    if _text(staff_id) in early_ids or (employee_no and employee_no in early_numbers):
+        flags.append(EARLY_NOTE)
+    row = {
+        "book": book,
+        "period": "" if left else _period_text(info, window),
+        "employee_no": employee_no,
+        "staff_id": staff_id,
+        "slip_name": _display_name(record, _text(person.slip_name)),
+        "name_en": _text(record.get("name_en")) if record is not None else "",
+        "name_zh": _text(record.get("name_zh")) if record is not None else "",
+        "roster_name": roster_name,
+        "department": _text(record.get("department")) if record is not None else "",
+        "position": _text(record.get("position")) if record is not None else "",
+        "join_date": "" if record is None else record.get("join_date"),
+        "shops": detected["shops"],
+        "roster_days": detected["roster_days"],
+        "days_worked": detected["days_worked"],
+        "missing_text": detected["missing_dates"],
+        "punch_missing": punch_missing,
+        "late_text": detected["late_text"],
+        "early_text": detected["early_text"],
+        "wrong_text": detected["wrong_dates"],
+        "day_off_text": detected["day_off_dates"],
+        "leave_text": detected["leave_text"],
+        "basic_salary": 0 if left else basic,
+        "full_salary": 0 if left else full_basic,
+        "counted_days": 0 if window is None else (window[1] - window[0]).days + 1,
+        "month_days": days,
+        "scheme": scheme,
+        "rent": rent,
+        "water": water,
+        "electricity": electricity,
+        "unpaid_days": unpaid_days,
+        "unpaid_amount": unpaid,
+        "salary_deduct_days": 0 if left else salary_deduct_days,
+        "salary_deduct_minutes": 0 if left else salary_deduct_minutes,
+        "minute_deduct_amount": 0 if left else minute_amount,
+        "late_deduct_mins": 0 if left else charged_minutes,
+        "late_deduct_text": "" if salary_deduct_minutes or not late_charged else "、".join(
+            f"{label} {minutes}分鐘" for label, minutes in late_days
+        ),
+        "early_deduct_mins": 0 if salary_deduct_minutes else early_charged,
+        "early_deduct_text": "" if salary_deduct_minutes or not early_charged else "、".join(
+            f"{label} {minutes}分鐘" for label, minutes in early_days
+        ),
+        "cctv_dates": _text(detected.get("cctv_dates")) if late_rule else "",
+        "cctv_late": cctv_text(cctv_marks) if late_rule else "",
+        "cctv_out_dates": _text(detected.get("cctv_out_dates")) if late_rule else "",
+        "cctv_early": cctv_text(out_marks) if late_rule else "",
+        "cctv_pending": "、".join(
+            [f"{label}上班" for label in cctv_pending] + [f"{label}下班" for label in out_pending]
+        ),
+        "absence_choices": "" if left else _text(adj.get("absence_choices")),
+        "worked_time": "" if left else _text(adj.get("worked_time")),
+        "worked_hours": "" if left else worked_hour_summary(absence, adj.get("worked_time")),
+        "hours_only": "" if left or not partial or record is None or (
+            _as_date(record.get("leave_date")) is None and planned is None
+        ) else "Y",
+        "other_income": other_income,
+        "leave_pay": leave_pay,
+        "unused_annual_days": leave_days if not left else 0,
+        "stated_extra": 0 if left else _num(adj.stated_extra),
+        "ot_pay": ot_pay,
+        "manual_delta": manual,
+        "subtotal": subtotal,
+        "mpf_employee": mpf_ee,
+        "mpf_employer": mpf_er,
+        "net": net,
+        "bonus": bonus,
+        "bonus_paid": bonus_paid,
+        "bonus_history": "、".join(f"{month}月 ${amount:g}" for month, amount in history),
+        "absence_pending": "、".join(pending_absence),
+        "sick_hours": sick_hours,
+        "allowance_desc": allowance_desc,
+        "allowance_amount": allowance_amount,
+        "final_transport": final_transport,
+        "final_health": final_health,
+        "standing_transport": 0 if left else _shown_allowances(person)[0],
+        "standing_health": 0 if left else _shown_allowances(person)[1],
+        "allowance_section": "" if left else _text(person.allowance_section),
+        "allowance_note": "" if left else _text(person.allowance_note),
+        "opening_rest": opening_rest,
+        "rest_entitlement": entitlement,
+        "statutory_days": statutory,
+        "roster_rest_days": detected["rest_days"],
+        "taken_rest": taken,
+        "taken_dates": taken_dates,
+        "unused_rest": unused,
+        "unused_rest_calc": unused_calc,
+        "sick_days": sick_days,
+        "annual_taken": annual_taken,
+        "annual_dates": "" if left else _text(detected.get("annual_dates")),
+        "sick_dates": "" if left else _text(detected.get("sick_dates")),
+        "unpaid_dates": "" if left else _text(detected.get("unpaid_dates")),
+        "birthday_days": birthday_days,
+        "al_1_label": labels[0] if len(labels) > 0 else "",
+        "al_1_days": closings[0] if len(closings) > 0 else "",
+        "al_2_label": labels[1] if len(labels) > 1 else "",
+        "al_2_days": closings[1] if len(closings) > 1 else "",
+        "absent_days": 0 if left else _num(adj.absent_days),
+        "absent_mins": 0 if left else _num(adj.absent_mins),
+        "absent_text": "" if left else _absent_memo(adj, sick_hours),
+        "late_mins_detected": 0 if left else detected["late_mins"],
+        "early_mins_detected": 0 if left else detected["early_mins"],
+        "ot_hours_detected": 0 if left else detected["ot_hours"],
+        "ot_text": "" if left else _text(adj.ot_text),
+        "ot_suggest": suggestion,
+        "salary_reference": "" if left else _text(adj.get("salary_reference")),
+        "allowance_reference": "" if left else _text(adj.get("allowance_reference")),
+        "ot_choice": "" if left else _text(adj.get("ot_choice")),
+        "time_choice": "" if left else _text(adj.get("time_choice")),
+        "ot_hours_paid": "" if left or _is_blank(adj.get("ot_hours_paid")) else _num(adj.get("ot_hours_paid")),
+        "bonus_override": "" if left or _is_blank(adj.bonus_override) else _num(adj.bonus_override),
+        "note": "" if left else _text(adj.note),
+        "missing_days": 0 if left else detected["missing_days"],
+        "wrong_site_days": 0 if left else detected["wrong_days"],
+        "roster_unpaid": detected["unpaid_days"],
+        "roster_sick": detected["sick_days"],
+        "roster_annual": detected["annual_days"],
+        "roster_birthday": detected["birthday_days"],
+        "roster_rest": detected["rest_days"],
+        "roster_rest_dates": detected["rest_dates"],
+        "review": "；".join(dict.fromkeys(flags)),
+        "approved": "" if left else _text(adj.approved),
+        "pay_this": False if employee_no in outside_monthly else include_in_month_pay(
+            not left, staff_id, employee_no, early_ids, early_numbers,
+        ),
+        "show_on_review": employee_no not in outside_monthly,
+        "show_not_on_slip": False,
+        "detected_raw": _dump_detected(raw_detected),
+    }
+    return row, roster_name
+
+
+def reprice_ids(info, draft, staff_ids):
+    """Replace these rows from the attendance stored on the draft. None when that snapshot is missing.
+
+    DAKA and the rosters are not read. A full build still does that when they change.
+    """
+    wanted = []
+    for item in staff_ids:
+        staff_id = _text(item)
+        if staff_id and staff_id not in wanted:
+            wanted.append(staff_id)
+    if not wanted or draft is None or "detected_raw" not in getattr(draft, "columns", []):
+        return None
+    if "staff_id" not in draft.columns:
+        return None
+    ids = draft["staff_id"].map(_text)
+    snapshots = {}
+    for staff_id in wanted:
+        hit = draft.index[ids == staff_id]
+        if not len(hit):
+            return None
+        raw = _load_detected(draft.at[hit[0], "detected_raw"])
+        if raw is None:
+            return None
+        name = _text(draft.at[hit[0], "roster_name"])
+        if name:
+            snapshots[name] = raw
+    book = info.get("book", "bg")
+    staff = load_staff()
+    pay_table = ensure_pay_table(staff, book=book)
+    lines = pd.read_excel(info["adjustments"], sheet_name="lines")
+    opening_path = opening_balance_path(info)
+    opening = pd.read_excel(opening_path) if opening_path else pd.DataFrame()
+    employed = employed_in(staff, info)
+    by_number = _index_staff(staff, employed)
+    line_by_id = {}
+    for _, row in lines.iterrows():
+        found = _text(row.staff_id) if "staff_id" in lines.columns else ""
+        if found:
+            line_by_id[found] = row
+    duplicate_ids = set(staff.loc[employed, "employee_no"].value_counts().loc[lambda counts: counts > 1].index)
+    from payroll.core.settings import no_monthly_pay
+    from payroll.pay.early import early_keys
+    outside = no_monthly_pay()
+    early_ids, early_numbers = early_keys(info)
+    updated = draft.astype("object")
+    for staff_id in wanted:
+        people = pay_table[pay_table["staff_id"].map(_text) == staff_id]
+        if not len(people):
+            return None
+        priced, _roster_name = price_person(
+            info, book, people.iloc[0], by_number, opening, line_by_id, snapshots,
+            info["days"], duplicate_ids, early_ids, early_numbers, outside,
+        )
+        index = updated.index[ids == staff_id][0]
+        for key, value in priced.items():
+            if key not in updated.columns:
+                updated[key] = pd.Series([None] * len(updated), dtype="object")
+            updated.at[index, key] = value
+    return updated
+
+
 def build_draft(info, facts=None, write=True):
     del write
     book = info.get("book", "bg")
@@ -890,427 +1411,13 @@ def _build_draft(info, facts, book):
     matched_names = set()
 
     for _, person in pay_table.iterrows():
-        staff_id = _text(person.staff_id)
-        employee_no = _text(person.employee_no)
-        record = by_number.get(employee_no)
-        window = _employment_window(record, info, employee_no)
-        if window is None and record is None:
-            window = _month_bounds(info)
-        left = record is not None and window is None
-        planned = _planned_last(info, employee_no)
-        missing_record = record is None
-        adj = line_by_id.get(staff_id)
-        if adj is None:
-            adj = pd.Series(blank_adjustment(person))
-        bal = _lookup_balance(opening, staff_id, employee_no)
-        if bal is None:
-            bal = _empty_balance()
-        roster_name = _text(person.roster_name)
+        row, roster_name = price_person(
+            info, book, person, by_number, opening, line_by_id, summaries,
+            days, duplicate_ids, early_ids, early_numbers, outside_monthly,
+        )
         if roster_name:
             matched_names.add(roster_name)
-        detected = summaries.get(roster_name, empty_summary()) if roster_name else empty_summary()
-        manual_case = employee_no in MANUAL_PAY
-        if manual_case:
-            detected = empty_summary()
-        full_basic = _num(person.basic_salary)
-        partial = (not left) and _partial(window, info)
-        basic = 0 if left else (full_basic if not partial else round_money(full_basic / days * ((window[1] - window[0]).days + 1)))
-        scheme = _text(person.scheme) or "mpf"
-        punch_missing = _text(detected.get("missing_dates"))
-        absence_labels = [part.strip() for part in _text(detected.get("absent_dates")).split("、") if part.strip()]
-        absence = parse_absence_choices(adj.get("absence_choices"))
-        pending_absence = [label for label in absence_labels if label not in absence]
-        confirmed_unpaid = sum(1 for label in absence_labels if absence.get(label) == "unpaid")
-        confirmed_sick = sum(1 for label in absence_labels if absence.get(label) == "sick")
-        confirmed_worked = sum(1 for label in absence_labels if absence.get(label) == "worked")
-        if not left and (confirmed_unpaid or confirmed_sick or confirmed_worked or pending_absence):
-            detected = dict(detected)
-            still = [
-                part for part in _text(detected.get("missing_dates")).split("、")
-                if part.strip() and part.strip() not in absence
-            ]
-            detected["missing_dates"] = "、".join(still)
-            detected["missing_days"] = len([part for part in still if part])
-            detected["unpaid_days"] = _num(detected.get("unpaid_days")) + confirmed_unpaid
-            detected["sick_days"] = _num(detected.get("sick_days")) + confirmed_sick
-            detected["days_worked"] = _num(detected.get("days_worked")) + confirmed_worked
-        unpaid_days = 0 if left else _picked_number(adj.unpaid_days, detected["unpaid_days"])
-        sick_days = 0 if left else _picked_number(adj.sick_days, detected["sick_days"])
-        sick_hours = 0 if left else _num(adj.get("sick_hours"))
-        charge_days = unpaid_days
-        if not left and _is_blank(adj.unpaid_days):
-            charge_days += sick_days
-        unpaid = 0 if left else unpaid_amount(full_basic, days, charge_days) + overtime_pay(full_basic, days, sick_hours)
-        salary_deduct_days = 0 if left else _num(adj.get("salary_deduct_days"))
-        if salary_deduct_days:
-            unpaid = round_money(unpaid + unpaid_amount(full_basic, days, salary_deduct_days))
-        time_choice = _text(adj.get("time_choice"))
-        cctv_marks = parse_cctv(adj.get("cctv_late"))
-        out_marks = parse_cctv(adj.get("cctv_early"))
-        late_rule = not left and not manual_case and book != "admin"
-        late_days, cctv_pending, late_worst = [], [], None
-        early_days, out_pending = [], []
-        if late_rule:
-            late_days, cctv_pending, late_worst = late_charges(
-                detected.get("late_text"), detected.get("cctv_dates"), cctv_marks,
-            )
-            if time_choice == "forgot":
-                cctv_pending = []
-            early_days, out_pending = early_charges(detected.get("cctv_out_dates"), out_marks)
-        if late_rule and not (partial and record is not None and (
-            _as_date(record.get("leave_date")) is not None or planned is not None
-        )):
-            late_days, early_days, late_worst = charge_worked(
-                True, absence, adj.get("worked_time"), late_days, early_days, late_worst,
-            )
-        late_found = sum(minutes for _label, minutes in late_days)
-        late_charged = 0 if time_choice == "cover" else late_found
-        early_charged = sum(minutes for _label, minutes in early_days)
-        auto_minutes = late_charged + early_charged
-        salary_deduct_minutes = 0 if left else minutes_for_pay(book, adj.get("salary_deduct_minutes"))
-        charged_minutes = salary_deduct_minutes or auto_minutes
-        minute_amount = minute_deduction(full_basic, days, charged_minutes) if charged_minutes else 0
-        if minute_amount:
-            unpaid = round_money(unpaid + minute_amount)
-        mainland = scheme == "rent"
-        electricity = 0 if left or not mainland else chosen_charge(adj.get("electricity_override"), person.get("electricity"))
-        water = 0 if left or not mainland else chosen_charge(adj.get("water_override"), person.get("water"))
-        if left or not mainland:
-            rent = 0
-        else:
-            rent = mainland_rent(basic, unpaid)
-        mpf_income = basic
-        if not left and book == "admin":
-            mpf_income = round_money(max(0, basic - unpaid))
-        mpf_ee = 0 if left else employee_mpf(mpf_income, scheme)
-        mpf_er = 0 if left else employer_mpf(mpf_income, scheme)
-        other_income = 0 if left else _num(adj.other_income)
-        paid_hours = 0 if left else _hours_paid(adj, detected["ot_hours"])
-        from payroll.staff.contracts import term_cutoff
-        contract = term_cutoff(record, window[1]) if record is not None and window is not None else None
-        contract_ends = contract is not None and window is not None and window[0] <= contract <= window[1]
-        leaving = partial and record is not None and (
-            _as_date(record.get("leave_date")) is not None or planned is not None or contract_ends
-        )
-        if left or not pay_detected_overtime(adj.get("ot_choice"), leaving, office=book == "admin"):
-            ot_pay = 0
-        else:
-            ot_pay = overtime_pay(full_basic, days, paid_hours)
-        manual = 0 if left else _num(adj.manual_delta)
-        subtotal = round_money(basic + other_income + ot_pay - rent - unpaid - water - electricity) if not left else 0
-        opening_rest = _num(bal.opening_rest) if not left else 0
-        entitlement = _num(person.rest_days_month) if not left else 0
-        joined = _as_date(record.get("join_date")) if record is not None else None
-        month_start, month_end = _month_bounds(info)
-        new_joiner = joined is not None and month_start <= joined <= month_end
-        if not left and book != "admin" and new_joiner:
-            entitlement = float(math.floor(_num(detected.get("days_worked")) / 5))
-        fewer_rest = False
-        if not left and book != "admin" and _num(bal.get("had_sick") if hasattr(bal, "get") else 0):
-            entitlement = max(0, entitlement - 1)
-            fewer_rest = True
-        statutory = 0 if left else _picked_number(adj.statutory_days, holiday_count(info, book))
-        taken = 0 if left else _picked_number(adj.taken_rest, detected["rest_days"])
-        rest_extra = 0 if book == "admin" else statutory
-        unused_calc = unused_rest(opening_rest, entitlement, rest_extra, taken) if not left else 0
-        unused = unused_calc if left or _override(adj.rest_override) is None else _override(adj.rest_override)
-        part_time = record is not None and bool(record.get("part_time"))
-        bonus_ok = (
-            bool(int(_num(person.bonus_eligible)))
-            and scheme != "rent"
-            and book != "admin"
-            and not part_time
-        )
-        worst_late = _worst_minutes(detected["late_dates"])
-        if not worst_late and detected["late_mins"]:
-            worst_late = detected["late_mins"]
-        if late_worst is not None:
-            worst_late = late_worst
-        if left or manual_case or (partial and _override(adj.bonus_override) is None):
-            bonus = 0
-        else:
-            bonus = attendance_bonus(
-                bonus_ok,
-                worst_late,
-                _num(detected["early_mins"]) + early_charged,
-                unpaid_days + (sick_days if _is_blank(adj.unpaid_days) else 0),
-                _num(adj.absent_days) + len(pending_absence),
-                _override(adj.bonus_override),
-            )
-        history = []
-        payout_month = int(info["month"]) in BONUS_MONTHS
-        if not left and book != "admin" and (payout_month or leaving):
-            history = quarter_history(info, staff_id, employee_no)
-        prior_total = sum(amount for _month, amount in history)
-        leaver_choice = _text(adj.get("bonus_leaver"))
-        typed_bonus = 0 if left else (_override(adj.bonus_override) or 0)
-        resigning = record is not None and (
-            _as_date(record.get("leave_date")) is not None or planned is not None or contract_ends
-        )
-        bonus_paid = 0 if left else final_bonus_paid(
-            leaving, payout_month, prior_total, leaver_choice, bonus, typed_bonus, resigning,
-        )
-        net = net_pay(basic, other_income, ot_pay, rent, unpaid, water, mpf_ee, manual, bonus_paid, electricity) if not left else 0
-        labels, closings = _annual_closing(bal, 0 if left else _picked_number(adj.annual_taken, detected["annual_days"]))
-        annual_taken = 0 if left else _picked_number(adj.annual_taken, detected["annual_days"])
-        leave_days = 0.0
-        for value in closings:
-            try:
-                leave_days += float(value or 0)
-            except (TypeError, ValueError):
-                continue
-        if not _is_blank(adj.get("unused_annual_days")):
-            leave_days = _num(adj.get("unused_annual_days"))
-        elif leaving and not leave_days and _num(adj.get("annual_taken")):
-            # The early-pay 年假 box was used for the unused days to be paid.
-            leave_days = _num(adj.get("annual_taken"))
-        leave_pay = 0.0 if left or not leaving else annual_leave_pay(full_basic, leave_days)
-        if leave_pay:
-            other_income = round_money(float(other_income or 0) + leave_pay)
-        if not left and leaving:
-            # Payment 收入: basic salary plus the other income lines. Allowances and deductions are outside it.
-            income = float(basic or 0) + float(other_income or 0) + float(ot_pay or 0) + float(bonus_paid or 0)
-            if manual > 0:
-                income += manual
-            mpf_income = round_money(max(0, income))
-            mpf_ee = employee_mpf(mpf_income, scheme)
-            mpf_er = employer_mpf(mpf_income, scheme)
-        if not left and (leave_pay or leaving):
-            subtotal = round_money(basic + other_income + ot_pay - rent - unpaid - water - electricity)
-            net = net_pay(basic, other_income, ot_pay, rent, unpaid, water, mpf_ee, manual, bonus_paid, electricity)
-        birthday_days = 0 if left else _picked_number(adj.birthday_days, detected["birthday_days"])
-        taken_dates = "" if left else _picked_text(adj.taken_dates, detected["rest_dates"])
-        flags = []
-        varying = _varying_pay(record, person.slip_name)
-        if varying:
-            flags.append(VARYING_PAY_NOTE)
-        elif missing_record:
-            flags.append(NOT_IN_STAFF)
-        elif left:
-            flags.append(LEFT)
-        elif not roster_name:
-            flags.append(NO_ROSTER_NAME)
-        if partial:
-            flags.append(_partial_note(record, window, planned=planned is not None))
-        if planned is not None and planned >= date.today() and not left:
-            flags.append("未到最後工作日的更表，先按更表計算，不當作缺卡。")
-        if fewer_rest:
-            flags.append("上月有病假，本月休假少一天")
-        if pending_absence:
-            flags.append("缺勤未確認：" + "、".join(pending_absence))
-        if employee_no in duplicate_ids:
-            flags.append(f"{DUPLICATE} {employee_no}")
-        if manual_case:
-            flags.append(MANUAL_PAY[employee_no])
-        elif not left:
-            flags.extend(problem_lines(detected))
-            reason = _bonus_reason(
-                bonus_ok, partial, worst_late, detected, unpaid_days, sick_days, pending_absence,
-            )
-            if time_choice in {"cover", "forgot"} and str(reason).startswith("遲到"):
-                reason = _bonus_reason(
-                    bonus_ok, partial, 0, detected, unpaid_days, sick_days, pending_absence,
-                )
-                bonus = 0 if left or manual_case or (partial and _override(adj.bonus_override) is None) else attendance_bonus(
-                    bonus_ok, 0, _num(detected["early_mins"]) + early_charged,
-                    unpaid_days + (sick_days if _is_blank(adj.unpaid_days) else 0),
-                    _num(adj.absent_days) + len(pending_absence),
-                    _override(adj.bonus_override),
-                )
-            override = _override(adj.bonus_override)
-            if override is not None and reason:
-                flags.append(
-                    f"舊糧單有勤工獎 ${override:g}，但按規則應為 $0（{reason}），已沿用舊糧單金額。"
-                )
-            elif reason and bonus_ok and override is None and not bonus:
-                flags.append(f"本月沒有勤工獎：{reason}")
-            clock = clock_review(
-                detected.get("late_text"), detected.get("early_text"),
-                detected.get("late_mins"), detected.get("early_mins"), detected.get("ot_hours"),
-            )
-            if late_rule:
-                flagged = dict(cctv_days(detected.get("cctv_dates")))
-                if cctv_pending:
-                    flags.append(
-                        "請看 CCTV 核對上班時間："
-                        + "、".join(f"{label}（{flagged.get(label) or '打卡不齊'}）" for label in cctv_pending)
-                    )
-                flagged_out = dict(cctv_days(detected.get("cctv_out_dates")))
-                if out_pending:
-                    flags.append(
-                        "請看 CCTV 核對下班時間："
-                        + "、".join(f"{label}（{flagged_out.get(label) or '下班缺卡'}）" for label in out_pending)
-                    )
-                checked = [
-                    f"{label} 遲到 {cctv_marks[label]} 分鐘" if cctv_marks[label] else f"{label} 準時上班"
-                    for label in flagged if label in cctv_marks
-                ] + [
-                    f"{label} 早走 {out_marks[label]} 分鐘" if out_marks[label] else f"{label} 準時下班"
-                    for label in flagged_out if label in out_marks
-                ]
-                if checked:
-                    flags.append("CCTV 已核對：" + "、".join(checked))
-                ask = bool(late_found) and _num(detected.get("ot_hours")) > 0
-            else:
-                ask = clock["forgot"] or clock["can_cover"]
-            if ask:
-                if time_choice == "forgot":
-                    flags.append("已確認：過長遲到是忘記打上班卡，不算遲到。")
-                elif time_choice == "cover":
-                    flags.append("已確認：遲到用加班補鐘。")
-                elif time_choice == "real":
-                    flags.append("已確認：這是遲到。")
-                elif late_rule:
-                    flags.append("有加班。遲到會按分鐘扣薪；如用加班補鐘，請選擇。")
-                else:
-                    flags.append("請確認遲到。過長的分鐘可能是忘記打卡；有加班可以補鐘。")
-            if leaving and prior_total and leaver_choice not in {"pay", "skip"}:
-                detail = "、".join(f"{month}月 ${amount:g}" for month, amount in history if amount)
-                flags.append(f"{detail} 已累積，未發放。請選擇發放或不發放。")
-        if not left and _text(adj.note):
-            note = chinese_note(_text(adj.note))
-            if note and not any("勤工獎" in flag for flag in flags):
-                flags.append(note)
-        suggestion = "" if left or manual_case else suggest_ot(detected)
-        final_transport = 0 if left else _num(adj.get("final_transport"))
-        final_health = 0 if left else _num(adj.get("final_health"))
-        if not left and leaving:
-            from payroll.pay.review import _allowance_desc
-            allowance_amount = final_transport + final_health
-            allowance_desc = _allowance_desc("", final_transport, final_health)
-        else:
-            allowance_amount = 0 if left else _num(person.allowance_amount)
-            allowance_desc = "" if left else _text(person.allowance_desc)
-        if _text(staff_id) in early_ids or (employee_no and employee_no in early_numbers):
-            flags.append(EARLY_NOTE)
-        rows.append({
-            "book": book,
-            "period": "" if left else _period_text(info, window),
-            "employee_no": employee_no,
-            "staff_id": staff_id,
-            "slip_name": _display_name(record, _text(person.slip_name)),
-            "name_en": _text(record.get("name_en")) if record is not None else "",
-            "name_zh": _text(record.get("name_zh")) if record is not None else "",
-            "roster_name": roster_name,
-            "department": _text(record.get("department")) if record is not None else "",
-            "position": _text(record.get("position")) if record is not None else "",
-            "join_date": "" if record is None else record.get("join_date"),
-            "shops": detected["shops"],
-            "roster_days": detected["roster_days"],
-            "days_worked": detected["days_worked"],
-            "missing_text": detected["missing_dates"],
-            "punch_missing": punch_missing,
-            "late_text": detected["late_text"],
-            "early_text": detected["early_text"],
-            "wrong_text": detected["wrong_dates"],
-            "day_off_text": detected["day_off_dates"],
-            "leave_text": detected["leave_text"],
-            "basic_salary": 0 if left else basic,
-            "full_salary": 0 if left else full_basic,
-            "counted_days": 0 if window is None else (window[1] - window[0]).days + 1,
-            "month_days": days,
-            "scheme": scheme,
-            "rent": rent,
-            "water": water,
-            "electricity": electricity,
-            "unpaid_days": unpaid_days,
-            "unpaid_amount": unpaid,
-            "salary_deduct_days": 0 if left else salary_deduct_days,
-            "salary_deduct_minutes": 0 if left else salary_deduct_minutes,
-            "minute_deduct_amount": 0 if left else minute_amount,
-            "late_deduct_mins": 0 if left else charged_minutes,
-            "late_deduct_text": "" if salary_deduct_minutes or not late_charged else "、".join(
-                f"{label} {minutes}分鐘" for label, minutes in late_days
-            ),
-            "early_deduct_mins": 0 if salary_deduct_minutes else early_charged,
-            "early_deduct_text": "" if salary_deduct_minutes or not early_charged else "、".join(
-                f"{label} {minutes}分鐘" for label, minutes in early_days
-            ),
-            "cctv_dates": _text(detected.get("cctv_dates")) if late_rule else "",
-            "cctv_late": cctv_text(cctv_marks) if late_rule else "",
-            "cctv_out_dates": _text(detected.get("cctv_out_dates")) if late_rule else "",
-            "cctv_early": cctv_text(out_marks) if late_rule else "",
-            "cctv_pending": "、".join(
-                [f"{label}上班" for label in cctv_pending] + [f"{label}下班" for label in out_pending]
-            ),
-            "absence_choices": "" if left else _text(adj.get("absence_choices")),
-            "worked_time": "" if left else _text(adj.get("worked_time")),
-            "worked_hours": "" if left else worked_hour_summary(absence, adj.get("worked_time")),
-            "hours_only": "" if left or not partial or record is None or (
-                _as_date(record.get("leave_date")) is None and planned is None
-            ) else "Y",
-            "other_income": other_income,
-            "leave_pay": leave_pay,
-            "unused_annual_days": leave_days if not left else 0,
-            "stated_extra": 0 if left else _num(adj.stated_extra),
-            "ot_pay": ot_pay,
-            "manual_delta": manual,
-            "subtotal": subtotal,
-            "mpf_employee": mpf_ee,
-            "mpf_employer": mpf_er,
-            "net": net,
-            "bonus": bonus,
-            "bonus_paid": bonus_paid,
-            "bonus_history": "、".join(f"{month}月 ${amount:g}" for month, amount in history),
-            "absence_pending": "、".join(pending_absence),
-            "sick_hours": sick_hours,
-            "allowance_desc": allowance_desc,
-            "allowance_amount": allowance_amount,
-            "final_transport": final_transport,
-            "final_health": final_health,
-            "standing_transport": 0 if left else _shown_allowances(person)[0],
-            "standing_health": 0 if left else _shown_allowances(person)[1],
-            "allowance_section": "" if left else _text(person.allowance_section),
-            "allowance_note": "" if left else _text(person.allowance_note),
-            "opening_rest": opening_rest,
-            "rest_entitlement": entitlement,
-            "statutory_days": statutory,
-            "roster_rest_days": detected["rest_days"],
-            "taken_rest": taken,
-            "taken_dates": taken_dates,
-            "unused_rest": unused,
-            "unused_rest_calc": unused_calc,
-            "sick_days": sick_days,
-            "annual_taken": annual_taken,
-            "annual_dates": "" if left else _text(detected.get("annual_dates")),
-            "sick_dates": "" if left else _text(detected.get("sick_dates")),
-            "unpaid_dates": "" if left else _text(detected.get("unpaid_dates")),
-            "birthday_days": birthday_days,
-            "al_1_label": labels[0] if len(labels) > 0 else "",
-            "al_1_days": closings[0] if len(closings) > 0 else "",
-            "al_2_label": labels[1] if len(labels) > 1 else "",
-            "al_2_days": closings[1] if len(closings) > 1 else "",
-            "absent_days": 0 if left else _num(adj.absent_days),
-            "absent_mins": 0 if left else _num(adj.absent_mins),
-            "absent_text": "" if left else _absent_memo(adj, sick_hours),
-            "late_mins_detected": 0 if left else detected["late_mins"],
-            "early_mins_detected": 0 if left else detected["early_mins"],
-            "ot_hours_detected": 0 if left else detected["ot_hours"],
-            "ot_text": "" if left else _text(adj.ot_text),
-            "ot_suggest": suggestion,
-            "salary_reference": "" if left else _text(adj.get("salary_reference")),
-            "allowance_reference": "" if left else _text(adj.get("allowance_reference")),
-            "ot_choice": "" if left else _text(adj.get("ot_choice")),
-            "time_choice": "" if left else _text(adj.get("time_choice")),
-            "ot_hours_paid": "" if left or _is_blank(adj.get("ot_hours_paid")) else _num(adj.get("ot_hours_paid")),
-            "bonus_override": "" if left or _is_blank(adj.bonus_override) else _num(adj.bonus_override),
-            "note": "" if left else _text(adj.note),
-            "missing_days": 0 if left else detected["missing_days"],
-            "wrong_site_days": 0 if left else detected["wrong_days"],
-            "roster_unpaid": detected["unpaid_days"],
-            "roster_sick": detected["sick_days"],
-            "roster_annual": detected["annual_days"],
-            "roster_birthday": detected["birthday_days"],
-            "roster_rest": detected["rest_days"],
-            "roster_rest_dates": detected["rest_dates"],
-            "review": "；".join(dict.fromkeys(flags)),
-            "approved": "" if left else _text(adj.approved),
-            "pay_this": False if employee_no in outside_monthly else include_in_month_pay(
-                not left, staff_id, employee_no, early_ids, early_numbers,
-            ),
-            "show_on_review": employee_no not in outside_monthly,
-            "show_not_on_slip": False,
-        })
+        rows.append(row)
 
     already_paid = paid_numbers()
     if book == "bg":
