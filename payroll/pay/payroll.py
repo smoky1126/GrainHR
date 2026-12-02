@@ -70,48 +70,105 @@ def _hour_text(hours):
     return text[:-2] if text.endswith(".0") else text
 
 
+def review_hours(text):
+    """The hour lines in the 加班備註 box. Clock times stay on the heading."""
+    kept = []
+    for raw in _text(text).splitlines():
+        line = raw.strip()
+        if line and not line.startswith("加班備註"):
+            kept.append(line)
+    return "\n".join(kept)
+
+
 def slip_ot_lines(text):
     """Hours printed on the payslip. Clock lines stay on the review screen."""
     lines = []
-    for raw in _text(text).splitlines():
-        line = raw.strip()
-        if not line or line.startswith("加班備註"):
-            continue
+    for line in review_hours(text).splitlines():
         if line.startswith("OT (Hours):"):
             line = "加班 (小時):" + line[len("OT (Hours):"):]
         lines.append(line)
     return lines
 
 
+def _day_stamp(value):
+    if hasattr(value, "day") and hasattr(value, "month"):
+        try:
+            return f"{int(value.day)}/{int(value.month)}"
+        except (TypeError, ValueError):
+            pass
+    text = _text(value)
+    match = re.search(r"(\d{4})-(\d{1,2})-(\d{1,2})", text)
+    if match:
+        return f"{int(match.group(3))}/{int(match.group(2))}"
+    match = re.match(r"(\d{1,2})/(\d{1,2})", text)
+    if match:
+        return f"{int(match.group(1))}/{int(match.group(2))}"
+    return ""
+
+
+def _hhmm(value):
+    if hasattr(value, "hour") and hasattr(value, "minute") and not hasattr(value, "year"):
+        try:
+            return f"{int(value.hour):02d}:{int(value.minute):02d}"
+        except (TypeError, ValueError):
+            return ""
+    match = re.search(r"(\d{1,2}):(\d{2})", _text(value))
+    if not match:
+        return ""
+    return f"{int(match.group(1)):02d}:{match.group(2)}"
+
+
+def ot_clock_notes(days, text):
+    """Clock-in and clock-out for each overtime day, shown beside 加班備註."""
+    wanted = []
+    for line in review_hours(text).splitlines():
+        match = re.match(r"(\d{1,2}/\d{1,2})\s*:", line)
+        if match and match.group(1) not in wanted:
+            wanted.append(match.group(1))
+    if not wanted or days is None or not len(days):
+        return []
+    found = {}
+    for _, row in days.iterrows():
+        stamp = _day_stamp(row.get("Date"))
+        if not stamp or stamp not in wanted or stamp in found:
+            continue
+        clock_in = _hhmm(row.get("DAKA in"))
+        clock_out = _hhmm(row.get("DAKA out"))
+        if clock_in or clock_out:
+            found[stamp] = (clock_in, clock_out)
+    notes = []
+    for stamp in wanted:
+        clocks = found.get(stamp)
+        if not clocks:
+            continue
+        clock_in, clock_out = clocks
+        parts = []
+        if clock_in:
+            parts.append(f"上班 {clock_in}")
+        if clock_out:
+            parts.append(f"下班 {clock_out}")
+        notes.append(f"{stamp} " + " ".join(parts))
+    return notes
+
+
 def suggest_ot(detected):
-    """Overtime note for 審核, including that day's clock-in and clock-out."""
+    """Overtime hours for the 審核 box. Clock times are shown beside the heading."""
     if not detected:
         return ""
     ot_dates = list(detected.get("ot_dates") or [])
     if not ot_dates:
         return ""
-    notes = []
     hour_lines = []
     total = 0.0
     for item in ot_dates:
         if not isinstance(item, (list, tuple)) or len(item) < 2:
             continue
         label, hours = item[0], item[1]
-        clock_in = item[2] if len(item) > 2 else ""
-        clock_out = item[3] if len(item) > 3 else ""
         total += float(hours)
         hour_lines.append(f"{label} : {_hour_text(hours)}")
-        clocks = " ".join(
-            part for part in (
-                f"上班 {_text(clock_in)}" if _text(clock_in) else "",
-                f"下班 {_text(clock_out)}" if _text(clock_out) else "",
-            ) if part
-        )
-        if clocks:
-            notes.append(f"加班備註 {label} {clocks}")
     if not hour_lines:
         return ""
-    return "\n".join([*notes, f"OT (Hours): {_hour_text(total)}", *hour_lines])
+    return "\n".join([f"OT (Hours): {_hour_text(total)}", *hour_lines])
 
 
 FORGOT_MINUTES = 180

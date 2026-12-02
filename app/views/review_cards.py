@@ -251,28 +251,38 @@ def _problem_card(info, book, staff_id, readonly):
         suggested = _text(row.get("ot_suggest"))
         memo = saved_memo
         if saved_memo or suggested:
+            from payroll.pay.payroll import ot_clock_notes, review_hours
             memo_key = f"otmemo-{book}-{staff_id}"
             base_key = f"otbase-{book}-{staff_id}"
+            hours = review_hours(suggested or saved_memo)
             if memo_key not in st.session_state:
-                st.session_state[memo_key] = suggested or saved_memo
-                st.session_state[base_key] = st.session_state[memo_key]
+                st.session_state[memo_key] = hours
+                st.session_state[base_key] = hours
             elif (
                 suggested
                 and saved_memo
-                and saved_memo != suggested
-                and st.session_state.get(memo_key) == saved_memo
+                and review_hours(saved_memo) != review_hours(suggested)
+                and st.session_state.get(memo_key) == review_hours(saved_memo)
                 and not st.session_state.get(f"otkept-{book}-{staff_id}")
             ):
-                st.session_state[memo_key] = suggested
-                st.session_state[base_key] = suggested
+                st.session_state[memo_key] = hours
+                st.session_state[base_key] = hours
                 st.session_state[f"otkept-{book}-{staff_id}"] = True
-            memo = st.text_area("加班備註", key=memo_key, disabled=readonly)
-            punch_lines = [line for line in suggested.splitlines() if "上班" in line or "下班" in line]
-            if punch_lines and "上班" not in memo and "下班" not in memo:
-                st.caption("打卡：" + "；".join(punch_lines))
+            elif st.session_state.get(memo_key) == st.session_state.get(base_key):
+                cleaned = review_hours(st.session_state.get(memo_key, ""))
+                if cleaned != st.session_state.get(memo_key) or (
+                    suggested and cleaned != hours and st.session_state.get(memo_key) == suggested
+                ):
+                    st.session_state[memo_key] = hours
+                    st.session_state[base_key] = hours
+            days = _days_for(info, _text(row.roster_name))
+            notes = ot_clock_notes(days, hours)
+            for note in notes or [""]:
+                st.markdown(f"加班備註 {note}".rstrip())
+            memo = st.text_area("加班備註", key=memo_key, disabled=readonly, label_visibility="collapsed")
             if suggested and not saved_memo:
                 st.caption("未確認。這是按打卡預算的時數，批准後才會印上糧單。")
-            elif suggested and saved_memo != suggested:
+            elif suggested and review_hours(saved_memo) != review_hours(suggested):
                 st.caption("這格是按打卡預算的時數。已儲存的那句不同：十月是從舊糧單抄來的。按下面的按鈕，糧單才改用這格。")
                 if not readonly and st.button("採用這個加班備註", key=f"useot-{book}-{staff_id}"):
                     save_one(booked, staff_id, {"ot_text": memo})

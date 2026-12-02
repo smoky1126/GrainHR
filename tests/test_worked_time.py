@@ -134,11 +134,19 @@ def test_one_or_two_minutes_late_is_not_deducted():
 
 
 def test_the_overtime_note_includes_the_clock_times():
-    from payroll.pay.payroll import slip_ot_lines, suggest_ot
+    import pandas as pd
+    from payroll.pay.payroll import ot_clock_notes, slip_ot_lines, suggest_ot
     text = suggest_ot({"ot_dates": [("2/11", 1.5, "09:00", "19:30"), ("4/11", 0.5)]})
-    if text != "加班備註 2/11 上班 09:00 下班 19:30\nOT (Hours): 2\n2/11 : 1.5\n4/11 : 0.5":
+    if text != "OT (Hours): 2\n2/11 : 1.5\n4/11 : 0.5":
         raise SystemExit(text)
-    printed = slip_ot_lines(text)
+    days = pd.DataFrame([
+        {"Date": "2026-11-02", "DAKA in": "9:00", "DAKA out": "19:30"},
+        {"Date": "2026-11-04", "DAKA in": "", "DAKA out": ""},
+    ])
+    notes = ot_clock_notes(days, text)
+    if notes != ["2/11 上班 09:00 下班 19:30"]:
+        raise SystemExit(notes)
+    printed = slip_ot_lines("加班備註 2/11 上班 09:00 下班 19:30\n" + text)
     if printed != ["加班 (小時): 2", "2/11 : 1.5", "4/11 : 0.5"]:
         raise SystemExit(printed)
     kept = slip_ot_lines("OT (Hours): 0.5 – 0.5 = 0\n12/10 : 0.5\n8/10 已補0.5")
