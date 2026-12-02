@@ -136,7 +136,7 @@ def test_one_or_two_minutes_late_is_not_deducted():
 def test_the_overtime_note_includes_the_clock_times():
     from payroll.pay.payroll import suggest_ot
     text = suggest_ot({"ot_dates": [("2/11", 1.5, "09:00", "19:30"), ("4/11", 0.5)]})
-    if text != "OT (Hours): 2\n2/11 : 1.5  上班 09:00  下班 19:30\n4/11 : 0.5":
+    if text != "加班備註 2/11 上班 09:00 下班 19:30\nOT (Hours): 2\n2/11 : 1.5\n4/11 : 0.5":
         raise SystemExit(text)
 
 

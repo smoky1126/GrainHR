@@ -77,7 +77,8 @@ def suggest_ot(detected):
     ot_dates = list(detected.get("ot_dates") or [])
     if not ot_dates:
         return ""
-    lines = []
+    notes = []
+    hour_lines = []
     total = 0.0
     for item in ot_dates:
         if not isinstance(item, (list, tuple)) or len(item) < 2:
@@ -86,19 +87,18 @@ def suggest_ot(detected):
         clock_in = item[2] if len(item) > 2 else ""
         clock_out = item[3] if len(item) > 3 else ""
         total += float(hours)
-        clocks = "  ".join(
+        hour_lines.append(f"{label} : {_hour_text(hours)}")
+        clocks = " ".join(
             part for part in (
                 f"上班 {_text(clock_in)}" if _text(clock_in) else "",
                 f"下班 {_text(clock_out)}" if _text(clock_out) else "",
             ) if part
         )
-        line = f"{label} : {_hour_text(hours)}"
         if clocks:
-            line = f"{line}  {clocks}"
-        lines.append(line)
-    if not lines:
+            notes.append(f"加班備註 {label} {clocks}")
+    if not hour_lines:
         return ""
-    return "\n".join([f"OT (Hours): {_hour_text(total)}", *lines])
+    return "\n".join([*notes, f"OT (Hours): {_hour_text(total)}", *hour_lines])
 
 
 FORGOT_MINUTES = 180
