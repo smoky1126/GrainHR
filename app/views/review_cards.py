@@ -118,7 +118,7 @@ def step_problems(info, status, draft, readonly):
                 done_rows = group[approved_mask]
                 if view in {"未批准", "全部"}:
                     for _, row in pending_rows.iterrows():
-                        _problem_card(info, draft, row, book, readonly)
+                        _problem_card(info, book, _text(row.staff_id), readonly)
                 if view in {"已批准", "全部"} and len(done_rows):
                     with st.expander(f"已批准（{len(done_rows)}）", expanded=view == "已批准"):
                         for _, row in done_rows.iterrows():
@@ -133,7 +133,7 @@ def _absence_editor(booked, draft, row, book, staff_id, readonly):
     del draft
     from app.views.absence import editor
     if editor(booked, row, f"{book}-{staff_id}", readonly):
-        st.rerun()
+        st.rerun(scope="fragment")
 
 def _clock_panel(booked, draft, row, book, staff_id, readonly):
     """Lateness, early leave, and overtime, with a confirmation when the figure may be wrong."""
@@ -196,13 +196,22 @@ def _clock_panel(booked, draft, row, book, staff_id, readonly):
     _patch(draft, staff_id, book, time_choice=codes[choice])
     st.session_state["dirty"] = True
     st.toast("已儲存遲到確認")
-    st.rerun()
+    st.rerun(scope="fragment")
 
 
-def _problem_card(info, draft, row, book, readonly):
-    staff_id = _text(row.staff_id)
+@st.fragment
+def _problem_card(info, book, staff_id, readonly):
+    from app.context import _draft
+    staff_id = _text(staff_id)
     if not staff_id:
         return
+    draft = _draft(book_info(info, book))
+    if draft is None or "staff_id" not in getattr(draft, "columns", []):
+        return
+    hit = draft[draft["staff_id"].map(_text) == staff_id]
+    if not len(hit):
+        return
+    row = hit.iloc[0]
     booked = book_info(info, book)
     approved_now = _text(row.approved).upper() in {"Y", "是"}
     with st.container(border=True):
@@ -225,7 +234,7 @@ def _problem_card(info, draft, row, book, readonly):
         _clock_panel(booked, draft, row, book, staff_id, readonly)
         from app.views.cctv import editor as cctv_editor
         if cctv_editor(booked, row, f"{book}-{staff_id}", readonly, _days_for(info, _text(row.roster_name))):
-            st.rerun()
+            st.rerun(scope="fragment")
         saved_memo = _text(row.get("ot_text"))
         suggested = _text(row.get("ot_suggest"))
         memo = saved_memo
@@ -256,7 +265,7 @@ def _problem_card(info, draft, row, book, readonly):
                     st.session_state[base_key] = memo
                     st.session_state["dirty"] = True
                     st.toast("已採用加班備註")
-                    st.rerun()
+                    st.rerun(scope="fragment")
         _absence_editor(booked, draft, row, book, staff_id, readonly)
         history = _text(row.get("bonus_history"))
         if history:
@@ -270,7 +279,7 @@ def _problem_card(info, draft, row, book, readonly):
                 save_one(booked, staff_id, {"bonus_leaver": "pay" if choice == "發放" else "skip"})
                 st.session_state["dirty"] = True
                 st.toast("已儲存")
-                st.rerun()
+                st.rerun(scope="fragment")
         sick_hours = st.number_input(
             "病假時數", min_value=0.0, step=0.5, value=_number(row.get("sick_hours")),
             key=f"sick-hours-{book}-{staff_id}", disabled=readonly,
@@ -280,7 +289,7 @@ def _problem_card(info, draft, row, book, readonly):
                 save_one(booked, staff_id, {"sick_hours": sick_hours})
                 st.session_state["dirty"] = True
                 st.toast("已儲存")
-                st.rerun()
+                st.rerun(scope="fragment")
         approved = _text(row.approved).upper() in {"Y", "是"}
         detected = _number(row.ot_hours_detected)
         if detected > 0 and not readonly:
@@ -311,7 +320,7 @@ def _problem_card(info, draft, row, book, readonly):
                 st.session_state["dirty"] = True
                 _remember(info, draft)
                 st.toast("已儲存加班選擇")
-                st.rerun()
+                st.rerun(scope="fragment")
         st.divider()
         foot = st.columns([3, 1])
         if readonly:
@@ -337,14 +346,14 @@ def _problem_card(info, draft, row, book, readonly):
                 st.session_state[f"otbase-{book}-{staff_id}"] = memo
                 st.session_state["dirty"] = True
                 st.toast("已批准" if toggled else "已取消批准")
-                st.rerun()
+                st.rerun(scope="fragment")
         with st.expander("進階"):
             _advanced(booked, draft, row, staff_id, readonly, book)
 
 def _advanced(info, draft, row, staff_id, readonly, book="bg"):
     if st.button("立即同步 DAKA", key=f"daka-sync-{book}-{staff_id}", disabled=readonly or DEMO):
         _pull_daka(force=True)
-        st.rerun()
+        st.rerun(scope="fragment")
     fields = [
         ("unpaid_days", "無薪假"),
         ("sick_days", "病假"),
@@ -403,4 +412,4 @@ def _advanced(info, draft, row, staff_id, readonly, book="bg"):
     st.session_state["dirty"] = True
     _remember(info, draft)
     st.toast("已儲存")
-    st.rerun()
+    st.rerun(scope="fragment")
