@@ -72,14 +72,28 @@ def _minute_lines(row, info, late_pay):
     charged = int(round(_num(row, "late_deduct_mins") or _num(row, "salary_deduct_minutes")))
     full = _num(row, "full_salary") or _num(row, "basic_salary")
     month_days = int(_num(row, "month_days") or 0)
-    by_day = _text(row, "late_deduct_text")
-    if by_day:
-        shown = dates_in_month(by_day, month) if month else by_day
-        return [(
-            f"遲到 {charged} 分鐘",
-            late_pay,
-            _minute_note(shown, _minute_formula(full, month_days, charged)),
-        )]
+    late_days = _text(row, "late_deduct_text")
+    early_days = _text(row, "early_deduct_text")
+    if late_days or early_days:
+        early_part = int(round(_num(row, "early_deduct_mins")))
+        parts = []
+        for label, minutes, days_text in (
+            ("遲到", charged - early_part, late_days),
+            ("早退", early_part, early_days),
+        ):
+            if minutes <= 0:
+                continue
+            shown = dates_in_month(days_text, month) if month else days_text
+            parts.append((
+                f"{label} {minutes} 分鐘",
+                minute_deduction(full, month_days, minutes),
+                _minute_note(shown, _minute_formula(full, month_days, minutes)),
+            ))
+        if parts:
+            difference = round(late_pay - sum(amount for _label, amount, _note in parts), 2)
+            label, amount, note = parts[-1]
+            parts[-1] = (label, round(amount + difference, 2), note)
+            return parts
 
     def total(text):
         kept = dates_in_month(text, month) if month else str(text or "")

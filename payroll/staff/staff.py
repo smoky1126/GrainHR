@@ -812,6 +812,7 @@ def blank_adjustment(person):
         "bonus_leaver": "",
         "time_choice": "",
         "cctv_late": "",
+        "cctv_early": "",
     }
 
 

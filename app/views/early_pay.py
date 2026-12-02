@@ -503,7 +503,12 @@ def _breakdown(row, office=False):
             st.caption("。".join(notes) + "。遲到會自動按分鐘扣薪；早退已從加班時數扣減。要改總數就在「扣薪分鐘」填。")
         charged = _amount(row.get("late_deduct_mins"))
         if charged:
-            st.caption(f"現在扣遲到 {int(charged)} 分鐘：{_text(row.get('late_deduct_text')) or '按扣薪分鐘'}。")
+            parts = [
+                f"{word} {_text(row.get(key))}"
+                for word, key in (("遲到", "late_deduct_text"), ("早走", "early_deduct_text"))
+                if _text(row.get(key))
+            ]
+            st.caption(f"現在扣 {int(charged)} 分鐘：{'；'.join(parts) or '按扣薪分鐘'}。")
 
 
 def _amount(value):

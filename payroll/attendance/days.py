@@ -56,6 +56,7 @@ def empty_summary():
         "ot_dates": [],
         "absent_dates": "",
         "cctv_dates": "",
+        "cctv_out_dates": "",
     }
 
 
@@ -386,6 +387,7 @@ def merge_days(facts, punches, assume_until=None):
         late = early = overtime = 0
         leave_kind = ""
         cctv = False
+        cctv_out = ""
         if _open_shift(date, name, assume_until) and kind == "shift" and not (has_in and has_out):
             person["worked"] += 1
             person["worked_shops"][chosen_shop] += 1
@@ -403,6 +405,7 @@ def merge_days(facts, punches, assume_until=None):
             if left_very_early:
                 status = STATUS["missing clock-out"]
                 person["missing"].append(punch_label(label, "out"))
+                cctv_out = f"下班 {clock_out}"
             else:
                 person["worked"] += 1
                 person["worked_shops"][chosen_shop] += 1
@@ -463,6 +466,7 @@ def merge_days(facts, punches, assume_until=None):
                 person["late_dates"].append(f"{label} {int(late)}分鐘")
                 status = f"遲到 {int(late)} 分鐘、{status}"
             cctv = late >= CCTV_LATE_MINUTES
+            cctv_out = STATUS["missing clock-out"]
         elif kind == "leave" and not has_in and not has_out:
             leave_kind = detail
             status = LEAVE_LABEL.get(detail, STATUS["leave"])
@@ -494,6 +498,10 @@ def merge_days(facts, punches, assume_until=None):
             status = f"{STATUS['two shifts']}；{status}"
         if cctv:
             person["cctv"].append(f"{label} {int(late)}分鐘" if late else f"{label} 上班缺卡")
+        if cctv_out and str(date)[:10] >= today_iso:
+            cctv_out = ""
+        if cctv_out:
+            person["cctv_out"].append(f"{label} {cctv_out}")
         evidence.append({
             "Name": name,
             "Date": date,
@@ -511,6 +519,7 @@ def merge_days(facts, punches, assume_until=None):
             "OT": overtime or 0,
             "Leave kind": leave_kind,
             "CCTV": 1 if cctv else 0,
+            "CCTV out": 1 if cctv_out else 0,
         })
     summaries = {name: _finish(person) for name, person in people.items()}
     return summaries, pd.DataFrame(evidence)
@@ -544,6 +553,7 @@ def _fresh():
         "ot_dates": [],
         "absent_shifts": [],
         "cctv": [],
+        "cctv_out": [],
     }
 
 
@@ -561,6 +571,7 @@ def _finish(person):
         person["day_off"] = []
         person["no_shift"] = []
         person["cctv"] = []
+        person["cctv_out"] = []
     assigned = [(shop, count) for shop, count in sorted(person["assigned"].items()) if count]
     leave_parts = []
     for kind, count in (
@@ -606,6 +617,7 @@ def _finish(person):
         "assigned_shops": len(assigned),
         "absent_dates": _join(person["absent_shifts"]),
         "cctv_dates": _join(person["cctv"]),
+        "cctv_out_dates": _join(person["cctv_out"]),
     })
     return summary
 

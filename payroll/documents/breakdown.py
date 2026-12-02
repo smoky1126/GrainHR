@@ -71,9 +71,13 @@ def breakdown_lines(row, month=None, year=None, late=True):
     if sick_dates:
         lines.append(f"病假 Sick leave: {sick_dates}")
     late_dates = dates_in_month(_text(row, "late_deduct_text"), month)
+    early_part = int(round(_number(row, "early_deduct_mins")))
     if late and late_dates:
-        total = int(round(_number(row, "late_deduct_mins")))
+        total = int(round(_number(row, "late_deduct_mins"))) - early_part
         lines.append(f"遲到 Late: {late_dates}（共 {total} 分鐘，已扣薪）")
+    left_early = dates_in_month(_text(row, "early_deduct_text"), month)
+    if late and left_early:
+        lines.append(f"早退 Left early: {left_early}（共 {early_part} 分鐘，已扣薪）")
     early_dates = dates_in_month(_text(row, "early_text"), month)
     if early_dates and _text(row, "book") != "admin" and not _number(row, "salary_deduct_minutes"):
         lines.append(f"早退 Early leave: {early_dates}（已從加班時數扣減）")

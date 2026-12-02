@@ -164,7 +164,7 @@ def _clock_panel(booked, draft, row, book, staff_id, readonly):
         row.get("late_text"), row.get("early_text"),
         row.get("late_mins_detected"), row.get("early_mins_detected"), row.get("ot_hours_detected"),
     )
-    if not (facts["late_mins"] or facts["early_mins"] or facts["ot_hours"]):
+    if not (facts["late_mins"] or facts["early_mins"] or facts["ot_hours"] or _number(row.get("late_deduct_mins"))):
         return
     lines = []
     if facts["late_mins"]:
@@ -182,9 +182,13 @@ def _clock_panel(booked, draft, row, book, staff_id, readonly):
     office = book == "admin"
     charged = _number(row.get("late_deduct_mins"))
     if not office and charged:
-        lines.append(f"扣薪：遲到 {int(charged)} 分鐘，{hk(row.get('minute_deduct_amount'))}")
+        left_early = int(_number(row.get("early_deduct_mins")))
+        split = f"（遲到 {int(charged) - left_early}、早走 {left_early}）" if left_early else ""
+        lines.append(f"扣薪 {int(charged)} 分鐘{split}，{hk(row.get('minute_deduct_amount'))}")
         if _text(row.get("late_deduct_text")):
-            lines.append(_text(row.get("late_deduct_text")))
+            lines.append(f"遲到 {_text(row.get('late_deduct_text'))}")
+        if _text(row.get("early_deduct_text")):
+            lines.append(f"早走 {_text(row.get('early_deduct_text'))}")
     st.markdown("  \n".join(lines))
     forgot = facts["forgot"] if office else []
     if forgot:

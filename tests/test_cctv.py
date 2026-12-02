@@ -44,6 +44,41 @@ def test_after_lunch_clock_in_and_no_clock_in_are_flagged():
         raise SystemExit(list(days["CCTV"]))
 
 
+def test_a_missing_or_lunch_clock_out_is_flagged():
+    facts = _facts([
+        ("2026-11-05", "07:00-16:30"),
+        ("2026-11-06", "07:00-16:30"),
+        ("2026-11-07", "07:00-16:30"),
+    ])
+    punches = _punches([
+        ("2026-11-05", "07:00", ""),
+        ("2026-11-06", "07:00", "11:30"),
+        ("2026-11-07", "07:00", "16:30"),
+    ])
+    summaries, days = merge_days(facts, punches)
+    flagged = summaries["Ada"]["cctv_out_dates"]
+    if flagged != "5/11 下班缺卡、6/11 下班 11:30":
+        raise SystemExit(flagged)
+    if list(days["CCTV out"]) != [1, 1, 0]:
+        raise SystemExit(list(days["CCTV out"]))
+    from datetime import date
+    today = date.today().isoformat()
+    summaries, _days = merge_days(_facts([(today, "07:00-23:59")]), _punches([(today, "07:00", "")]))
+    if summaries["Ada"]["cctv_out_dates"]:
+        raise SystemExit("a shift still going today is not a missing clock-out yet")
+
+
+def test_cctv_early_leave_is_charged_once_checked():
+    from payroll.pay.payroll import early_charges
+    flagged = "5/11 下班缺卡、6/11 下班 11:30"
+    days, pending = early_charges(flagged, {})
+    if days or pending != ["5/11", "6/11"]:
+        raise SystemExit((days, pending))
+    days, pending = early_charges(flagged, {"5/11": 0, "6/11": 45})
+    if days != [("6/11", 45)] or pending:
+        raise SystemExit((days, pending))
+
+
 def test_cctv_minutes_replace_the_punch_lateness():
     from payroll.pay.payroll import cctv_text, late_charges, parse_cctv
     late = "2/11 334分鐘、3/11 20分鐘"
@@ -101,10 +136,29 @@ def test_the_slip_lists_each_late_day_and_early_leave():
     office["late_deduct_text"] = ""
     if breakdown_lines(office, 11, 2026):
         raise SystemExit(breakdown_lines(office, 11, 2026))
+    both = row.copy()
+    total = minute_deduction(19800, 30, 80)
+    both["late_deduct_mins"] = 80
+    both["early_deduct_mins"] = 45
+    both["early_deduct_text"] = "6/11 45分鐘"
+    both["minute_deduct_amount"] = total
+    both["unpaid_amount"] = total
+    both["net"] = 19800 - total
+    content = slip_content(both, {"year": 2026, "month": 11})
+    charged = [item for item in content["deductions"] if item[0].startswith(("遲到", "早退"))]
+    if [item[0] for item in charged] != ["遲到 35 分鐘", "早退 45 分鐘"]:
+        raise SystemExit(charged)
+    if round(sum(item[1] for item in charged), 2) != total or "6/11 45分鐘" not in charged[1][2]:
+        raise SystemExit(charged)
+    shop = " | ".join(breakdown_lines(both, 11, 2026))
+    if "遲到 Late: 2/11 15分鐘、3/11 20分鐘（共 35 分鐘" not in shop or "早退 Left early: 6/11 45分鐘（共 45 分鐘" not in shop:
+        raise SystemExit(shop)
 
 
 def main():
     test_after_lunch_clock_in_and_no_clock_in_are_flagged()
+    test_a_missing_or_lunch_clock_out_is_flagged()
+    test_cctv_early_leave_is_charged_once_checked()
     test_cctv_minutes_replace_the_punch_lateness()
     test_the_slip_lists_each_late_day_and_early_leave()
     print("cctv checks ok")

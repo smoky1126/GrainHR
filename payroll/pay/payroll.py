@@ -263,6 +263,18 @@ def late_charges(late_text, flagged_text, marks):
     return days, pending, worst
 
 
+def early_charges(flagged_text, marks):
+    """Minutes left early per day, from CCTV, for days with no real clock-out. Unchecked days wait."""
+    days = []
+    pending = []
+    for label, _shown in cctv_days(flagged_text):
+        if label not in marks:
+            pending.append(label)
+        elif marks[label] > 0:
+            days.append((label, marks[label]))
+    return days, pending
+
+
 def _link_office(pay_table, facts):
     """Fill a blank office roster name. Never overwrite one that is already set."""
     if facts is None or facts.empty or "name" not in facts.columns:
@@ -622,8 +634,12 @@ def _blank_row(name, shops, problem, roster_name=""):
         "absent_text": "",
         "late_deduct_mins": 0,
         "late_deduct_text": "",
+        "early_deduct_mins": 0,
+        "early_deduct_text": "",
         "cctv_dates": "",
         "cctv_late": "",
+        "cctv_out_dates": "",
+        "cctv_early": "",
         "cctv_pending": "",
         "late_mins_detected": 0,
         "early_mins_detected": 0,
@@ -847,16 +863,21 @@ def _build_draft(info, facts, book):
             unpaid = round_money(unpaid + unpaid_amount(full_basic, days, salary_deduct_days))
         time_choice = _text(adj.get("time_choice"))
         cctv_marks = parse_cctv(adj.get("cctv_late"))
+        out_marks = parse_cctv(adj.get("cctv_early"))
         late_rule = not left and not manual_case and book != "admin"
         late_days, cctv_pending, late_worst = [], [], None
+        early_days, out_pending = [], []
         if late_rule:
             late_days, cctv_pending, late_worst = late_charges(
                 detected.get("late_text"), detected.get("cctv_dates"), cctv_marks,
             )
             if time_choice == "forgot":
                 cctv_pending = []
+            early_days, out_pending = early_charges(detected.get("cctv_out_dates"), out_marks)
         late_found = sum(minutes for _label, minutes in late_days)
-        auto_minutes = 0 if time_choice == "cover" else late_found
+        late_charged = 0 if time_choice == "cover" else late_found
+        early_charged = sum(minutes for _label, minutes in early_days)
+        auto_minutes = late_charged + early_charged
         salary_deduct_minutes = 0 if left else minutes_for_pay(book, adj.get("salary_deduct_minutes"))
         charged_minutes = salary_deduct_minutes or auto_minutes
         minute_amount = minute_deduction(full_basic, days, charged_minutes) if charged_minutes else 0
@@ -922,7 +943,7 @@ def _build_draft(info, facts, book):
             bonus = attendance_bonus(
                 bonus_ok,
                 worst_late,
-                detected["early_mins"],
+                _num(detected["early_mins"]) + early_charged,
                 unpaid_days + (sick_days if _is_blank(adj.unpaid_days) else 0),
                 _num(adj.absent_days) + len(pending_absence),
                 _override(adj.bonus_override),
@@ -1002,7 +1023,7 @@ def _build_draft(info, facts, book):
                     bonus_ok, partial, 0, detected, unpaid_days, sick_days, pending_absence,
                 )
                 bonus = 0 if left or manual_case or (partial and _override(adj.bonus_override) is None) else attendance_bonus(
-                    bonus_ok, 0, detected["early_mins"],
+                    bonus_ok, 0, _num(detected["early_mins"]) + early_charged,
                     unpaid_days + (sick_days if _is_blank(adj.unpaid_days) else 0),
                     _num(adj.absent_days) + len(pending_absence),
                     _override(adj.bonus_override),
@@ -1025,12 +1046,21 @@ def _build_draft(info, facts, book):
                         "請看 CCTV 核對上班時間："
                         + "、".join(f"{label}（{flagged.get(label) or '打卡不齊'}）" for label in cctv_pending)
                     )
-                checked = [(label, cctv_marks[label]) for label in flagged if label in cctv_marks]
-                if checked:
+                flagged_out = dict(cctv_days(detected.get("cctv_out_dates")))
+                if out_pending:
                     flags.append(
-                        "CCTV 已核對："
-                        + "、".join(f"{label} 遲到 {minutes} 分鐘" if minutes else f"{label} 準時" for label, minutes in checked)
+                        "請看 CCTV 核對下班時間："
+                        + "、".join(f"{label}（{flagged_out.get(label) or '下班缺卡'}）" for label in out_pending)
                     )
+                checked = [
+                    f"{label} 遲到 {cctv_marks[label]} 分鐘" if cctv_marks[label] else f"{label} 準時上班"
+                    for label in flagged if label in cctv_marks
+                ] + [
+                    f"{label} 早走 {out_marks[label]} 分鐘" if out_marks[label] else f"{label} 準時下班"
+                    for label in flagged_out if label in out_marks
+                ]
+                if checked:
+                    flags.append("CCTV 已核對：" + "、".join(checked))
                 ask = bool(late_found) and _num(detected.get("ot_hours")) > 0
             else:
                 ask = clock["forgot"] or clock["can_cover"]
@@ -1100,12 +1130,20 @@ def _build_draft(info, facts, book):
             "salary_deduct_minutes": 0 if left else salary_deduct_minutes,
             "minute_deduct_amount": 0 if left else minute_amount,
             "late_deduct_mins": 0 if left else charged_minutes,
-            "late_deduct_text": "" if salary_deduct_minutes or not auto_minutes else "、".join(
+            "late_deduct_text": "" if salary_deduct_minutes or not late_charged else "、".join(
                 f"{label} {minutes}分鐘" for label, minutes in late_days
+            ),
+            "early_deduct_mins": 0 if salary_deduct_minutes else early_charged,
+            "early_deduct_text": "" if salary_deduct_minutes or not early_charged else "、".join(
+                f"{label} {minutes}分鐘" for label, minutes in early_days
             ),
             "cctv_dates": _text(detected.get("cctv_dates")) if late_rule else "",
             "cctv_late": cctv_text(cctv_marks) if late_rule else "",
-            "cctv_pending": "、".join(cctv_pending),
+            "cctv_out_dates": _text(detected.get("cctv_out_dates")) if late_rule else "",
+            "cctv_early": cctv_text(out_marks) if late_rule else "",
+            "cctv_pending": "、".join(
+                [f"{label}上班" for label in cctv_pending] + [f"{label}下班" for label in out_pending]
+            ),
             "other_income": other_income,
             "leave_pay": leave_pay,
             "unused_annual_days": leave_days if not left else 0,
