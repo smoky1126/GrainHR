@@ -25,6 +25,17 @@ def _punches(times):
     return punches
 
 
+def test_real_punches_follow_clock_in_and_clock_out():
+    from app.views.cctv import real_gaps
+    days = pd.DataFrame([
+        {"Date": "2026-11-05", "Roster cell": "7:00-16:30", "DAKA in": "13:43", "DAKA out": "16:36"},
+        {"Date": "2026-11-06", "Roster cell": "7:00-16:30", "DAKA in": "07:10", "DAKA out": "16:00"},
+    ])
+    gaps = real_gaps(days)
+    if gaps.get("5/11") != (403, 0) or gaps.get("6/11") != (10, 30):
+        raise SystemExit(gaps)
+
+
 def test_after_lunch_clock_in_and_no_clock_in_are_flagged():
     facts = _facts([
         ("2026-11-02", "07:00-16:30"),
@@ -183,6 +194,7 @@ def test_the_slip_lists_each_late_day_and_early_leave():
 
 
 def main():
+    test_real_punches_follow_clock_in_and_clock_out()
     test_after_lunch_clock_in_and_no_clock_in_are_flagged()
     test_a_missing_or_lunch_clock_out_is_flagged()
     test_cctv_early_leave_is_charged_once_checked()

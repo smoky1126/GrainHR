@@ -10,6 +10,7 @@ INTRO = (
     "0 是準時，留空是還未看。分鐘會按月薪扣薪，並印在糧單上。"
     "CCTV 已經刪掉、無法判斷時，勾不確定：不扣薪、不印糧單，批准不再被擋住。要扣薪請自行填扣薪分鐘。"
     "有加班時，每一天的遲到和早退都可以勾補鐘：不扣薪、不印糧單。沒有加班就不能補鐘。"
+    "打卡時間就是實際上下班，勾照打卡：遲到按上班卡和更表開始計，早退按下班卡和更表結束計，並印在糧單上。"
 )
 # (row field with flagged days, adjustment field, box heading, what the minutes mean)
 KINDS = (
@@ -49,6 +50,51 @@ def day_facts(days):
     return found
 
 
+def real_gaps(days):
+    """{label: (late minutes, early minutes)} from the roster and the two clocks.
+
+    A missing clock is None. Leaving before the roster end counts in full, because
+    this is the choice that the punches are real.
+    """
+    from payroll.attendance.days import SHIFT, _minutes, _text
+
+    found = {}
+    if days is None or not len(getattr(days, "index", [])) or "Date" not in days.columns:
+        return found
+    for _, row in days.iterrows():
+        label = _label(row.get("Date"))
+        match = SHIFT.search(_text(row.get("Roster cell")))
+        if not label or not match:
+            continue
+        start = _minutes(match.group(0).split("-")[0])
+        end = _minutes(match.group(0).split("-")[1])
+        arrived = _minutes(row.get("DAKA in"))
+        left = _minutes(row.get("DAKA out"))
+        if start is None or end is None or (arrived is None and left is None):
+            continue
+        if end <= start:
+            end += 24 * 60
+            if arrived is not None and arrived <= start:
+                arrived += 24 * 60
+            if left is not None and left <= start:
+                left += 24 * 60
+        late = None if arrived is None else max(0, arrived - start)
+        early = None if left is None else max(0, end - left)
+        found[label] = (late, early)
+    return found
+
+
+def _punch_caption(late, early):
+    bits = []
+    if late:
+        bits.append(f"遲到{late}")
+    if early:
+        bits.append(f"早退{early}")
+    if not bits:
+        return "照打卡（準時）"
+    return "照打卡（" + "、".join(bits) + "）"
+
+
 def editor(booked, row, prefix, readonly, days=None, has_ot=False):
     """One minute box per flagged day. Returns True after a save."""
     from payroll.pay.payroll import CCTV_COVER, CCTV_UNSURE, cctv_days, cctv_text, parse_cctv
@@ -62,6 +108,7 @@ def editor(booked, row, prefix, readonly, days=None, has_ot=False):
         return False
     staff_id = _text(row.get("staff_id"))
     facts = day_facts(days)
+    gaps = real_gaps(days)
     st.markdown("**CCTV 核對**")
     st.caption(INTRO)
     if readonly or not staff_id:
@@ -88,19 +135,25 @@ def editor(booked, row, prefix, readonly, days=None, has_ot=False):
                 saved_minutes = stored.get(label)
                 unsure = saved_minutes == CCTV_UNSURE
                 covered = saved_minutes == CCTV_COVER
-                row_box = st.columns([4, 1, 1])
-                values[(field, label)] = row_box[0].number_input(
+                gap = gaps.get(label)
+                values[(field, label)] = st.number_input(
                     f"{label} {part}（{word}分鐘）　{facts.get(label) or shown}",
                     min_value=0, step=1, value=None if unsure or covered else saved_minutes,
                     placeholder="未看", key=f"cctv-{prefix}-{field}-{label}",
                 )
-                values[(field, label, "unsure")] = row_box[1].checkbox(
+                choices = st.columns(3)
+                values[(field, label, "unsure")] = choices[0].checkbox(
                     "不確定", value=unsure, key=f"cctv-unsure-{prefix}-{field}-{label}",
                 )
                 if has_ot or covered:
-                    values[(field, label, "cover")] = row_box[2].checkbox(
+                    values[(field, label, "cover")] = choices[1].checkbox(
                         "補鐘", value=covered, disabled=not has_ot,
                         key=f"cctv-cover-{prefix}-{field}-{label}",
+                    )
+                if gap is not None:
+                    values[(field, label, "punch")] = choices[2].checkbox(
+                        _punch_caption(*gap), value=False,
+                        key=f"cctv-punch-{prefix}-{field}-{label}",
                     )
         saved = st.form_submit_button("儲存 CCTV 核對")
     if not saved:
@@ -112,7 +165,16 @@ def editor(booked, row, prefix, readonly, days=None, has_ot=False):
             if len(key) != 2 or key[0] != field:
                 continue
             label = key[1]
-            if values.get((field, label, "cover")):
+            gap = gaps.get(label)
+            if gap is not None and (
+                values.get(("cctv_late", label, "punch")) or values.get(("cctv_early", label, "punch"))
+            ):
+                late, early = gap
+                chosen = late if field == "cctv_late" else early
+                if chosen is None:
+                    continue
+                merged[label] = chosen
+            elif values.get((field, label, "cover")):
                 merged[label] = CCTV_COVER
             elif values.get((field, label, "unsure")):
                 merged[label] = CCTV_UNSURE
@@ -121,6 +183,17 @@ def editor(booked, row, prefix, readonly, days=None, has_ot=False):
             else:
                 merged[label] = int(value)
         changes[field] = cctv_text(merged)
+    for label, (late, early) in gaps.items():
+        if not (
+            values.get(("cctv_late", label, "punch")) or values.get(("cctv_early", label, "punch"))
+        ):
+            continue
+        for field, chosen in (("cctv_late", late), ("cctv_early", early)):
+            if chosen is None:
+                continue
+            marks = parse_cctv(changes.get(field, row.get(field)))
+            marks[label] = chosen
+            changes[field] = cctv_text(marks)
     from payroll.pay.review import save_one
     with st.spinner("儲存中…"):
         rebuilt = save_one(booked, staff_id, changes)

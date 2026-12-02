@@ -1070,7 +1070,7 @@ def price_person(
         )
         seen_early = {label for label, _minutes in early_days}
         for label, minutes in _minute_parts(detected.get("early_text")):
-            if out_marks.get(label) == CCTV_COVER or label in seen_early:
+            if label in out_marks or label in seen_early:
                 continue
             early_days.append((label, minutes))
             seen_early.add(label)
