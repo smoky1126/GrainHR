@@ -77,6 +77,8 @@ def _run_body(months, books, force, excel):
     store.meta_set("last_error", "")
     changed = False
     try:
+        with step("drive"):
+            _refresh_drive()
         with step("inbox"):
             _file_inbox()
         chosen = list(months or active_months())
@@ -141,6 +143,42 @@ def _export_saved():
     except (OSError, SystemExit):
         return
     store.mark_audit([item[0] for item in pending])
+
+
+def _refresh_drive():
+    """Ask rclone to drop its cached roster and punch files. A missing mount is ignored."""
+    import shutil
+    import subprocess
+
+    if shutil.which("rclone") is None:
+        return
+    from payroll.core.config import home
+    from payroll.core.settings import paths_for, server_settings
+
+    root = str(server_settings().get("linux_root") or "").rstrip("/")
+    if not root:
+        return
+    folders = []
+    for name in ("roster_copies", "daka_inbox"):
+        folders.extend(paths_for(name))
+    base = home()
+    folders.extend([base / "roster_inbox", base / "daka_inbox"])
+    seen = []
+    for path in folders:
+        text = str(path).replace("\\", "/").rstrip("/")
+        if text != root and not text.startswith(root + "/"):
+            continue
+        relative = text[len(root):].lstrip("/")
+        if relative and relative not in seen:
+            seen.append(relative)
+    for directory in seen:
+        try:
+            subprocess.run(
+                ["rclone", "rc", "vfs/refresh", "recursive=true", f"dir={directory}"],
+                timeout=20, capture_output=True, text=True,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return
 
 
 def _file_inbox():

@@ -21,6 +21,19 @@ rm -rf "$ROOT/app/pages"
 if [ -f "$ROOT/deploy/install_ingest.sh" ]; then
   bash "$ROOT/deploy/install_ingest.sh" || echo "Ingest timer was not installed."
 fi
-sudo systemctl restart grainhr
+sudo systemctl stop grainhr || true
+if systemctl cat grainhr-drive.service >/dev/null 2>&1; then
+  drive_file="$(systemctl show -P FragmentPath grainhr-drive.service || true)"
+  if [ -n "$drive_file" ] && [ -f "$drive_file" ] && grep -q 'dir-cache-time 1000h' "$drive_file"; then
+    sudo sed -i \
+      -e 's/--dir-cache-time 1000h/--dir-cache-time 1m --rc --rc-addr 127.0.0.1:5572 --rc-no-auth/' \
+      -e 's/--poll-interval 30s/--poll-interval 15s/' \
+      -e 's/--vfs-cache-max-age 720h/--vfs-cache-max-age 1m/' \
+      "$drive_file"
+    sudo systemctl daemon-reload
+  fi
+  sudo systemctl restart grainhr-drive || echo "Drive mount was not restarted."
+fi
+sudo systemctl start grainhr
 sudo systemctl restart grainhr-ingest.service || true
 echo "GrainHR restarted."

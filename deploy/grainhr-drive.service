@@ -8,7 +8,7 @@ Type=simple
 User=app
 Group=app
 Environment=HOME=/home/app
-ExecStart=/usr/bin/rclone mount grainhr: /srv/grainhr/hr --vfs-cache-mode full --dir-cache-time 1000h --poll-interval 30s --vfs-cache-max-age 720h --vfs-cache-max-size 5G
+ExecStart=/usr/bin/rclone mount grainhr: /srv/grainhr/hr --vfs-cache-mode full --dir-cache-time 1m --poll-interval 15s --vfs-cache-max-age 1m --vfs-cache-max-size 5G --rc --rc-addr 127.0.0.1:5572 --rc-no-auth
 ExecStop=/bin/fusermount -u /srv/grainhr/hr
 Restart=on-failure
 RestartSec=5
