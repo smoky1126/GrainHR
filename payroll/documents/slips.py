@@ -514,7 +514,8 @@ def fill_document(info, draft):
             paragraph = _paragraph(document, anchors["period"])
             period = _text(row.get("period")) or info["period_text"]
             set_paragraph_text(paragraph, _after_colon(paragraph.text, period))
-        ot_lines = [line for line in _text(row.ot_text).splitlines() if line.strip()]
+        from payroll.pay.payroll import slip_ot_lines
+        ot_lines = slip_ot_lines(row.ot_text)
         if float(row.ot_pay or 0) > 0:
             amount = f"HKD${float(row.ot_pay):.2f}"
             if ot_lines:

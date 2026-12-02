@@ -70,8 +70,21 @@ def _hour_text(hours):
     return text[:-2] if text.endswith(".0") else text
 
 
+def slip_ot_lines(text):
+    """Hours printed on the payslip. Clock lines stay on the review screen."""
+    lines = []
+    for raw in _text(text).splitlines():
+        line = raw.strip()
+        if not line or line.startswith("加班備註"):
+            continue
+        if line.startswith("OT (Hours):"):
+            line = "加班 (小時):" + line[len("OT (Hours):"):]
+        lines.append(line)
+    return lines
+
+
 def suggest_ot(detected):
-    """Overtime dates from DAKA, with that day's clock-in and clock-out."""
+    """Overtime note for 審核, including that day's clock-in and clock-out."""
     if not detected:
         return ""
     ot_dates = list(detected.get("ot_dates") or [])
