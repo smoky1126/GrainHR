@@ -297,7 +297,8 @@ def _freshness(updated, exported):
     from datetime import datetime
     from pathlib import Path
 
-    from payroll.core.config import ROSTER_COPY_DIR, STAFF_RECORD_DIR
+    from payroll.core.config import ROSTER_COPY_DIR
+    from payroll.staff.store import last_updated
 
     def _parsed(text):
         text = str(text or "").strip()
@@ -314,13 +315,7 @@ def _freshness(updated, exported):
     if folder and Path(folder).exists():
         newest = _newest_roster(Path(folder))
     items.append(("更表", newest))
-    staff_time = None
-    record = STAFF_RECORD_DIR
-    if record and Path(record).exists():
-        books = [path for path in Path(record).glob("Staff_info_*.xlsx") if not path.name.startswith("~$")]
-        if books:
-            staff_time = datetime.fromtimestamp(max(path.stat().st_mtime for path in books))
-    items.append(("員工檔", staff_time))
+    items.append(("員工檔", last_updated()))
     chips = []
     for label, when in items:
         text, tone, exact = _relative(when)

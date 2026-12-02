@@ -56,34 +56,30 @@ def _locked_note(readonly, demo):
 
 
 def _restore_backup(readonly):
-    from payroll.staff.staff import latest_staff_file
-    from payroll.staff.staff_write import list_staff_backups, restore_staff_backup
-    try:
-        current = latest_staff_file()
-    except SystemExit:
+    if _role() != "admin":
         return
-    copies = list_staff_backups(current)
+    from payroll.staff.store import list_snapshots, restore_snapshot
+    copies = list_snapshots()
     if not copies:
         return
-    with st.expander(f"還原員工檔（{len(copies)} 份備份）"):
+    with st.expander(f"還原員工資料（{len(copies)} 份備份）"):
         choice = st.selectbox("備份", [path.name for path in copies], key="staff-backup")
         if readonly or not st.button("還原這份備份", disabled=readonly):
             return
         picked = next(path for path in copies if path.name == choice)
         try:
-            restore_staff_backup(current, picked)
+            restore_snapshot(picked)
         except SystemExit as error:
             st.error(str(error))
             return
-        st.toast("已還原員工檔。")
+        st.toast("已還原員工資料。")
         st.rerun()
 
 
 def _save(action):
-    with st.spinner("正在寫入員工檔…"):
+    with st.spinner("正在儲存…"):
         action()
-    stamp = date.today().strftime("%Y%m%d")
-    st.toast(f"已寫入員工檔，版本是 Staff_info_{stamp}。")
+    st.toast("已儲存。")
     st.rerun()
 
 
@@ -102,19 +98,27 @@ def _office_open(group):
     return see_pay(group)
 
 
+def _without_bank(frame, see_private):
+    if see_private or frame is None or frame.empty or "field" not in frame.columns:
+        return frame
+    hidden = {"銀行賬號", "銀行名稱"}
+    return frame[~frame["field"].map(_text).isin(hidden)]
+
+
 def _history(employee_no, see_private=True):
     from payroll.core.excel_io import read_excel
+    from payroll.staff.store import change_rows
     frames = []
+    stored = _without_bank(pd.DataFrame(change_rows(employee_no)), see_private)
+    if stored is not None and not stored.empty:
+        frames.append(stored.assign(來源="系統"))
     path = _log_path()
     if path.exists():
         changes = read_excel(path, engine="openpyxl")
         changes = changes[changes["employee_no"].map(_text) == employee_no]
-        if not changes.empty:
-            if not see_private and "field" in changes.columns:
-                hidden = {"銀行賬號", "銀行名稱"}
-                changes = changes[~changes["field"].map(_text).isin(hidden)]
-            if not changes.empty:
-                frames.append(changes.assign(來源="員工檔"))
+        changes = _without_bank(changes, see_private)
+        if changes is not None and not changes.empty:
+            frames.append(changes.assign(來源="員工檔"))
     pay = salary_history_path()
     if see_private and pay.exists():
         salary = read_excel(pay, engine="openpyxl")
@@ -399,6 +403,27 @@ def _status_text(row):
     return f"{status}（{note}）" if note else status
 
 
+def _export_file():
+    if not _see_private():
+        return
+    role = _role()
+
+    def _bytes():
+        from payroll.staff.directory import staff_group
+        from payroll.staff.store import export_workbook
+        return export_workbook(role, staff_group)
+
+    st.download_button(
+        "匯出員工檔",
+        data=_bytes,
+        file_name=f"Staff_info_{date.today():%Y%m%d}.xlsx",
+        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        key="staff-file-export",
+        on_click="ignore",
+        icon=":material/download:",
+    )
+
+
 def _export(rows):
     from payroll.core.access import scrub_office_row
     frame = pd.DataFrame([scrub_office_row(row, _role()) for row in rows])
@@ -421,7 +446,8 @@ def render(info, readonly, staff, demo, month_label, salary_locked=None):
     page_header("員工總表", month_label, purpose="查看員工資料。寫字樓薪金只顯示給管理員。")
     locked = _locked_note(readonly, demo)
     st.caption(
-        "入職、離職、職位和個人資料寫回員工檔。月薪和時薪寫入所選月份的薪金表。"
+        "入職、離職、職位和個人資料儲存在系統裡。要 Excel 檔按「匯出員工檔」。"
+        "月薪和時薪寫入所選月份的薪金表。"
         "本年年假：第一年 10 日，第二年 12 日，之後 14 日。"
         "剩餘年假和剩餘休假來自結餘。本年已用年假來自假期紀錄。"
     )
@@ -480,8 +506,11 @@ def render(info, readonly, staff, demo, month_label, salary_locked=None):
             view, hide_index=True, width="stretch",
             column_order=order,
         )
-    if shown:
-        _export(shown)
+    if shown or _see_private():
+        with st.container(horizontal=True):
+            if shown:
+                _export(shown)
+            _export_file()
     _restore_backup(readonly)
     # A dialog stays open on its own after this run. Calling it again from a
     # saved flag opens a second dialog and Streamlit rejects the page.

@@ -104,6 +104,17 @@ def _header_row(raw):
     raise SystemExit("員工檔沒有「員工編號」標題。")
 
 
+_KEEP = [
+    "員工編號", "員工名稱", "中文姓名", "英文姓名", "職位", "部門",
+    "入職日期", "離職日期", "僱傭狀況", "就業形式",
+    "性別", "出生日期", "婚姻狀況", "住址", "身份證號碼", "手提電話號碼",
+    "銀行賬號", "銀行名稱",
+    "緊急聯絡人", "緊急聯絡人關係", "緊急聯絡人電話號碼",
+    "緊急聯絡人_1", "緊急聯絡人關係_1", "緊急聯絡人電話號碼_1",
+    "合約完結日期", "合約編號", "批准信地址",
+]
+
+
 def _read_sheet(path, sheet):
     from payroll.core.excel_io import read_excel
     raw = read_excel(path, sheet_name=sheet, header=None)
@@ -122,13 +133,7 @@ def _read_sheet(path, sheet):
     data.columns = headers
     data = data.dropna(how="all")
     join_column = "入職日期" if "入職日期" in data.columns else "到職日期"
-    keep = ["員工編號", "員工名稱", "中文姓名", "英文姓名", "職位", "部門",
-            join_column, "離職日期", "僱傭狀況", "就業形式",
-            "性別", "出生日期", "婚姻狀況", "住址", "身份證號碼", "手提電話號碼",
-            "銀行賬號", "銀行名稱",
-            "緊急聯絡人", "緊急聯絡人關係", "緊急聯絡人電話號碼",
-            "緊急聯絡人_1", "緊急聯絡人關係_1", "緊急聯絡人電話號碼_1",
-            "合約完結日期", "合約編號", "批准信地址"]
+    keep = [join_column if column == "入職日期" else column for column in _KEEP]
     for column in keep:
         if column not in data.columns:
             data[column] = "" if column != "離職日期" else pd.NaT
@@ -149,9 +154,15 @@ _OPTION_COLUMNS = {
 
 
 def staff_options(path=None):
-    """Dropdown lists on Sheet2, in the same order as the staff file."""
+    """Dropdown lists. The database is the live list. A path still reads that workbook."""
+    if path is None:
+        from payroll.staff.store import ensure_imported, imported, option_map
+        ensure_imported()
+        if imported():
+            return option_map()
+        return {name: [] for name in _OPTION_COLUMNS.values()}
     from payroll.core.excel_io import read_excel
-    path = Path(path) if path else latest_staff_file()
+    path = Path(path)
     raw = read_excel(path, sheet_name="Sheet2", header=None)
     options = {name: [] for name in _OPTION_COLUMNS.values()}
     for _, row in raw.iterrows():
@@ -192,36 +203,14 @@ def _copy_staff(frame):
     return copied
 
 
-def load_staff(path=None):
-    from payroll.core.excel_io import file_stamp
-    given = path is not None
-    path = Path(path) if given else latest_staff_file()
-
-    def _stamp(target):
-        try:
-            return file_stamp(target)
-        except OSError:
-            return None
-
-    stamp = _stamp(path)
-    if stamp is None and not given:
-        from payroll.core.listings import clear_listings
-        clear_listings()
-        path = latest_staff_file()
-        stamp = _stamp(path)
-    if stamp is None:
-        raise SystemExit(f"找不到員工檔：{Path(path).name}。請稍後再打開這一頁。")
-    key = str(path.resolve()) if path.exists() else str(path)
-    found = _loaded.get(key)
-    if stamp and found and found[0] == stamp:
-        return _copy_staff(found[1])
-    try:
-        frames = [_read_sheet(path, sheet) for sheet in STAFF_SHEETS]
-    except PermissionError:
-        raise SystemExit(f"請先儲存並關閉 {path.name}，然後再執行。")
-    staff = pd.concat(frames, ignore_index=True)
+def _annotate(staff, source, grey):
+    for column in _KEEP:
+        if column not in staff.columns:
+            staff[column] = "" if column != "離職日期" else pd.NaT
+    if "sheet" not in staff.columns:
+        staff["sheet"] = ""
     staff["employee_no"] = staff["員工編號"].map(_text)
-    staff = staff[staff["employee_no"] != ""]
+    staff = staff[staff["employee_no"] != ""].copy()
     staff["name_zh"] = staff["中文姓名"].map(_text)
     staff["name_en"] = staff["英文姓名"].map(_text)
     staff["roster_hint"] = staff["員工名稱"].map(_text)
@@ -257,11 +246,72 @@ def load_staff(path=None):
         .loc[lambda counts: counts > 1]
         .index
     )
-    staff.attrs["source"] = str(path)
+    staff.attrs["source"] = str(source)
     staff.attrs["duplicate_ids"] = duplicates
-    staff.attrs["grey_active"] = grey_but_employed(path)
-    if stamp:
-        _loaded[key] = (stamp, staff)
+    staff.attrs["grey_active"] = list(grey or [])
+    return staff
+
+
+def _from_store_rows(rows):
+    frames = []
+    for sheet in STAFF_SHEETS:
+        built = []
+        for item in rows:
+            if item["sheet"] != sheet:
+                continue
+            data = dict(item["data"])
+            if not _text(data.get("入職日期")):
+                data["入職日期"] = data.get("到職日期", "")
+            data["sheet"] = sheet
+            built.append(data)
+        if built:
+            frames.append(pd.DataFrame(built))
+    if not frames:
+        return pd.DataFrame()
+    return pd.concat(frames, ignore_index=True)
+
+
+def _load_from_store():
+    from payroll.staff.store import db_path, ensure_imported, grey_rows, imported, records, revision
+
+    try:
+        ensure_imported()
+    except PermissionError:
+        raise SystemExit("請先儲存並關閉員工檔，然後再執行。")
+    if not imported():
+        latest_staff_file()
+    rev = revision()
+    key = ("db", str(db_path()))
+    found = _loaded.get(key)
+    if found and found[0] == rev:
+        return _copy_staff(found[1])
+    staff = _annotate(_from_store_rows(records()), db_path(), grey_rows())
+    _loaded[key] = (rev, staff)
+    return _copy_staff(staff)
+
+
+def load_staff(path=None):
+    """Staff rows. No path reads the database. A path still reads that workbook."""
+    if path is None:
+        return _load_from_store()
+    from payroll.core.excel_io import file_stamp
+    path = Path(path)
+    try:
+        stamp = file_stamp(path)
+    except OSError:
+        stamp = None
+    if stamp is None:
+        raise SystemExit(f"找不到員工檔：{path.name}。請稍後再打開這一頁。")
+    key = str(path.resolve()) if path.exists() else str(path)
+    found = _loaded.get(key)
+    if found and found[0] == stamp:
+        return _copy_staff(found[1])
+    try:
+        frames = [_read_sheet(path, sheet) for sheet in STAFF_SHEETS]
+    except PermissionError:
+        raise SystemExit(f"請先儲存並關閉 {path.name}，然後再執行。")
+    staff = _annotate(pd.concat(frames, ignore_index=True), path, grey_but_employed(path))
+    _loaded[key] = (stamp, staff)
     return _copy_staff(staff)
 
 
@@ -385,11 +435,20 @@ def _is_grey(color):
 
 
 def grey_but_employed(path=None):
-    """在職 rows painted with the same solid grey already used on 已離職 rows."""
+    """在職 rows painted with the same solid grey already used on 已離職 rows.
+
+    With no path, this is the list saved when the workbook was imported.
+    """
+    if path is None:
+        from payroll.staff.store import ensure_imported, grey_rows, imported
+        ensure_imported()
+        if imported():
+            return grey_rows()
+        path = latest_staff_file()
     from openpyxl import load_workbook
     from payroll.core.excel_io import file_stamp
 
-    path = Path(path) if path else latest_staff_file()
+    path = Path(path)
     try:
         stamp = file_stamp(path)
     except OSError:

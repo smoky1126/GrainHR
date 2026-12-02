@@ -161,7 +161,13 @@ def test_settings_reload_when_the_file_changes():
 
 def test_adding_staff_ignores_another_persons_month_lock():
     from app.lock import claim
+    from payroll.staff.staff import clear_staff_cache, load_staff
     from payroll.staff.staff_write import add_staff
+    saved = {key: os.environ.get(key) for key in ("PAYROLL_HOME", "PAYROLL_STAFF", "GRAINHR_DB")}
+    os.environ["PAYROLL_HOME"] = str(HOME)
+    os.environ["GRAINHR_DB"] = str(HOME / "staff.db")
+    os.environ["PAYROLL_STAFF"] = str(HOME / "missing.xlsx")
+    clear_staff_cache()
     info = {"system": HOME / "staff-lock", "key": "2026-12"}
     os.environ["USERNAME"] = "first"
     os.environ["USER"] = "first"
@@ -169,12 +175,19 @@ def test_adding_staff_ignores_another_persons_month_lock():
     os.environ["USERNAME"] = "second"
     os.environ["USER"] = "second"
     try:
-        add_staff("BG & MD", "E001", "甲", {}, path=HOME / "missing.xlsx", info=info)
+        add_staff("BG & MD", "E001", "甲", {"職位": "店員"}, path=HOME / "missing.xlsx", info=info)
+        staff = load_staff()
+        if list(staff["employee_no"]) != ["E001"] or str(staff.iloc[0]["position"]) != "店員":
+            _fail(list(staff["employee_no"]))
     except SystemExit as error:
-        if "已接手" in str(error):
-            _fail(error)
-    else:
-        _fail("a missing staff file should stop the save")
+        _fail(error)
+    finally:
+        clear_staff_cache()
+        for key, value in saved.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
 
 
 if __name__ == "__main__":

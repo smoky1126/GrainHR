@@ -16,6 +16,7 @@ example = (ROOT / "company.example.toml").read_text(encoding="utf-8")
 COMPANY.write_text(example.replace("private = false", "private = true"), encoding="utf-8")
 os.environ["PAYROLL_HOME"] = str(HOME)
 os.environ["PAYROLL_COMPANY"] = str(COMPANY)
+os.environ["GRAINHR_DB"] = str(HOME / "staff.db")
 os.environ.pop("PAYROLL_STAFF", None)
 os.environ.pop("PAYROLL_DEMO", None)
 

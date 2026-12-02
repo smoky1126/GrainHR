@@ -117,25 +117,46 @@ def test_server_unknown_user_is_not_an_admin():
 
 
 def test_a_staff_backup_outside_the_folder_is_refused():
-    from payroll.staff.staff_write import restore_staff_backup
-    folder = ROOT / "_tmp" / "restore"
-    backup_dir = folder / "_備份"
-    backup_dir.mkdir(parents=True, exist_ok=True)
-    live = folder / "Staff_info_test.xlsx"
-    live.write_bytes(b"live")
-    inside = backup_dir / "Staff_info_test_20260101_000000.xlsx"
-    inside.write_bytes(b"old")
-    outside = folder / "other.xlsx"
+    from payroll.staff.staff import clear_staff_cache, load_staff
+    from payroll.staff.staff_write import add_staff, edit_staff
+    from payroll.staff.store import list_snapshots, restore_snapshot
+
+    home = ROOT / "_tmp" / "restore"
+    if home.exists():
+        import shutil
+        shutil.rmtree(home)
+    home.mkdir(parents=True)
+    saved = {key: os.environ.get(key) for key in ("PAYROLL_HOME", "PAYROLL_STAFF", "GRAINHR_DB")}
+    os.environ["PAYROLL_HOME"] = str(home)
+    os.environ["GRAINHR_DB"] = str(home / "staff.db")
+    os.environ["PAYROLL_STAFF"] = str(home / "missing.xlsx")
+    clear_staff_cache()
+    outside = home / "other.db"
     outside.write_bytes(b"nope")
     try:
-        restore_staff_backup(live, outside)
-    except SystemExit:
-        pass
-    else:
-        _fail("a file outside the backup folder was restored")
-    restore_staff_backup(live, inside)
-    if live.read_bytes() != b"old":
-        _fail(live.read_bytes())
+        try:
+            restore_snapshot(outside)
+        except SystemExit:
+            pass
+        else:
+            _fail("a file outside the backup folder was restored")
+        add_staff("BG & MD", "E001", "甲", {"職位": "店員", "僱傭狀況": "在職"})
+        copies = list_snapshots()
+        if len(copies) != 1:
+            _fail([path.name for path in copies])
+        edit_staff("BG & MD", "E001", "甲", {"職位": "店長"})
+        restore_snapshot(copies[0])
+        person = load_staff()
+        row = person[person["employee_no"].map(str) == "E001"].iloc[0]
+        if str(row["position"]) != "店員":
+            _fail(row["position"])
+    finally:
+        clear_staff_cache()
+        for key, value in saved.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
 
 
 def test_a_salary_change_records_who_did_it():

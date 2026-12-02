@@ -89,8 +89,8 @@ def _file_stamp(path):
 
 def _input_stamp(info):
     """Times of every file the draft is built from, so a new punch rebuilds it."""
-    from payroll.core.config import STAFF_RECORD_DIR
     from payroll.staff.staff import pay_table_path
+    from payroll.staff.store import revision
     paths = [
         info.get("adjustments"),
         info["system"] / "daily_facts.xlsx",
@@ -100,13 +100,12 @@ def _input_stamp(info):
     system = info.get("system")
     if system:
         paths.append(Path(system) / "early_paid.xlsx")
-    folder = Path(STAFF_RECORD_DIR) if STAFF_RECORD_DIR else None
-    if folder and folder.exists():
-        paths.extend(sorted(folder.glob("Staff_info_*.xlsx")))
     company = os.environ.get("PAYROLL_COMPANY", "")
     if company:
         paths.append(Path(company))
-    return tuple(_file_stamp(path) for path in paths if path)
+    stamps = [_file_stamp(path) for path in paths if path]
+    stamps.append(("staff-db", revision()))
+    return tuple(stamps)
 
 
 def _remember(info, draft, stamp=None):
