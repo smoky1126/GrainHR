@@ -194,9 +194,28 @@ def test_settings_reload_when_the_file_changes():
         _fail("a saved company.toml should be read without restarting")
 
 
+def test_adding_staff_ignores_another_persons_month_lock():
+    from app.lock import claim
+    from payroll.staff.staff_write import add_staff
+    info = {"system": HOME / "staff-lock", "key": "2026-12"}
+    os.environ["USERNAME"] = "first"
+    os.environ["USER"] = "first"
+    claim(info)
+    os.environ["USERNAME"] = "second"
+    os.environ["USER"] = "second"
+    try:
+        add_staff("BG & MD", "E001", "甲", {}, path=HOME / "missing.xlsx", info=info)
+    except SystemExit as error:
+        if "已接手" in str(error):
+            _fail(error)
+    else:
+        _fail("a missing staff file should stop the save")
+
+
 if __name__ == "__main__":
     test_lock_is_not_rewritten_within_ten_minutes()
     test_someone_else_cannot_save_over_a_fresh_lock()
+    test_adding_staff_ignores_another_persons_month_lock()
     test_month_punches_uses_the_archive_when_the_month_has_no_copy()
     test_slip_folders_include_the_second_company_without_a_deep_search()
     test_issued_summary_hides_office_rows_from_hr()

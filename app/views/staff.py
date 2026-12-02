@@ -127,7 +127,7 @@ def _history(employee_no, see_private=True):
     st.dataframe(pd.concat(frames, ignore_index=True), hide_index=True, width="stretch")
 
 
-def _profile(row, info, locked):
+def _profile(row, info, locked, salary_locked=None):
     """Show one person. Returns which dialog button was pressed on this run."""
     st.subheader(f"{row['employee_no']} {row['name_zh'] or row['name_en']}")
     work, pay, personal, history = st.tabs(["工作", "薪金及假期", "個人資料", "修改記錄"])
@@ -186,9 +186,10 @@ def _profile(row, info, locked):
         left.metric("本年已用年假", "—" if row["annual_taken"] is None else f"{row['annual_taken']:g} 日")
         right.metric("剩餘年假", "—" if row["annual"] is None else f"{row['annual']:g} 日")
         right.metric("剩餘休假", "—" if row["rest"] is None else f"{row['rest']:g} 日")
+        pay_locked = locked if salary_locked is None else salary_locked
         if office_open and not _frozen_note(row) and st.button(
             "調整薪金", key="staff-salary",
-            disabled=locked or is_issued(info["key"]),
+            disabled=pay_locked or is_issued(info["key"]),
         ):
             action = "salary"
         if is_issued(info["key"]):
@@ -416,9 +417,13 @@ def _export(rows):
     st.download_button("下載員工總表", buffer.getvalue(), file_name="員工總表.xlsx", key="staff-export")
 
 
-def render(info, readonly, staff, demo, month_label):
+def render(info, readonly, staff, demo, month_label, salary_locked=None):
     page_header("員工總表", month_label, purpose="查看員工資料。寫字樓薪金只顯示給管理員。")
     locked = _locked_note(readonly, demo)
+    if salary_locked and not locked:
+        from app.lock import read_lock
+        owner, _when = read_lock(info)
+        st.caption(f"{owner} 正在處理這個月的糧單。員工資料仍可新增和修改。")
     st.caption(
         "入職、離職、職位和個人資料寫回員工檔。月薪和時薪寫入所選月份的薪金表。"
         "本年年假：第一年 10 日，第二年 12 日，之後 14 日。"
@@ -492,7 +497,7 @@ def render(info, readonly, staff, demo, month_label):
         labels_people = [f"{row['employee_no']} {row['name_zh'] or row['name_en']}" for row in shown]
         choice = st.selectbox("員工", labels_people, key="staff-person")
         person = shown[labels_people.index(choice)] if choice in labels_people else shown[0]
-        action = _profile(person, info, locked)
+        action = _profile(person, info, locked, salary_locked=locked if salary_locked is None else salary_locked)
     if add_clicked:
         _add_dialog(group_key, staff, info)
     elif person is not None and action == "edit":
@@ -508,5 +513,11 @@ def render(info, readonly, staff, demo, month_label):
 def page_staff():
     from app.context import DEMO, _context, _month_label
 
-    info, readonly, _draft, people, _table = _context(edit=True, payroll=False)
-    render(info, readonly, people, demo=DEMO, month_label=_month_label(info["key"]))
+    info, readonly, _draft, people, _table = _context(payroll=False)
+    from app.lock import _fresh, _user, read_lock
+    owner, when = read_lock(info)
+    month_busy = bool(owner and owner != _user() and _fresh(when))
+    render(
+        info, readonly, people, demo=DEMO, month_label=_month_label(info["key"]),
+        salary_locked=readonly or month_busy,
+    )

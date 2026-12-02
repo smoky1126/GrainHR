@@ -280,21 +280,19 @@ def _apply(action, sheet, employee_no, name_zh, fields, path=None):
 
 
 def add_staff(sheet, employee_no, name_zh, fields, path=None, info=None):
-    from app.lock import ensure_owner
-    ensure_owner(info)
+    # The staff file is not the month payroll. Another person signed in can stay there.
+    del info
     return _apply("add", sheet, employee_no, name_zh, fields, path)
 
 
 def edit_staff(sheet, employee_no, name_zh, fields, path=None, info=None):
-    from app.lock import ensure_owner
-    ensure_owner(info)
+    del info
     changed = {key: value for key, value in fields.items() if key not in {"員工編號", "中文姓名"}}
     return _apply("edit", sheet, employee_no, name_zh, changed, path)
 
 
 def resign_staff(sheet, employee_no, name_zh, leave_date, path=None, info=None):
-    from app.lock import ensure_owner
-    ensure_owner(info)
+    del info
     return _apply("resign", sheet, employee_no, name_zh, {
         "僱傭狀況": "已離職",
         "離職日期": _text(leave_date),
