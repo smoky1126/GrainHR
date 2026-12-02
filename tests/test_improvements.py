@@ -179,9 +179,17 @@ def test_export_leave_presence_and_paths():
          "group": "bg_prod", "group_label": "工場", "salary": 50},
         {"employee_no": "B009", "name_zh": "丁", "status": "已離職", "pay_basis": "月薪",
          "group": "bg_prod", "group_label": "工場", "salary": 80, "leave_date": "2026-01-01"},
+        {"employee_no": "P010", "name_zh": "戊", "status": "已離職", "pay_basis": "時薪",
+         "group": "bg_prod", "group_label": "工場", "salary": 40, "leave_date": "2026-02-01"},
     ]
-    book = load_workbook(BytesIO(export_workbook_bytes(rows, "hr")))
-    if book.sheetnames != ["在職全職", "兼職", "已離職"]:
+    record = Workbook()
+    record.active.title = "BG & MD"
+    record.active.append(["員工編號", "中文姓名"])
+    record.active.append(["B002", "乙"])
+    packed = BytesIO()
+    record.save(packed)
+    book = load_workbook(BytesIO(export_workbook_bytes(rows, "hr", packed.getvalue())))
+    if book.sheetnames != ["在職全職", "兼職", "已離職", "已離職兼職", "BG & MD"]:
         _fail(book.sheetnames)
     full = list(book["在職全職"].iter_rows(values_only=True))
     headers = list(full[0])
@@ -199,8 +207,12 @@ def test_export_leave_presence_and_paths():
         _fail(book["在職全職"].freeze_panes)
     part = [row[0] for row in book["兼職"].iter_rows(values_only=True)]
     left = [row[0] for row in book["已離職"].iter_rows(values_only=True)]
-    if part != ["員工編號", "P003"] or left != ["員工編號", "B009"]:
-        _fail((part, left))
+    left_part = [row[0] for row in book["已離職兼職"].iter_rows(values_only=True)]
+    record_names = [row[1] for row in book["BG & MD"].iter_rows(values_only=True)]
+    if part != ["員工編號", "P003"] or left != ["員工編號", "B009"] or left_part != ["員工編號", "P010"]:
+        _fail((part, left, left_part))
+    if record_names != ["中文姓名", "乙"]:
+        _fail(record_names)
     if export_file_name(date(2026, 12, 2)) != "員工總表_20261202.xlsx":
         _fail(export_file_name(date(2026, 12, 2)))
     if leave_visible({"status": "已離職", "leave_date": "2026-11-01"}, 2026, 12) != "hide":
