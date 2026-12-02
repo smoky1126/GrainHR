@@ -355,7 +355,7 @@ def _problem_card(info, book, staff_id, readonly):
                 st.session_state[f"otbase-{book}-{staff_id}"] = memo
                 st.session_state["dirty"] = True
                 st.toast("已批准" if toggled else "已取消批准")
-                st.rerun(scope="fragment")
+                st.rerun()
         with st.expander("進階"):
             _advanced(booked, draft, row, staff_id, readonly, book)
 
