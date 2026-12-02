@@ -122,6 +122,29 @@ def test_a_person_missing_from_daka_keeps_the_shift_and_the_rest_day():
         raise SystemExit(problem_lines(summary))
 
 
+def test_two_shops_are_not_flagged_when_each_day_was_clocked():
+    from payroll.attendance.days import problem_lines
+    facts = _facts([
+        {"shop": "TKS_Retail", "name": "Ada", "date": "2026-11-02", "roster": "09:00-18:00",
+         "late_mins": 0, "early_mins": 0, "ot_hours": 0, "wrong_site": 0},
+        {"shop": "WC_Retail", "name": "Ada", "date": "2026-11-03", "roster": "09:00-18:00",
+         "late_mins": 0, "early_mins": 0, "ot_hours": 0, "wrong_site": 0},
+    ])
+    punches = {"__names__": {"Ada"}}
+    punches[("Ada", "2026-11-02")] = {"in": "09:00", "out": "18:00", "place": "", "code": ""}
+    punches[("Ada", "2026-11-03")] = {"in": "09:02", "out": "18:01", "place": "", "code": ""}
+    summary, _days = merge_days(facts, punches)
+    summary = summary["Ada"]
+    if problem_lines(summary):
+        raise SystemExit(problem_lines(summary))
+    punches.pop(("Ada", "2026-11-03"))
+    summary, _days = merge_days(facts, punches)
+    summary = summary["Ada"]
+    lines = problem_lines(summary)
+    if "出現在多於一份更表：WC_Retail 1" not in lines or any("TKS_Retail" in line for line in lines):
+        raise SystemExit(lines)
+
+
 def test_a_future_shift_is_not_an_absence():
     from datetime import date, timedelta
     tomorrow = (date.today() + timedelta(days=1)).isoformat()
@@ -353,6 +376,7 @@ def main():
     test_rest_with_punch_is_day_off()
     test_shift_without_punch_is_missing()
     test_a_person_missing_from_daka_keeps_the_shift_and_the_rest_day()
+    test_two_shops_are_not_flagged_when_each_day_was_clocked()
     test_a_future_shift_is_not_an_absence()
     test_clock_review_flags_a_missed_clock_in_and_overtime_cover()
     test_rest_without_punch_says_rest()

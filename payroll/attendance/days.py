@@ -57,6 +57,7 @@ def empty_summary():
         "absent_dates": "",
         "cctv_dates": "",
         "cctv_out_dates": "",
+        "roster_only": "",
     }
 
 
@@ -351,6 +352,11 @@ def merge_days(facts, punches, assume_until=None):
             elif kind == "leave":
                 leaves.append((row, detail))
                 person["assigned"][shop] += 1
+        if has_in and has_out:
+            for row in shifts:
+                shop = _text(row.get("shop"))
+                if shop:
+                    person["punched_shops"].add(shop)
         two_shifts = len(shifts) >= 2
         jumped = False
         morning = afternoon = None
@@ -553,11 +559,15 @@ def _fresh():
         "absent_shifts": [],
         "cctv": [],
         "cctv_out": [],
+        "punched_shops": set(),
     }
 
 
 def _finish(person):
     assigned = [(shop, count) for shop, count in sorted(person["assigned"].items()) if count]
+    roster_only = [
+        (shop, count) for shop, count in assigned if shop not in person["punched_shops"]
+    ]
     leave_parts = []
     for kind, count in (
         ("rest", person["rest"]),
@@ -603,6 +613,7 @@ def _finish(person):
         "absent_dates": _join(person["absent_shifts"]),
         "cctv_dates": _join(person["cctv"]),
         "cctv_out_dates": _join(person["cctv_out"]),
+        "roster_only": "、".join(f"{shop} {count}" for shop, count in roster_only) if len(assigned) >= 2 else "",
     })
     return summary
 
@@ -625,6 +636,6 @@ def problem_lines(summary):
         lines.append(f"無排班但有打卡 {summary['no_shift_dates']}")
     if summary["two_shift_dates"]:
         lines.append(f"兩份更表同日有更 {summary['two_shift_dates']}")
-    if summary.get("assigned_shops", 0) >= 2:
-        lines.append(f"出現在多於一份更表：{summary['roster_days']}")
+    if summary.get("roster_only"):
+        lines.append(f"出現在多於一份更表：{summary['roster_only']}")
     return lines
