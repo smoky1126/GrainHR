@@ -10,7 +10,7 @@ import streamlit as st
 from app.components.cards import kpi, page_header
 from app.components.chips import chips, legend
 from app.components.tables import style_days as _day_style
-from app.context import DEMO, _context, _daka_chip, _month_label, _pull_daka, _text, refresh_rosters
+from app.context import DEMO, _context, _daka_chip, _month_label, _text, refresh_rosters
 from app.state import roster_report, step_status
 from app.views.overview import _mark
 from payroll.attendance.lateness import (
@@ -19,7 +19,6 @@ from payroll.attendance.lateness import (
 from payroll.core.config import parse_month
 from payroll.core.money import LATE_GRACE_MINUTES
 from payroll.core.settings import locations as location_rows
-from payroll.pay.run import run_check
 from payroll.staff.directory import GROUPS
 from payroll.staff.staff import pay_table_path
 _LATE_LABELS = {
@@ -54,15 +53,17 @@ def step_daka(info, status, demo, readonly, staff=None):
     elif st.session_state.get("check_error"):
         _mark("1. DAKA 同步", "todo", st.session_state["check_error"])
     else:
-        _mark("1. DAKA 同步", "todo", "正在核對出勤。")
+        _mark("1. DAKA 同步", "todo", "背景正在更新出勤。新打卡大約一分鐘後出現。")
     st.caption(fresh)
-    from payroll.attendance.rosters import oldest_roster_file
-    oldest = oldest_roster_file()
-    if oldest is not None:
-        st.caption(
-            f"更表檔案日期：{oldest:%Y-%m-%d %H:%M}。"
-            "更新更表只抄這個副本，不會直接讀 Google 更表。"
-        )
+    from payroll.ingest.store import load_json
+    if load_json(f"roster_report:{info['key']}") is None:
+        from payroll.attendance.rosters import oldest_roster_file
+        oldest = oldest_roster_file()
+        if oldest is not None:
+            st.caption(
+                f"更表檔案日期：{oldest:%Y-%m-%d %H:%M}。"
+                "更新更表只抄這個副本，不會直接讀 Google 更表。"
+            )
     _daka_chip()
     if st.button("更新更表", key="attendance-roster", disabled=readonly):
         if refresh_rosters(info):
@@ -75,34 +76,36 @@ def step_daka(info, status, demo, readonly, staff=None):
         )
     if status["daka"] == "done":
         return
-    ready = daka.exists() and not missing and not readonly
-    stamp = daka.stat().st_mtime if daka.exists() else None
-    if ready and st.session_state.get("auto_checked") != stamp:
+    if (missing or st.session_state.get("check_error")) and not readonly and st.button("再試", key="attendance-retry"):
+        from payroll.ingest.worker import run_once
         try:
-            run_check(info, open_workbook=False, fetch=not demo)
-        except PermissionError:
-            st.session_state["check_error"] = "請先關閉 Excel 中的考勤核對表，然後再試。"
-        except OSError:
-            st.session_state["check_error"] = "更表暫時讀不到。請稍後再按「再試」。"
-        except SystemExit as error:
+            with st.spinner("正在更新出勤"):
+                run_once(months=[info["key"]], force=True)
+        except (PermissionError, OSError, SystemExit) as error:
             st.session_state["check_error"] = str(error)
         else:
             st.session_state["check_error"] = ""
             st.session_state.pop("draft", None)
-        st.session_state["auto_checked"] = stamp
         st.rerun()
-    if (missing or st.session_state.get("check_error")) and not readonly and st.button("再試", key="attendance-retry"):
-        st.session_state["auto_checked"] = None
-        st.session_state["check_error"] = ""
-        st.rerun()
+
+
+def _days_frame(info):
+    from payroll.ingest.store import get_frame
+
+    stored = get_frame("days", info["key"])
+    if stored is not None:
+        return stored
+    path = info["system"] / "days.xlsx"
+    if not path.exists():
+        return None
+    from payroll.core.excel_io import read_excel
+    return read_excel(path)
 
 
 def _days_for(info, roster_name):
-    path = info["system"] / "days.xlsx"
-    if not path.exists() or not _text(roster_name):
+    if not _text(roster_name):
         return None
-    from payroll.core.excel_io import read_excel
-    frame = read_excel(path)
+    frame = _days_frame(info)
     if frame is None or "Name" not in frame.columns:
         return None
     return frame[frame["Name"].astype(str) == roster_name]
@@ -166,6 +169,10 @@ def _load_month_days(info, view, demo):
     from payroll.core.excel_io import read_table
     from payroll.core.history import is_issued
 
+    from payroll.ingest.store import get_frame
+    stored_days = get_frame("days", view["key"])
+    if stored_days is not None:
+        return stored_days, None
     days_path = Path(view["system"]) / "days.xlsx"
     saved = read_table(days_path)
     if saved is not None:
@@ -516,6 +523,7 @@ def _late_table(days, links, hide):
     return late_summary(days, links, hide_within_grace=hide)
 
 
+@st.fragment
 def _late_report(info, staff):
     st.caption(
         f"單次遲到超過 {LATE_GRACE_MINUTES} 分鐘會沒有勤工獎。"
@@ -626,7 +634,6 @@ def _late_report(info, staff):
 
 
 def page_attendance():
-    _pull_daka()
     info, readonly, draft, staff, _table = _context(steps=True, edit=True, build=False)
     status = step_status(info, draft, staff, _table)
     page_header("出勤紀錄", _month_label(info["key"]), purpose="核對打卡、更表、遲到和加班。已出糧的月份只供查看。")

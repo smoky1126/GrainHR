@@ -1,0 +1,404 @@
+"""Import changed Drive files and rebuild attendance off the page.
+
+A timer runs this every minute. A page runs it only when that timer is not
+already keeping the database fresh.
+"""
+
+import os
+import time
+import traceback
+from datetime import date, datetime, timedelta
+
+from payroll.core.timing import step
+from payroll.ingest import store
+
+
+def _now():
+    return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _recent(text, seconds):
+    if not text:
+        return False
+    try:
+        when = datetime.strptime(text, "%Y-%m-%d %H:%M:%S")
+    except ValueError:
+        return False
+    return (datetime.now() - when).total_seconds() < seconds
+
+
+def active_months(today=None):
+    """The open month and the one before it. Older months update when opened."""
+    today = today or date.today()
+    first = date(today.year, today.month, 1)
+    previous = first - timedelta(days=1)
+    return [f"{today.year}-{today.month:02d}", f"{previous.year}-{previous.month:02d}"]
+
+
+def _covered(month):
+    return _recent(store.meta_get(f"checked:{month}"), 180)
+
+
+def ensure(month=None):
+    """One pass when the timer is quiet, or when this month has never been checked.
+
+    The website timer keeps worker_at fresh, so a page does not wait. A PC
+    without the timer does the pass itself, then reads the database.
+    """
+    if os.environ.get("PAYROLL_DEMO") == "1" or os.environ.get("GRAINHR_NO_INGEST") == "1":
+        return
+    fresh = _recent(store.meta_get("worker_at"), 180)
+    if fresh and (not month or _covered(month)):
+        return
+    months = [month] if month else None
+    try:
+        with store.exclusive(block=False):
+            fresh = _recent(store.meta_get("worker_at"), 180)
+            if fresh and (not month or _covered(month)):
+                return
+            run_once(months=months, locked=True)
+    except store.Busy:
+        return
+
+
+def run_once(months=None, books=None, force=False, excel=True, locked=False):
+    """File new exports, import what changed, and rebuild drafts."""
+    if locked:
+        return _run_body(months, books, force, excel)
+    with store.exclusive(block=True):
+        return _run_body(months, books, force, excel)
+
+
+def _run_body(months, books, force, excel):
+    started = time.perf_counter()
+    store.meta_set("worker_at", _now())
+    changed = False
+    try:
+        with step("inbox"):
+            _file_inbox()
+        chosen = list(months or active_months())
+        for key in chosen:
+            if _one_month(key, books, force, excel):
+                changed = True
+        if _staff_changed(chosen):
+            changed = True
+    except Exception as error:
+        store.meta_set("last_error", str(error))
+        store.meta_set("worker_at", _now())
+        print(f"GRAINHR_INGEST failed {error}", flush=True)
+        traceback.print_exc()
+        raise
+    finished = _now()
+    store.meta_set("checked_at", finished)
+    store.meta_set("worker_at", finished)
+    if changed:
+        store.meta_set("updated_at", finished)
+        store.bump()
+        store.meta_set("last_error", "")
+    elapsed = time.perf_counter() - started
+    print(f"GRAINHR_INGEST {elapsed:.3f}s changed={int(changed)}", flush=True)
+    return changed
+
+
+def _file_inbox():
+    if os.environ.get("PAYROLL_DEMO") == "1":
+        return
+    import csv
+    from payroll.daka.daka_inbox import file_inbox
+
+    try:
+        file_inbox()
+    except (OSError, csv.Error) as error:
+        store.meta_set("last_error", f"DAKA 檔案：{error}")
+
+
+def _one_month(key, books, force, excel):
+    from payroll.core.config import parse_month
+    from payroll.core.history import is_issued
+
+    info = parse_month(key)
+    if is_issued(key) and not force:
+        changed = _copy_saved_files(info)
+        store.meta_set(f"checked:{key}", _now())
+        return changed
+    daka_changed = _import_daka(info, force)
+    roster_changed = _import_rosters(info, force)
+    pay_changed = _import_pay(info, force)
+    leave_changed = _import_leave(info, force)
+    changed = daka_changed or roster_changed or pay_changed or leave_changed
+    need_attendance = force or daka_changed or roster_changed or not store.has_frame("facts", key)
+    need_drafts = need_attendance or pay_changed or not _drafts_ready(key)
+    if need_attendance and info["daka"].exists() and info["rosters"].exists():
+        _rebuild_attendance(info, books, excel)
+        changed = True
+    elif need_drafts and store.has_frame("facts", key):
+        _rebuild_drafts(info, books, excel=False)
+        changed = True
+    store.meta_set(f"checked:{key}", _now())
+    return changed
+
+
+def _copy_saved_files(info):
+    """Put an already written workbook into the database. Issued months are not rebuilt."""
+    from payroll.core.excel_io import read_excel
+
+    changed = False
+    for kind, name in (("facts", "daily_facts.xlsx"), ("days", "days.xlsx")):
+        path = info["system"] / name
+        if not path.exists():
+            continue
+        if store.has_frame(kind, info["key"]) and not store.file_changed(path):
+            continue
+        try:
+            store.put_frame(kind, info["key"], read_excel(path))
+            store.mark_file(path, kind)
+        except (OSError, ValueError):
+            continue
+        changed = True
+    return changed
+
+
+def _drafts_ready(key):
+    from payroll.core.labels import BOOKS
+    from payroll.staff.staff import pay_table_path
+
+    for book in BOOKS:
+        if pay_table_path(book).exists() and not store.has_frame("draft", key, book):
+            return False
+    return store.has_frame("facts", key)
+
+
+def _import_daka(info, force):
+    path = info["daka"]
+    if not path.exists():
+        return False
+    if not force and not store.file_changed(path) and store.punches_ready(info["key"]):
+        return False
+    from payroll.attendance.daka import _parse_daka
+
+    with step("daka-parse"):
+        punches = _parse_daka(path)
+    store.save_punches(info["key"], punches)
+    store.mark_file(path, "daka")
+    return True
+
+
+def _import_rosters(info, force):
+    from datetime import date as date_cls
+    from payroll.attendance.today import cells_from_book, roster_files
+
+    _info, found, missing = roster_files(date_cls(info["year"], info["month"], 1))
+    changed = force or any(store.file_changed(path) for _shop, path, _sheet in found)
+    if not changed and store.roster_ready(info["key"]):
+        return False
+    if found and (force or changed):
+        _copy_rosters(info)
+    rows = []
+    failed = list(missing)
+    for shop, path, sheet in found:
+        try:
+            rows.extend(cells_from_book(path, sheet, shop))
+            store.mark_file(path, "roster")
+        except (OSError, ValueError, KeyError):
+            failed.append(path.name)
+    store.save_roster(info["key"], rows)
+    _save_roster_report(info, failed)
+    return True
+
+
+def _copy_rosters(info):
+    from payroll.attendance.rosters import RosterProblem, copy_rosters
+
+    try:
+        with step("roster-copy"):
+            copy_rosters(info)
+    except (SystemExit, RosterProblem, OSError) as error:
+        store.meta_set("last_error", str(error))
+
+
+def _save_roster_report(info, missing_files):
+    from payroll.attendance.rosters import roster_status
+    from payroll.core.settings import shop_label
+
+    try:
+        copied, rows = roster_status(info)
+    except (OSError, SystemExit) as error:
+        store.meta_set("last_error", str(error))
+        copied, rows = "", []
+    missing = []
+    for row in rows:
+        if row.get("狀態") == "已找到":
+            continue
+        shop = shop_label(row.get("店鋪")) or row.get("店鋪")
+        missing.append(f"{shop}：缺少更表")
+    store.save_json(f"roster_report:{info['key']}", {
+        "copied": copied,
+        "missing": missing,
+        "files": [str(name) for name in missing_files],
+    })
+
+
+def _pay_stamp(info):
+    from payroll.staff.carry import _stamp
+    from payroll.staff.staff import pay_table_path
+    from payroll.core.labels import BOOKS
+
+    parts = [store.file_stamp(pay_table_path(book)) for book in BOOKS]
+    try:
+        carried = _stamp(info)
+    except OSError:
+        carried = ()
+    return repr((tuple(parts), tuple(carried)))
+
+
+def _import_pay(info, force):
+    stamp = _pay_stamp(info)
+    if (
+        not force
+        and store.meta_get(f"pay_stamp:{info['key']}") == stamp
+        and store.load_pay(info["key"]) is not None
+    ):
+        return False
+    from payroll.staff.directory import pay_from_files
+
+    try:
+        with step("pay-leave"):
+            found = pay_from_files(info)
+    except SystemExit:
+        found = {}
+    store.save_pay(info["key"], found)
+    store.meta_set(f"pay_stamp:{info['key']}", stamp)
+    return True
+
+
+def _import_leave(info, force):
+    from payroll.staff.leave_record import _read_names, holiday_record_path
+
+    path = holiday_record_path(info["year"])
+    if path is None:
+        return False
+    if not force and not store.file_changed(path) and store.has_leave(info["year"], info["month"]):
+        return False
+    with step("leave-record"):
+        totals, through = _read_names(path, int(info["year"]), int(info["month"]))
+    store.save_leave(info["year"], info["month"], totals, through)
+    store.mark_file(path, "holiday")
+    return True
+
+
+def _rebuild_attendance(info, books, excel):
+    from payroll.attendance.attendance import run_attendance
+    from payroll.core.excel_io import read_excel
+    from payroll.pay.payroll import build_draft
+    from payroll.pay.run import _ready
+
+    check_path = info["system"] / f"{info['sheet']}考勤核對表.xlsx"
+    facts_path = info["system"] / "daily_facts.xlsx"
+    with step("attendance"):
+        facts = run_attendance(
+            info["daka"], info["rosters"], info["sheet"], check_path, facts_path,
+        )
+    try:
+        _ready(info, facts)
+    except SystemExit as error:
+        store.meta_set("last_error", str(error))
+    store.put_frame("facts", info["key"], facts)
+    drafts = _store_drafts(info, facts, books)
+    days_path = info["system"] / "days.xlsx"
+    if days_path.exists():
+        try:
+            store.put_frame("days", info["key"], read_excel(days_path))
+        except (OSError, ValueError):
+            pass
+    if excel and drafts:
+        _write_excel(info, drafts)
+
+
+def _store_drafts(info, facts, books):
+    from payroll.core.config import book_info
+    from payroll.core.labels import BOOKS
+    from payroll.pay.payroll import build_draft
+    from payroll.staff.staff import pay_table_path
+
+    chosen = list(books or BOOKS)
+    drafts = {}
+    for book in chosen:
+        if not pay_table_path(book).exists():
+            continue
+        with step(f"draft-{book}"):
+            drafted = build_draft(book_info(info, book), facts)
+        store.put_frame("draft", info["key"], drafted, book)
+        drafts[book] = drafted
+    return drafts
+
+
+def _rebuild_drafts(info, books, excel=False):
+    facts = store.get_frame("facts", info["key"])
+    if facts is None:
+        return {}
+    drafts = _store_drafts(info, facts, books)
+    if excel and drafts:
+        _write_excel(info, drafts)
+    return drafts
+
+
+def _write_excel(info, drafts):
+    from payroll.documents.report import write_report
+
+    try:
+        with step("excel-write"):
+            write_report(info, ready=drafts)
+    except (PermissionError, SystemExit, OSError) as error:
+        store.meta_set("last_error", str(error))
+
+
+def _staff_changed(months):
+    from payroll.core.config import parse_month
+    from payroll.staff.store import revision
+
+    current = str(revision())
+    if store.meta_get("staff_rev") == current:
+        return False
+    changed = False
+    for key in months:
+        if not store.has_frame("facts", key):
+            continue
+        _rebuild_drafts(parse_month(key), None, excel=False)
+        changed = True
+    store.meta_set("staff_rev", current)
+    return changed
+
+
+def after_edit(info, books=None):
+    """Rebuild the drafts for a save. Attendance is not read again."""
+    if os.environ.get("GRAINHR_NO_INGEST") == "1":
+        return None
+    if not isinstance(info, dict) or not info.get("key"):
+        return None
+    if not store.has_frame("facts", info["key"]):
+        return None
+    chosen = list(books or [info.get("book") or "bg"])
+    try:
+        with store.exclusive(block=True):
+            from payroll.core.config import parse_month
+            _rebuild_drafts(parse_month(info["key"]), chosen, excel=False)
+            store.meta_set("updated_at", _now())
+            store.bump()
+    except store.Busy:
+        return None
+    except Exception as error:
+        store.meta_set("last_error", str(error))
+        return None
+    return True
+
+
+def main():
+    try:
+        run_once()
+    except Exception:
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

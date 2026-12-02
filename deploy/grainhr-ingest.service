@@ -1,0 +1,16 @@
+[Unit]
+Description=GrainHR background data update
+After=network-online.target grainhr-drive.service
+Wants=grainhr-drive.service
+
+[Service]
+Type=oneshot
+User=app
+Group=app
+WorkingDirectory=/home/app/GrainHR
+Environment=HOME=/home/app
+Environment=GRAINHR_TIMING=1
+Environment="PAYROLL_HOME=/srv/grainhr/hr/REPLACE/data"
+Environment="PAYROLL_COMPANY=/srv/grainhr/hr/REPLACE/company.toml"
+ExecStart=/home/app/GrainHR/.venv/bin/python -m payroll.ingest.worker
+Nice=10

@@ -41,6 +41,8 @@ def ensure_draft_closed(info):
 
 
 def run_check(info, open_workbook=False, fetch=True):
+    from payroll.core.timing import step
+
     ensure_draft_closed(info)
     info["folder"].mkdir(parents=True, exist_ok=True)
     info["system"].mkdir(parents=True, exist_ok=True)
@@ -48,21 +50,25 @@ def run_check(info, open_workbook=False, fetch=True):
         raise SystemExit(f"本月的 DAKA 還沒有同步：{info['daka']}")
     if fetch:
         try:
-            copy_rosters(info)
+            with step("roster-copy"):
+                copy_rosters(info)
         except RosterProblem as error:
             raise SystemExit("更表未能複製：\n" + str(error))
     elif not Path(info["rosters"]).exists():
         raise SystemExit(f"找不到更表資料夾：{info['rosters']}")
     check_path = info["system"] / f"{info['sheet']}考勤核對表.xlsx"
-    facts = run_attendance(
-        info["daka"], info["rosters"], info["sheet"], check_path,
-        info["system"] / "daily_facts.xlsx",
-    )
+    with step("attendance"):
+        facts = run_attendance(
+            info["daka"], info["rosters"], info["sheet"], check_path,
+            info["system"] / "daily_facts.xlsx",
+        )
     _ready(info, facts)
-    draft = build_draft(info, facts)
+    with step("draft"):
+        draft = build_draft(info, facts)
     from payroll.documents.report import write_report
     try:
-        write_report(info)
+        with step("excel-write"):
+            write_report(info)
     except PermissionError:
         raise SystemExit("請先關閉 Excel 中的 payroll_draft.xlsx，然後再試。") from None
     report = []
@@ -105,7 +111,8 @@ def pd_read_facts(info):
         key = (str(path), 0, 0)
     if _facts_cache["key"] == key and _facts_cache["frame"] is not None:
         return _facts_cache["frame"].copy()
-    frame = pd.read_excel(path)
+    from payroll.core.excel_io import read_excel
+    frame = read_excel(path)
     _facts_cache["key"] = key
     _facts_cache["frame"] = frame
     return frame.copy()
@@ -113,7 +120,8 @@ def pd_read_facts(info):
 
 def _pay_date(info):
     import pandas as pd
-    meta = pd.read_excel(info["adjustments"], sheet_name="meta")
+    from payroll.core.excel_io import read_excel
+    meta = read_excel(info["adjustments"], sheet_name="meta")
     if meta.empty or "pay_date" not in meta.columns:
         return ""
     value = meta.iloc[0]["pay_date"]

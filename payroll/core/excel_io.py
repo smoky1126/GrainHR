@@ -33,6 +33,42 @@ def copy_file(source, target):
     return target
 
 
+def _engines(kwargs):
+    chosen = kwargs.get("engine")
+    if chosen and chosen != "calamine":
+        return [chosen]
+    fallback = "openpyxl" if chosen != "calamine" else None
+    order = ["calamine"]
+    if fallback:
+        order.append(fallback)
+    return order
+
+
+def _read_with_engine(path, args, kwargs):
+    """Calamine is much faster than openpyxl. A file it cannot read falls back."""
+    from payroll.core.timing import step
+
+    last = None
+    for engine in _engines(kwargs):
+        trial = dict(kwargs)
+        trial["engine"] = engine
+        try:
+            with step(f"excel-read {Path(path).name}"):
+                return pd.read_excel(path, *args, **trial)
+        except ImportError as error:
+            last = error
+            continue
+        except Exception as error:
+            if engine == "calamine" and kwargs.get("engine") != "calamine":
+                last = error
+                continue
+            raise
+    if last is not None and kwargs.get("engine") == "calamine":
+        raise last
+    with step(f"excel-read {Path(path).name}"):
+        return pd.read_excel(path, *args, **kwargs)
+
+
 def read_excel(path, *args, **kwargs):
     """Read a workbook again only when its size or save time changes."""
     path = Path(path)
@@ -47,7 +83,7 @@ def read_excel(path, *args, **kwargs):
         copied = found[1].copy()
         copied.attrs = dict(getattr(found[1], "attrs", {}))
         return copied
-    frame = pd.read_excel(path, *args, **kwargs)
+    frame = _read_with_engine(path, args, kwargs)
     _reads[key] = (stamp, frame)
     copied = frame.copy()
     copied.attrs = dict(getattr(frame, "attrs", {}))
@@ -66,7 +102,6 @@ def read_table(path, **kwargs):
             return None
     except OSError:
         return None
-    kwargs.setdefault("engine", "openpyxl")
     try:
         return read_excel(path, **kwargs)
     except (OSError, ValueError, zipfile.BadZipFile):
@@ -163,17 +198,20 @@ def save_excel(path, frame=None, sheets=None):
 
     A file left open in Excel becomes a short message instead of a traceback.
     """
+    from payroll.core.timing import step
+
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     temp = path.with_name(f".{path.name}.tmp")
     try:
-        if sheets is not None:
-            with pd.ExcelWriter(temp, engine="openpyxl") as writer:
-                for name, data in sheets.items():
-                    data.to_excel(writer, sheet_name=name, index=False)
-        else:
-            frame.to_excel(temp, index=False, engine="openpyxl")
-        os.replace(temp, path)
+        with step(f"excel-write {path.name}"):
+            if sheets is not None:
+                with pd.ExcelWriter(temp, engine="openpyxl") as writer:
+                    for name, data in sheets.items():
+                        data.to_excel(writer, sheet_name=name, index=False)
+            else:
+                frame.to_excel(temp, index=False, engine="openpyxl")
+            os.replace(temp, path)
     except OSError as error:
         temp.unlink(missing_ok=True)
         if _file_busy(error):

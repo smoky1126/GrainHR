@@ -18,5 +18,8 @@ find "$src" -mindepth 1 -maxdepth 1 ! -name .venv ! -name .streamlit -exec cp -a
 # A folder named pages makes Streamlit replace the Chinese menu with file names.
 rm -rf "$ROOT/app/pages"
 "$ROOT/.venv/bin/pip" install -r "$ROOT/requirements.txt"
+if [ -f "$ROOT/deploy/install_ingest.sh" ]; then
+  bash "$ROOT/deploy/install_ingest.sh" || echo "Ingest timer was not installed."
+fi
 sudo systemctl restart grainhr
 echo "GrainHR restarted."

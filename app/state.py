@@ -55,6 +55,14 @@ _PROGRESS = {}
 
 
 def _progress_stamp(info):
+    from payroll.ingest.store import meta_get, revision
+
+    if meta_get("updated_at"):
+        return ("db", revision(), info["key"])
+    return _file_progress_stamp(info)
+
+
+def _file_progress_stamp(info):
     from pathlib import Path
     from payroll.attendance.rosters import roster_copy_dirs
     from payroll.core.config import book_info
@@ -103,10 +111,16 @@ def _month_progress(info):
 
     daka_ready = info["daka"].exists()
     try:
-        from datetime import date as _date
-        from payroll.attendance.today import roster_files
-        _info, _found, missing_files = roster_files(_date(info["year"], info["month"], 1))
-        rosters_ready = not missing_files
+        from payroll.ingest.store import load_json
+        report = load_json(f"roster_report:{info['key']}")
+        if report is not None:
+            missing_files = list(report.get("files") or [])
+            rosters_ready = not report.get("missing") and not missing_files
+        else:
+            from datetime import date as _date
+            from payroll.attendance.today import roster_files
+            _info, _found, missing_files = roster_files(_date(info["year"], info["month"], 1))
+            rosters_ready = not missing_files
     except SystemExit:
         missing_files = []
         rosters_ready = False
@@ -174,6 +188,16 @@ def data_warnings():
         if stale:
             shown = "、".join(stale[:3])
             notes.append(f"DAKA 匯出超過兩小時未存入月份（{folder}）：{shown}")
+    try:
+        from payroll.ingest.store import checked_age, meta_get
+        error = meta_get("last_error")
+        if error:
+            notes.append(f"資料更新失敗：{error}")
+        age = checked_age()
+        if age is not None and age > 10 * 60:
+            notes.append("背景更新已停超過 10 分鐘。頁面仍顯示上次的資料。")
+    except Exception:
+        pass
     return notes
 
 
@@ -340,6 +364,12 @@ def unlinked_roster_names(info, pay_table=None):
 def roster_report(info, demo=False):
     """Chinese lines for the 12 shops, and whether every roster is ready."""
     from payroll.attendance.rosters import roster_status
+    from payroll.ingest.store import load_json
+
+    if not demo:
+        stored = load_json(f"roster_report:{info['key']}")
+        if stored is not None:
+            return _freshness(stored.get("copied") or "", demo, not stored.get("missing")), list(stored.get("missing") or [])
 
     source = info["rosters"] if demo else None
     copied, rows = roster_status(info, source=source)
@@ -367,6 +397,10 @@ def _freshness(copied, demo, ready):
 
 
 def _daka_done(info):
+    from payroll.ingest.store import has_frame
+
+    if has_frame("facts", info["key"]):
+        return True
     daka = info["daka"]
     facts = info["system"] / "daily_facts.xlsx"
     return daka.exists() and facts.exists() and facts.stat().st_mtime >= daka.stat().st_mtime

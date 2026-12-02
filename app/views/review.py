@@ -33,7 +33,6 @@ from payroll.staff.staff import (
 )
 
 from app.context import _context, _month_label
-from app.views.review_cards import step_problems
 
 def page_review():
     from app.components.cards import empty_state
@@ -45,4 +44,10 @@ def page_review():
         return
     slips_ready = bool(st.session_state.get("slips_ready"))
     status = step_status(info, draft, staff, table, slips_ready=slips_ready)
-    draft = step_problems(info, status, draft, readonly)
+    _review_panel(info, status, draft, readonly)
+
+
+@st.fragment
+def _review_panel(info, status, draft, readonly):
+    from app.views.review_cards import step_problems
+    step_problems(info, status, draft, readonly)

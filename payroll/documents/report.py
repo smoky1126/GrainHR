@@ -62,8 +62,11 @@ def _number(value):
         return 0.0
 
 
-def write_report(info):
-    """One sheet per payroll, plus people who are not on a slip and the daily record."""
+def write_report(info, ready=None):
+    """One sheet per payroll, plus people who are not on a slip and the daily record.
+
+    ready holds drafts already built from the same files, so they are not built twice.
+    """
     from payroll.core.config import book_info
     from payroll.pay.payroll import build_draft
     from payroll.staff.staff import pay_table_path
@@ -73,7 +76,8 @@ def write_report(info):
     for book in ("md", "admin", "bg"):
         if not pay_table_path(book).exists():
             continue
-        drafts[book] = build_draft(book_info(info, book), write=False)
+        built = (ready or {}).get(book)
+        drafts[book] = built if built is not None else build_draft(book_info(info, book), write=False)
         if book == "bg" or days is None:
             path = info["system"] / "days.xlsx"
             if path.exists():

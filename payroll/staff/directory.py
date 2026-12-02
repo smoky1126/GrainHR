@@ -40,34 +40,84 @@ def _blank_pay():
     return {"salary": None, "book": "", "book_key": "", "annual": None, "annual_detail": "", "rest": None}
 
 
-def _pay_and_leave(info):
+def pay_from_files(info):
     """Join each payroll's pay table to that same payroll's balance file."""
+    from payroll.core.excel_io import read_excel
+    from payroll.core.timing import step
+
     found = {}
-    for book, label in BOOKS.items():
-        path = pay_table_path(book)
-        if not path.exists():
-            continue
-        table = pd.read_excel(path, engine="openpyxl")
-        for _, row in table.iterrows():
-            number = _text(row.get("employee_no"))
-            if not number or number.lower() == "nan" or number in found:
+    with step("pay-tables"):
+        for book, label in BOOKS.items():
+            path = pay_table_path(book)
+            if not path.exists():
                 continue
-            found[number] = _blank_pay()
-            found[number]["salary"] = _optional_number(row.get("basic_salary"))
-            found[number]["book"] = label
-            found[number]["book_key"] = book
-    from payroll.staff.carry import carried_leave
-    try:
-        carried = carried_leave(info)
-    except SystemExit:
-        carried = {}
-    for number, item in carried.items():
-        if number not in found:
-            continue
-        found[number]["annual"] = item.get("annual")
-        found[number]["annual_detail"] = item.get("annual_detail", "")
-        found[number]["rest"] = item.get("rest")
+            table = read_excel(path)
+            for _, row in table.iterrows():
+                number = _text(row.get("employee_no"))
+                if not number or number.lower() == "nan" or number in found:
+                    continue
+                found[number] = _blank_pay()
+                found[number]["salary"] = _optional_number(row.get("basic_salary"))
+                found[number]["book"] = label
+                found[number]["book_key"] = book
+        from payroll.staff.carry import carried_leave
+        try:
+            carried = carried_leave(info)
+        except SystemExit:
+            carried = {}
+        for number, item in carried.items():
+            if number not in found:
+                continue
+            found[number]["annual"] = item.get("annual")
+            found[number]["annual_detail"] = item.get("annual_detail", "")
+            found[number]["rest"] = item.get("rest")
     return found
+
+
+def _pay_stamp(info):
+    from payroll.staff.carry import _stamp
+
+    parts = []
+    for book in BOOKS:
+        path = pay_table_path(book)
+        try:
+            stat = path.stat()
+            parts.append((str(path), stat.st_mtime_ns, stat.st_size))
+        except OSError:
+            parts.append((str(path), 0, 0))
+    try:
+        carried = _stamp(info)
+    except OSError:
+        carried = ()
+    return (tuple(parts), tuple(carried))
+
+
+def _copy_pay(found):
+    return {key: dict(value) for key, value in found.items()}
+
+
+def _cached_pay_from_files(stamp, month_key):
+    del stamp
+    from payroll.core.config import parse_month
+    return pay_from_files(parse_month(month_key))
+
+
+def _pay_cache():
+    from payroll.core.shared_cache import shared_cache
+    cached = getattr(_pay_cache, "fn", None)
+    if cached is None:
+        cached = shared_cache(ttl=6 * 60 * 60)(_cached_pay_from_files)
+        _pay_cache.fn = cached
+    return cached
+
+
+def _pay_and_leave(info):
+    from payroll.ingest.store import load_pay
+
+    stored = load_pay(info["key"])
+    if stored is not None:
+        return _copy_pay(stored)
+    return _copy_pay(_pay_cache()(_pay_stamp(info), info["key"]))
 
 
 def staff_group(department, employment, position, sheet=""):
@@ -153,15 +203,39 @@ def _person_text(record, key):
     return _text(record.get(key)) if hasattr(record, "get") else ""
 
 
-def _hourly_rates(info):
+def _hourly_from_file(stamp, month_key):
+    del stamp
+    from payroll.core.config import parse_month
     from payroll.pay.part_time import load_pt
-    lines, _meta = load_pt(info)
+
+    lines, _meta = load_pt(parse_month(month_key))
     rates = {}
     for _, row in lines.iterrows():
         number = _text(row.get("employee_no"))
         if number and number.lower() != "nan":
             rates[number] = _optional_number(row.get("rate"))
     return rates
+
+
+def _hourly_cache():
+    from payroll.core.shared_cache import shared_cache
+    cached = getattr(_hourly_cache, "fn", None)
+    if cached is None:
+        cached = shared_cache(ttl=6 * 60 * 60)(_hourly_from_file)
+        _hourly_cache.fn = cached
+    return cached
+
+
+def _hourly_rates(info):
+    from payroll.pay.part_time import pt_path
+
+    path = pt_path(info)
+    try:
+        stat = path.stat()
+        stamp = (str(path), stat.st_mtime_ns, stat.st_size)
+    except OSError:
+        stamp = (str(path), 0, 0)
+    return dict(_hourly_cache()(stamp, info["key"]))
 
 
 def staff_directory(info, staff):

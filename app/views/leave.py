@@ -51,6 +51,11 @@ def page_leave():
             visible.append((row, kind))
     if hidden:
         st.caption(f"已隱藏 {hidden} 位早前離職員工")
+    _leave_groups(visible, rests)
+
+
+@st.fragment
+def _leave_groups(visible, rests):
     labels = {key: label for key, label in GROUPS}
     counts = {key: sum(row["group"] == key for row, _kind in visible) for key, _label in GROUPS}
     options = [f"{labels[key]} {counts[key]}" for key, _label in GROUPS]

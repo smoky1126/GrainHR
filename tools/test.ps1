@@ -8,9 +8,11 @@ if (-not (Test-Path $py)) {
     if (-not $found) { Write-Error "找不到 Python。" }
     $py = $found.Source
 }
-foreach ($name in @("PAYROLL_HOME", "PAYROLL_STAFF", "PAYROLL_SOURCE", "PAYROLL_DEMO")) {
+foreach ($name in @("PAYROLL_HOME", "PAYROLL_STAFF", "PAYROLL_SOURCE", "PAYROLL_DEMO", "GRAINHR_SERVER")) {
     Remove-Item "Env:$name" -ErrorAction SilentlyContinue
 }
+$env:GRAINHR_NO_INGEST = "1"
+$env:GRAINHR_DATA = Join-Path $root "_tmp\test-grainhr.db"
 # A company.toml beside the code supplies labels. PAYROLL_HOME stays empty so tests write under _tmp.
 if (-not $env:PAYROLL_COMPANY) {
     $company = Join-Path $root "company.toml"

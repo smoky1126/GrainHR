@@ -533,6 +533,7 @@ def _export(info, staff):
     )
 
 
+@st.fragment
 def render(info, readonly, staff, demo, month_label, salary_locked=None):
     page_header("員工總表", month_label, purpose="查看員工資料。寫字樓薪金只顯示給管理員。")
     locked = _locked_note(readonly, demo)

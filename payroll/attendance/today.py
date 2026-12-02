@@ -102,17 +102,22 @@ def roster_files(day):
     return info, found, missing
 
 
-def facts_from_book(path, sheet, shop, day):
-    """The roster cell for one date. Late and overtime are not decided here."""
+def cells_from_book(path, sheet, shop, day=None):
+    """Roster cells for one date, or for every date when day is omitted."""
     from payroll.core.excel_io import read_excel
-    frame = read_excel(path, sheet_name=sheet, header=None)
+    from payroll.core.timing import step
+
+    with step(f"roster-read {shop}"):
+        frame = read_excel(path, sheet_name=sheet, header=None)
     records = frame.values.tolist()
     rows = []
     for index, row in enumerate(records):
-        columns = [
-            column for column, value in enumerate(row)
-            if _cell_date(value) == day
-        ]
+        columns = []
+        for column, value in enumerate(row):
+            found = _cell_date(value)
+            if found is None or (day is not None and found != day):
+                continue
+            columns.append((column, found))
         if not columns:
             continue
         nxt = records[index + 1] if index + 1 < len(records) else []
@@ -124,7 +129,7 @@ def facts_from_book(path, sheet, shop, day):
                 break
             if name == "Name":
                 continue
-            for column in columns:
+            for column, found in columns:
                 if column >= len(person):
                     continue
                 roster = _text(person[column])
@@ -133,10 +138,15 @@ def facts_from_book(path, sheet, shop, day):
                 rows.append({
                     "shop": shop,
                     "name": name,
-                    "date": day.isoformat(),
+                    "date": found.isoformat(),
                     "roster": roster,
                 })
     return rows
+
+
+def facts_from_book(path, sheet, shop, day):
+    """The roster cell for one date. Late and overtime are not decided here."""
+    return cells_from_book(path, sheet, shop, day)
 
 
 def _punch(name, when, punch):
@@ -226,11 +236,33 @@ def _with_unrostered(evidence, punches, day):
     return pd.concat([evidence, added], ignore_index=True)
 
 
+def _stored_day(day):
+    """Rows already imported for this date. None when this month is not imported yet."""
+    from payroll.ingest.store import load_json, punches_for, roster_day, roster_ready
+
+    key = f"{day.year}-{day.month:02d}"
+    if not roster_ready(key):
+        return None
+    facts = roster_day(key, day.isoformat()) or []
+    punches = punches_for(key) or {"__names__": set()}
+    report = load_json(f"roster_report:{key}") or {}
+    missing = list(report.get("files") or [])
+    frame = pd.DataFrame(facts)
+    punches = _alias_punches(punches, [row["name"] for row in facts])
+    _summaries, evidence = merge_days(frame, punches) if len(frame) else ({}, pd.DataFrame())
+    evidence = _with_unrostered(evidence, punches, day)
+    return evidence, missing
+
+
 def load_day(day, punches=None, files=None):
     """Rows for one date, plus roster filenames that could not be opened.
 
     `punches` and `files` are for tests. The page leaves them empty.
     """
+    if punches is None and files is None:
+        stored = _stored_day(day)
+        if stored is not None:
+            return stored
     info, found, missing = roster_files(day)
     if files is not None:
         found, missing = files, []

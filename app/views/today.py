@@ -40,8 +40,18 @@ def _notice():
     forced = st.session_state.pop("today-force", False)
     if forced:
         st.session_state["daka_notice"] = _pull_daka(force=True)
+        try:
+            from payroll.ingest.worker import run_once
+            run_once(force=True)
+        except Exception as error:
+            st.session_state["daka_notice"] = str(error)
     else:
-        _pull_daka()
+        from payroll.ingest.worker import ensure
+        picked = st.session_state.get("board-date")
+        month = ""
+        if hasattr(picked, "year"):
+            month = f"{picked.year}-{picked.month:02d}"
+        ensure(month or None)
     status = read_status()
     notice = st.session_state.get("daka_notice") or ""
     if forced and not notice and not st.session_state.get("daka_requested"):
@@ -57,14 +67,16 @@ def _notice():
 @st.fragment(run_every=15)
 def _wait_for_export():
     """Watch for the export a shared-drive request asked for, then reload the page."""
-    from payroll.daka.daka_inbox import file_inbox
-
     asked = st.session_state.get("daka_requested")
     if not asked:
         return
     exported = _export_time(read_status())
     if exported and exported >= asked:
-        file_inbox()
+        from payroll.ingest.worker import run_once
+        try:
+            run_once(force=True)
+        except Exception:
+            pass
         st.session_state.pop("daka_requested", None)
         st.session_state["daka_notice"] = f"已更新。這份匯出是 {exported}。"
         st.rerun(scope="app")
@@ -72,18 +84,26 @@ def _wait_for_export():
 
 @st.fragment(run_every=60)
 def _watch_daka():
-    """Reload when any PC's refresh or the hourly run brings a newer export."""
-    from payroll.daka.daka_inbox import file_inbox
+    """Reload when the background update has newer attendance."""
+    from payroll.ingest.store import revision
 
-    exported = _export_time(read_status())
-    if exported and exported > (st.session_state.get("daka_shown") or ""):
-        file_inbox()
-        st.session_state["daka_shown"] = exported
+    token = revision()
+    shown = st.session_state.get("ingest_rev")
+    if shown is None:
+        st.session_state["ingest_rev"] = token
+        return
+    if token != shown:
+        st.session_state["ingest_rev"] = token
         st.rerun(scope="app")
 
 
 def _board_stamp(day):
     """Cheap fingerprint of the roster copies and the DAKA file. Excel is not opened."""
+    from payroll.ingest.store import revision, roster_ready
+
+    key = f"{day.year}-{day.month:02d}"
+    if roster_ready(key):
+        return ("db", key, day.isoformat(), revision())
     info, found, missing = roster_files(day)
     marks = []
     daka = info["daka"]
@@ -385,6 +405,8 @@ def render():
     with head[1]:
         live_clock()
     _freshness(updated, exported)
+    from app.freshness import caption
+    caption()
     st.caption("在 DAKA 刪除員工後，之後的打卡會停止。已經入到 GrainHR 的打卡會保留，用來計最後一個月的糧。")
     _month_progress()
     with st.container(horizontal=True, vertical_alignment="bottom"):

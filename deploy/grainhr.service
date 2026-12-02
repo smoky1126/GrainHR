@@ -22,7 +22,7 @@ NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict
 ProtectHome=read-only
-ReadWritePaths=/home/app/GrainHR /srv/grainhr
+ReadWritePaths=/home/app/GrainHR /srv/grainhr /home/app/.local/share/grainhr
 
 [Install]
 WantedBy=multi-user.target

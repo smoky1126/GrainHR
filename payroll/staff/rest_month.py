@@ -62,10 +62,14 @@ def _build(info):
 
 
 def _from_facts(info):
+    from payroll.ingest.store import get_frame
+
+    frame = get_frame("facts", info["key"])
     path = info["system"] / "daily_facts.xlsx"
-    if not path.exists():
-        return {}
-    frame = pd.read_excel(path, engine="openpyxl")
+    if frame is None:
+        if not path.exists():
+            return {}
+        frame = pd.read_excel(path, engine="openpyxl")
     if "name" not in frame.columns or "rest_day" not in frame.columns:
         return {}
     found = {}

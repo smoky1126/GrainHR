@@ -32,7 +32,7 @@ from payroll.staff.staff import (
     suggested_batch,
 )
 
-from app.context import _blocked, _context, _month_label, _pull_daka
+from app.context import _blocked, _context, _month_label
 
 def _mark(title, state, detail):
     section(title, state, detail)
@@ -91,7 +91,6 @@ def _issued_view(info):
 
 def page_overview():
     from app.access import books as visible_books
-    _pull_daka()
     info, _readonly, draft, staff, table = _context(steps=True)
     slips_ready = bool(st.session_state.get("slips_ready"))
     status = step_status(info, draft, staff, table, slips_ready=slips_ready)

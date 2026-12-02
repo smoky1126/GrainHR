@@ -226,11 +226,27 @@ def step_pay(info, status, draft, readonly):
                     _confirm_make_one(info["key"], book, label, format_pay_date(picked), tuple(present))
                 slips = booked["slip_output"]
                 if slips.exists():
-                    st.download_button(f"下載{label}糧單", slips.read_bytes(), file_name=slips.name, key=f"down-{book}")
+                    slip_path = slips
+
+                    def _slip_bytes(target=slip_path):
+                        return target.read_bytes()
+
+                    st.download_button(
+                        f"下載{label}糧單", data=_slip_bytes, file_name=slips.name,
+                        key=f"down-{book}", on_click="ignore",
+                    )
                 if book == "bg":
                     summary = info["output"] / "allowance_summary.xlsx"
                     if summary.exists():
-                        st.download_button("下載津貼表", summary.read_bytes(), file_name=summary.name)
+                        summary_path = summary
+
+                        def _summary_bytes(target=summary_path):
+                            return target.read_bytes()
+
+                        st.download_button(
+                            "下載津貼表", data=_summary_bytes, file_name=summary.name,
+                            on_click="ignore",
+                        )
                 if draft is not None and "book" in getattr(draft, "columns", []):
                     from payroll.documents.autopay_csv import payments_from_draft
                     group = draft[draft["book"].astype(str).eq(book)]
@@ -278,7 +294,15 @@ def step_pay(info, status, draft, readonly):
         else:
             st.toast("報告已匯出")
     if see_pay("admin") and report.exists():
-        st.download_button("下載 Excel 報告", report.read_bytes(), file_name=report.name, key="report-download")
+        report_path = report
+
+        def _report_bytes(target=report_path):
+            return target.read_bytes()
+
+        st.download_button(
+            "下載 Excel 報告", data=_report_bytes, file_name=report.name,
+            key="report-download", on_click="ignore",
+        )
     return draft
 
 def _pt_payout(info, readonly):

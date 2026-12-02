@@ -27,7 +27,6 @@ from payroll.pay.part_time import (
 )
 from payroll.pay.payroll import pay_sheet_rows
 from payroll.pay.review import apply_pay, apply_pay_date, approve_all, save_one
-from payroll.pay.run import _draft_from_facts, _pay_date, run_check, run_slips
 from payroll.staff.staff import (
     add_new_joiner, ensure_pay_table, load_staff, pay_table_path, read_refs, set_batch, set_refs,
     suggested_batch,
@@ -126,11 +125,33 @@ def _cached_book_draft(book, month_key, stamp):
     return _draft_from_facts(book_info(parse_month(month_key), book))
 
 
+def _stored_draft(info):
+    """The draft the worker already built. None when this book is not stored yet."""
+    from payroll.ingest.store import get_frame, revision
+
+    book = info.get("book", "bg")
+    rev = revision()
+    if rev in {"", "0"}:
+        return None
+    frame = get_frame("draft", info["key"], book)
+    if frame is None:
+        return None
+    return frame, ("db", rev)
+
+
 def _draft(info):
+    book = info.get("book", "bg")
+    stored = _stored_draft(info)
+    if stored is not None:
+        frame, stamp = stored
+        saved = st.session_state.get("draft_stamps", {})
+        if saved.get(book) == (info["key"], stamp) and book in st.session_state.get("drafts", {}):
+            return st.session_state["drafts"][book]
+        _remember(info, frame, stamp)
+        return frame
     facts = info["system"] / "daily_facts.xlsx"
     if not facts.exists():
         return None
-    book = info.get("book", "bg")
     stamp = _input_stamp(info)
     saved = st.session_state.get("draft_stamps", {})
     if saved.get(book) == (info["key"], stamp) and book in st.session_state.get("drafts", {}):
@@ -182,7 +203,6 @@ def _patch(draft, staff_id, book="bg", **changes):
 
 def refresh_rosters(info):
     """Copy the latest roster files and check attendance again."""
-    from payroll.attendance.rosters import RosterProblem, copy_rosters
     from payroll.core.history import is_issued
 
     if is_issued(info["key"]):
@@ -191,14 +211,12 @@ def refresh_rosters(info):
 
     try:
         with st.spinner("正在更新更表"):
-            copy_rosters(info)
-            if info["daka"].exists() and not DEMO:
-                from payroll.pay.run import run_check
-                run_check(info, open_workbook=False, fetch=False)
+            from payroll.ingest.worker import run_once
+            run_once(months=[info["key"]], force=True)
     except PermissionError:
         st.error("請先關閉 Excel 中的考勤核對表，然後再試。")
         return False
-    except (SystemExit, RosterProblem) as error:
+    except (SystemExit, OSError) as error:
         st.error(str(error))
         return False
     st.session_state.pop("days_frame", None)
@@ -301,10 +319,18 @@ def _context(steps=False, edit=False, payroll=True, build=True):
             '<div class="payroll-banner">這個月已經出糧，糧單、更表和出勤只供查看，不會再計算。</div>',
             unsafe_allow_html=True,
         )
-    staff = load_staff()
+    from payroll.core.timing import step
+    if not DEMO:
+        with step("ensure"):
+            from payroll.ingest.worker import ensure
+            ensure(info["key"])
+    with step("staff"):
+        staff = load_staff()
     if payroll:
-        table = ensure_pay_table()
-        draft = _drafts(info) if build else _known_drafts(info)
+        with step("pay-table"):
+            table = ensure_pay_table()
+        with step("drafts"):
+            draft = _drafts(info) if build else _known_drafts(info)
     else:
         table = None
         draft = None
@@ -326,6 +352,9 @@ def _context(steps=False, edit=False, payroll=True, build=True):
         f'{escape(str(display_name(who)))} · {escape(roles.get(role, "HR 同事"))}</div>',
         unsafe_allow_html=True,
     )
+    if not DEMO:
+        from app.freshness import offer
+        offer(info["key"])
     if edit:
         with st.sidebar.expander("進階"):
             if st.button("立即同步 DAKA", disabled=readonly or DEMO, help="向打卡伺服器要最新的打卡，大約一分鐘。"):
@@ -333,10 +362,12 @@ def _context(steps=False, edit=False, payroll=True, build=True):
                 st.rerun()
             if st.button("重新檢查", disabled=readonly, help="用現有打卡和更表再核對一次出勤。"):
                 try:
-                    run_check(info, open_workbook=False, fetch=not DEMO)
+                    from payroll.ingest.worker import run_once
+                    with st.spinner("正在重新檢查"):
+                        run_once(months=[info["key"]], force=True)
                 except PermissionError:
                     st.error("請先關閉 Excel 中的考勤核對表，然後再按重新檢查。")
-                except SystemExit as error:
+                except (SystemExit, OSError) as error:
                     st.error(str(error))
                 else:
                     st.session_state.pop("draft", None)

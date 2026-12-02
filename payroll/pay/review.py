@@ -646,6 +646,12 @@ def apply_pay(rows, book="bg", info=None):
         grouped.setdefault(staff_id, []).append((key, old, new))
     for staff_id, pairs in grouped.items():
         log_changes("", staff_id, pairs)
+    if isinstance(info, dict):
+        try:
+            from payroll.ingest.worker import after_edit
+            after_edit(info, books=[book])
+        except Exception:
+            pass
 
 
 def _yes_stored(value):
@@ -787,6 +793,11 @@ def apply_review(info, edits):
                 })
     save_excel(info["adjustments"], sheets={"lines": lines, "meta": meta})
     _record_audit(info, audit)
+    try:
+        from payroll.ingest.worker import after_edit
+        after_edit(info, books=[info.get("book") or "bg"])
+    except Exception:
+        pass
 
 
 def approve_all(info, staff_ids):

@@ -160,11 +160,32 @@ def punch_counts(path):
 _daka_cache = {"key": None, "value": None}
 
 
+def _month_key(path):
+    """months/2026_12/daka.csv -> 2026-12. Other files are not in the database."""
+    from pathlib import Path
+    name = Path(path).parent.name
+    if len(name) == 7 and name[4] == "_" and name[:4].isdigit() and name[5:].isdigit():
+        return f"{name[:4]}-{name[5:]}"
+    return ""
+
+
+def _copy_punches(punches):
+    found = {}
+    for key, value in punches.items():
+        if key == "__names__":
+            continue
+        found[key] = dict(value) if isinstance(value, dict) else value
+    found["__names__"] = set(punches.get("__names__") or ())
+    return found
+
+
 def load_daka(path):
     """One punch record per person per date.
 
+    A month already imported by the worker is read from the database.
     The parsed file is kept until its size or save time changes.
     """
+    import os
     from pathlib import Path
     target = Path(path)
     try:
@@ -172,13 +193,26 @@ def load_daka(path):
     except OSError:
         key = (str(target), 0, 0)
     if _daka_cache["key"] == key and _daka_cache["value"] is not None:
-        found = dict(_daka_cache["value"])
-        found["__names__"] = set(found.get("__names__") or ())
-        return found
-    punches = _parse_daka(target)
+        return _copy_punches(_daka_cache["value"])
+    month = _month_key(target)
+    if month:
+        from payroll.ingest.store import punch_stamp_matches, punches_for
+        if punch_stamp_matches(month, target):
+            stored = punches_for(month)
+            if stored is not None:
+                _daka_cache["key"] = key
+                _daka_cache["value"] = stored
+                return _copy_punches(stored)
+        if os.environ.get("GRAINHR_SERVER") == "1":
+            stored = punches_for(month)
+            if stored is not None:
+                return _copy_punches(stored)
+    from payroll.core.timing import step
+    with step("daka-parse"):
+        punches = _parse_daka(target)
     _daka_cache["key"] = key
     _daka_cache["value"] = punches
-    return punches
+    return _copy_punches(punches)
 
 
 def _column_at(columns, *names):

@@ -401,12 +401,18 @@ def _issued_editor(info, draft, person, record, readonly, key):
         return
     path = _slip_file(info, draft, person, record)
     if path is not None and path.is_file():
+        target = path
+
+        def _early_bytes(file_path=target):
+            return file_path.read_bytes()
+
         st.download_button(
             "下載這份糧單",
-            path.read_bytes(),
+            data=_early_bytes,
             file_name=path.name,
             mime="application/pdf" if path.suffix.lower() == ".pdf" else None,
             key=f"early-down-{key}",
+            on_click="ignore",
         )
 
 

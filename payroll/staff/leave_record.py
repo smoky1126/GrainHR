@@ -24,7 +24,6 @@ _MONTHS = {
 }
 _SKIP = {"office", "retail", "bread", "md", "pt", "員工", "staff"}
 _AL = re.compile(r"^AL(?:\s+([0-9]*\.?[0-9]+))?$", re.IGNORECASE)
-_CACHE = {}
 
 
 def holiday_record_path(year):
@@ -174,21 +173,44 @@ def _match(name, by_english, by_chinese, by_tokens, by_hint):
     return ""
 
 
+def _leave_file_stamp(path):
+    try:
+        stat = path.stat()
+    except OSError:
+        return (str(path), 0, 0)
+    return (str(path), stat.st_mtime_ns, stat.st_size)
+
+
+def _leave_cache():
+    from payroll.core.shared_cache import shared_cache
+    cached = getattr(_leave_cache, "fn", None)
+    if cached is None:
+        cached = shared_cache(ttl=6 * 60 * 60)(_read_leave_file)
+        _leave_cache.fn = cached
+    return cached
+
+
+def _read_leave_file(stamp, year, month):
+    path = Path(stamp[0])
+    return _read_names(path, int(year), int(month))
+
+
 def annual_leave_taken(staff, year, month):
     """Days of annual leave taken from January through this month.
 
     Returns (by employee number, last month actually in the workbook).
     A missing workbook returns ({}, 0).
     """
+    from payroll.ingest.store import load_leave
+
+    stored = load_leave(year, month)
+    if stored is not None:
+        totals, last_month = stored
+        return _assign(staff, totals), last_month
     path = holiday_record_path(year)
     if path is None:
         return {}, 0
-    stamp = path.stat().st_mtime
-    key = (str(path), stamp, int(year), int(month))
-    if key not in _CACHE:
-        _CACHE.clear()
-        _CACHE[key] = _read_names(path, int(year), int(month))
-    totals, last_month = _CACHE[key]
+    totals, last_month = _leave_cache()(_leave_file_stamp(path), int(year), int(month))
     return _assign(staff, totals), last_month
 
 
