@@ -75,13 +75,17 @@ def _minute_lines(row, info, late_pay):
     late_days = _text(row, "late_deduct_text")
     early_days = _text(row, "early_deduct_text")
     if late_days or early_days:
-        early_part = int(round(_num(row, "early_deduct_mins")))
+        from payroll.documents.breakdown import _day_key, _day_minutes
+        entries = []
+        for word, text in (("遲到", late_days), ("早退", early_days)):
+            shown = dates_in_month(text, month) if month else text
+            for label, minutes in _day_minutes(shown, None).items():
+                entries.append((label, word, minutes))
+        entries.sort(key=lambda item: (_day_key(item[0]), 0 if item[1] == "遲到" else 1))
         parts = []
-        for label, minutes in (("遲到", charged - early_part), ("早退", early_part)):
-            if minutes <= 0:
-                continue
+        for label, word, minutes in entries:
             parts.append((
-                f"{label} {minutes} 分鐘",
+                f"{label} {word} {minutes} 分鐘",
                 minute_deduction(full, month_days, minutes),
                 _minute_formula(full, month_days, minutes),
             ))
@@ -196,7 +200,7 @@ def _holiday_dates(row, info):
 def _punch_marks(row, info):
     from payroll.documents.breakdown import day_marks
     month = info.get("month") if isinstance(info, dict) else None
-    return day_marks(row, month)
+    return day_marks(row, month, deducted=False)
 
 
 def _detail_lines(row, info):
@@ -668,7 +672,7 @@ def deduction_sequence(deductions, marks):
         label, amount = item[0], item[1]
         note = item[2] if len(item) > 2 else ""
         ordered.append(("money", label, amount, note))
-        if str(label).startswith(("NPL", "遲到", "早退")):
+        if str(label).startswith("NPL") or "遲到" in str(label) or "早退" in str(label):
             at = len(ordered)
     ordered[at:at] = [("mark", mark, None, "") for mark in marks]
     return ordered

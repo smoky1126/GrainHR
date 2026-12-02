@@ -64,25 +64,22 @@ def _day_key(label):
     return month, day
 
 
-def day_marks(row, month=None):
-    """One line per day with a missing punch, lateness or early leave: `18/11 上班缺卡，遲到30分鐘`.
-
-    Lateness and early leave only appear when they cost pay or overtime, so
-    admin staff only get their missing punches.
-    """
+def day_marks(row, month=None, deducted=True):
+    """One line per day. Deducted lateness is omitted when the money line already carries the date."""
     if row is None:
         return []
     days = {}
     for mark in missing_punch_marks(_text(row, "punch_missing") or _text(row, "missing_text"), month):
         label, _space, what = mark.partition(" ")
         days.setdefault(label, []).append(what)
-    for label, minutes in _day_minutes(_text(row, "late_deduct_text"), month).items():
-        days.setdefault(label, []).append(f"遲到{minutes}分鐘")
+    if deducted:
+        for label, minutes in _day_minutes(_text(row, "late_deduct_text"), month).items():
+            days.setdefault(label, []).append(f"遲到{minutes}分鐘")
+        for label, minutes in _day_minutes(_text(row, "early_deduct_text"), month).items():
+            days.setdefault(label, []).append(f"早退{minutes}分鐘")
     for label, minutes in _day_minutes(_text(row, "late_buffer_text"), month).items():
         if not any(part.startswith("遲到") for part in days.get(label, [])):
             days.setdefault(label, []).append(f"遲到{minutes}分鐘")
-    for label, minutes in _day_minutes(_text(row, "early_deduct_text"), month).items():
-        days.setdefault(label, []).append(f"早退{minutes}分鐘")
     for label, minutes in _day_minutes(_text(row, "early_buffer_text"), month).items():
         if not any(part.startswith("早退") for part in days.get(label, [])):
             days.setdefault(label, []).append(f"早退{minutes}分鐘")
