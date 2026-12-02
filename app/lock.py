@@ -1,4 +1,4 @@
-"""One person edits a month at a time."""
+"""Several people can edit one month. Old lock files are only cleared on logout."""
 
 import os
 from datetime import datetime, timedelta
@@ -66,36 +66,15 @@ def _replace(path, user):
 
 
 def claim(info, take_over=False):
-    """Return (can_edit, owner). A lock idle for 20 minutes can be taken.
+    """Several people can edit the same month. A paid month is stopped elsewhere."""
+    del info, take_over
+    return True, _user()
 
-    The same person does not rewrite the lock on every click. A new stamp is
-    written when they take over, or when the last stamp is older than 10 minutes.
-    """
-    info["system"].mkdir(parents=True, exist_ok=True)
-    path = _path(info)
-    user = _user()
-    owner, when = read_lock(info)
-    if owner and owner != user and _fresh(when) and not take_over:
-        return False, owner
-    if take_over and owner and owner != user:
-        from app.errors import notify
-        notify("月份被接手", f"{user} 接手了 {info.get('key', '')}，原先是 {owner}。")
-    recent = owner == user and when is not None and datetime.now() - when < _REFRESH
-    if recent and not take_over:
-        return True, user
-    if owner == user and not take_over:
-        _replace(path, user)
-        return True, user
-    if path.exists():
-        try:
-            path.unlink()
-        except OSError:
-            owner, _when = read_lock(info)
-            return owner == user, owner or user
-    if _write(path, user):
-        return True, user
-    owner, _when = read_lock(info)
-    return owner == user, owner or user
+
+def ensure_owner(info):
+    """A save is not refused because someone else also has this month open."""
+    del info
+    return
 
 
 def release(info, user=None):
@@ -121,12 +100,3 @@ def release_all(user=None):
             continue
         if lines and lines[0].strip() == user:
             path.unlink(missing_ok=True)
-
-
-def ensure_owner(info):
-    """Refuse a save when someone else holds a fresh lock."""
-    if not isinstance(info, dict) or "system" not in info:
-        return
-    owner, when = read_lock(info)
-    if owner and owner != _user() and _fresh(when):
-        raise SystemExit(f"{owner} 已接手，這次沒有儲存。")

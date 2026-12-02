@@ -279,15 +279,6 @@ def _blocked(draft, book):
     approved = group["approved"].astype(str).str.strip().str.upper().isin(["Y", "是"])
     return group[group["pay_this"].astype(bool) & needs & ~approved]
 
-@st.dialog("接手這個月")
-def _confirm_takeover(month_key, owner):
-    st.write(f"{owner} 正在處理這個月。接手後，對方未儲存的畫面不能再儲存。")
-    if not st.button("確定接手", type="primary"):
-        return
-    from payroll.core.config import parse_month
-    claim(parse_month(month_key), take_over=True)
-    st.rerun()
-
 
 def _context(steps=False, edit=False, payroll=True, build=True):
     inject()
@@ -304,11 +295,8 @@ def _context(steps=False, edit=False, payroll=True, build=True):
     who = _user()
     role = role_for(who)
     issued = is_issued(info["key"])
-    if issued or not edit:
-        can_edit, owner = not issued, ""
-    else:
-        can_edit, owner = claim(info)
-    readonly = issued or (edit and not can_edit)
+    can_edit = not issued
+    readonly = issued
     if issued:
         st.markdown(
             '<div class="payroll-banner">這個月已經出糧，糧單、更表和出勤只供查看，不會再計算。</div>',
@@ -332,13 +320,6 @@ def _context(steps=False, edit=False, payroll=True, build=True):
             f'<span class="pay-chip pay-chip-ok">你正在處理 {escape(_month_label(info["key"]))}</span>',
             unsafe_allow_html=True,
         )
-    elif edit and not can_edit:
-        st.sidebar.markdown(
-            f'<span class="pay-chip pay-chip-block">{escape(str(owner or ""))} 正在使用</span>',
-            unsafe_allow_html=True,
-        )
-        if st.sidebar.button("接手", help="另一位同事正在處理這個月時，才需要接手。"):
-            _confirm_takeover(info["key"], owner)
     from payroll.core.settings import app_version, display_name
     roles = {"admin": "管理員", "hr": "HR 同事"}
     st.sidebar.markdown(

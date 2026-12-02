@@ -3,7 +3,6 @@
 import os
 import shutil
 import sys
-from datetime import datetime, timedelta
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -18,52 +17,18 @@ def _fail(message):
     raise SystemExit(message)
 
 
-def test_lock_is_not_rewritten_within_ten_minutes():
-    from app.lock import claim
-
-    os.environ["USERNAME"] = "tester"
-    os.environ["USER"] = "tester"
-    info = {"system": HOME / "lock"}
-    claim(info)
-    path = info["system"] / "使用中.txt"
-    first = path.stat().st_mtime_ns
-    claim(info)
-    if path.stat().st_mtime_ns != first:
-        _fail("the lock file was rewritten on the second click")
-    old = (datetime.now() - timedelta(minutes=11)).isoformat(timespec="minutes")
-    path.write_text(f"tester\n{old}\n", encoding="utf-8")
-    claim(info)
-    lines = path.read_text(encoding="utf-8").splitlines()
-    if len(lines) < 2 or lines[1] == old:
-        _fail("a stamp older than 10 minutes should be refreshed")
-
-
-def test_someone_else_cannot_save_over_a_fresh_lock():
-    from app.lock import claim, ensure_owner, release
-    info = {"system": HOME / "two"}
+def test_two_people_can_edit_one_month():
+    from app.lock import claim, ensure_owner
+    info = {"system": HOME / "two", "key": "2026-12"}
     os.environ["USERNAME"] = "first"
     os.environ["USER"] = "first"
-    can_edit, owner = claim(info)
-    if not can_edit or owner != "first":
-        _fail((can_edit, owner))
+    first_edit, first_owner = claim(info)
     os.environ["USERNAME"] = "second"
     os.environ["USER"] = "second"
-    can_edit, owner = claim(info)
-    if can_edit or owner != "first":
-        _fail((can_edit, owner))
-    try:
-        ensure_owner(info)
-    except SystemExit as error:
-        if "已接手" not in str(error):
-            _fail(error)
-    else:
-        _fail("the second person was allowed to save")
-    release(info, user="second")
-    if not (info["system"] / "使用中.txt").exists():
-        _fail("the second person removed the first person's lock")
-    release(info, user="first")
-    if (info["system"] / "使用中.txt").exists():
-        _fail("the owner could not release the lock")
+    second_edit, second_owner = claim(info)
+    if not first_edit or not second_edit or first_owner != "first" or second_owner != "second":
+        _fail((first_edit, first_owner, second_edit, second_owner))
+    ensure_owner(info)
 
 
 def test_month_punches_uses_the_archive_when_the_month_has_no_copy():
@@ -213,8 +178,7 @@ def test_adding_staff_ignores_another_persons_month_lock():
 
 
 if __name__ == "__main__":
-    test_lock_is_not_rewritten_within_ten_minutes()
-    test_someone_else_cannot_save_over_a_fresh_lock()
+    test_two_people_can_edit_one_month()
     test_adding_staff_ignores_another_persons_month_lock()
     test_month_punches_uses_the_archive_when_the_month_has_no_copy()
     test_slip_folders_include_the_second_company_without_a_deep_search()
