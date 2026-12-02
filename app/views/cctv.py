@@ -9,6 +9,7 @@ INTRO = (
     "有些同事遲到或早走時故意不打卡，所以打卡時間不可信。請看 CCTV，填實際分鐘："
     "0 是準時，留空是還未看。分鐘會按月薪扣薪，並印在糧單上。"
     "CCTV 已經刪掉、無法判斷時，勾不確定：不扣薪、不印糧單，批准不再被擋住。要扣薪請自行填扣薪分鐘。"
+    "這天其實是補鐘、不是遲到或早退，勾補鐘：同樣不扣薪、不印糧單。"
 )
 # (row field with flagged days, adjustment field, box heading, what the minutes mean)
 KINDS = (
@@ -50,7 +51,7 @@ def day_facts(days):
 
 def editor(booked, row, prefix, readonly, days=None):
     """One minute box per flagged day. Returns True after a save."""
-    from payroll.pay.payroll import CCTV_UNSURE, cctv_days, cctv_text, parse_cctv
+    from payroll.pay.payroll import CCTV_COVER, CCTV_UNSURE, cctv_days, cctv_text, parse_cctv
 
     groups = [
         (kind, cctv_days(row.get(kind[0])), parse_cctv(row.get(kind[1])))
@@ -71,6 +72,8 @@ def editor(booked, row, prefix, readonly, days=None):
                     answer = "未看"
                 elif minutes == CCTV_UNSURE:
                     answer = "不確定，不印糧單"
+                elif minutes == CCTV_COVER:
+                    answer = "補鐘，不扣薪、不印糧單"
                 elif minutes == 0:
                     answer = f"準時{part}"
                 else:
@@ -84,14 +87,18 @@ def editor(booked, row, prefix, readonly, days=None):
             for label, shown in flagged:
                 saved_minutes = stored.get(label)
                 unsure = saved_minutes == CCTV_UNSURE
-                row_box = st.columns([4, 1])
+                covered = saved_minutes == CCTV_COVER
+                row_box = st.columns([4, 1, 1])
                 values[(field, label)] = row_box[0].number_input(
                     f"{label} {part}（{word}分鐘）　{facts.get(label) or shown}",
-                    min_value=0, step=1, value=None if unsure else saved_minutes, placeholder="未看",
-                    key=f"cctv-{prefix}-{field}-{label}",
+                    min_value=0, step=1, value=None if unsure or covered else saved_minutes,
+                    placeholder="未看", key=f"cctv-{prefix}-{field}-{label}",
                 )
                 values[(field, label, "unsure")] = row_box[1].checkbox(
                     "不確定", value=unsure, key=f"cctv-unsure-{prefix}-{field}-{label}",
+                )
+                values[(field, label, "cover")] = row_box[2].checkbox(
+                    "補鐘", value=covered, key=f"cctv-cover-{prefix}-{field}-{label}",
                 )
         saved = st.form_submit_button("儲存 CCTV 核對")
     if not saved:
@@ -103,7 +110,9 @@ def editor(booked, row, prefix, readonly, days=None):
             if len(key) != 2 or key[0] != field:
                 continue
             label = key[1]
-            if values.get((field, label, "unsure")):
+            if values.get((field, label, "cover")):
+                merged[label] = CCTV_COVER
+            elif values.get((field, label, "unsure")):
                 merged[label] = CCTV_UNSURE
             elif value is None:
                 merged.pop(label, None)

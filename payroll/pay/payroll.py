@@ -366,24 +366,46 @@ def charge_worked(late_rule, absence, text, late_days, early_days, late_worst):
 
 
 CCTV_UNSURE = -1
+CCTV_COVER = -2
+
+
+def _cctv_mark(token):
+    if token == "?":
+        return CCTV_UNSURE
+    if token == "c":
+        return CCTV_COVER
+    return int(token)
 
 
 def parse_cctv(text):
-    """`2/11:15、5/11:0、7/11:?` into {label: minutes}. 0 is on time. -1 is not sure."""
+    """`2/11:15、5/11:0、7/11:?、1/11:c` into {label: minutes}.
+
+    0 is on time. -1 is not sure. -2 is made up with 補鐘, not a real lateness.
+    """
     found = {}
     for part in re.split(r"[、,;；\n]", _text(text)):
-        match = re.fullmatch(r"\s*(\d{1,2}/\d{1,2})\s*[:：]\s*(\?|\d+)\s*", part)
+        match = re.fullmatch(r"\s*(\d{1,2}/\d{1,2})\s*[:：]\s*(\?|c|\d+)\s*", part)
         if match:
-            found[match.group(1)] = CCTV_UNSURE if match.group(2) == "?" else int(match.group(2))
+            found[match.group(1)] = _cctv_mark(match.group(2))
     return found
 
 
 def cctv_text(marks):
     parts = []
     for label, minutes in marks.items():
-        shown = "?" if int(minutes) == CCTV_UNSURE else str(int(minutes))
+        number = int(minutes)
+        if number == CCTV_UNSURE:
+            shown = "?"
+        elif number == CCTV_COVER:
+            shown = "c"
+        else:
+            shown = str(number)
         parts.append(f"{label}:{shown}")
     return "、".join(parts)
+
+
+def _cctv_set_aside(minutes):
+    return int(minutes) in (CCTV_UNSURE, CCTV_COVER)
 
 
 def cctv_days(text):
@@ -418,7 +440,7 @@ def late_charges(late_text, flagged_text, marks):
                 pending.append(label)
                 worst = max(worst, minutes)
                 continue
-            if marks[label] == CCTV_UNSURE:
+            if _cctv_set_aside(marks[label]):
                 continue
             minutes = marks[label]
         worst = max(worst, minutes)
@@ -431,7 +453,7 @@ def late_charges(late_text, flagged_text, marks):
         if label not in marks:
             pending.append(label)
             continue
-        if marks[label] == CCTV_UNSURE:
+        if _cctv_set_aside(marks[label]):
             continue
         worst = max(worst, marks[label])
         if marks[label] > 0:
@@ -447,7 +469,7 @@ def early_charges(flagged_text, marks):
     for label, _shown in cctv_days(flagged_text):
         if label not in marks:
             pending.append(label)
-        elif marks[label] == CCTV_UNSURE:
+        elif _cctv_set_aside(marks[label]):
             continue
         elif marks[label] > 0:
             days.append((label, marks[label]))
@@ -1234,20 +1256,26 @@ def price_person(
             checked = [
                 f"{label} 遲到 {cctv_marks[label]} 分鐘" if cctv_marks[label] else f"{label} 準時上班"
                 for label in flagged
-                if label in cctv_marks and cctv_marks[label] != CCTV_UNSURE
+                if label in cctv_marks and not _cctv_set_aside(cctv_marks[label])
             ] + [
                 f"{label} 早走 {out_marks[label]} 分鐘" if out_marks[label] else f"{label} 準時下班"
                 for label in flagged_out
-                if label in out_marks and out_marks[label] != CCTV_UNSURE
+                if label in out_marks and not _cctv_set_aside(out_marks[label])
             ]
             unsure = (
                 [f"{label}上班" for label in flagged if cctv_marks.get(label) == CCTV_UNSURE]
                 + [f"{label}下班" for label in flagged_out if out_marks.get(label) == CCTV_UNSURE]
             )
+            covered = (
+                [f"{label}上班" for label in flagged if cctv_marks.get(label) == CCTV_COVER]
+                + [f"{label}下班" for label in flagged_out if out_marks.get(label) == CCTV_COVER]
+            )
             if checked:
                 flags.append("CCTV 已核對：" + "、".join(checked))
             if unsure:
                 flags.append("CCTV 不確定，不印糧單：" + "、".join(unsure))
+            if covered:
+                flags.append("CCTV 補鐘，不扣薪、不印糧單：" + "、".join(covered))
             ask = bool(late_found) and _num(detected.get("ot_hours")) > 0
         else:
             ask = clock["forgot"] or clock["can_cover"]

@@ -80,7 +80,7 @@ def test_cctv_early_leave_is_charged_once_checked():
 
 
 def test_cctv_minutes_replace_the_punch_lateness():
-    from payroll.pay.payroll import CCTV_UNSURE, cctv_text, early_charges, late_charges, parse_cctv
+    from payroll.pay.payroll import CCTV_COVER, CCTV_UNSURE, cctv_text, early_charges, late_charges, parse_cctv
     late = "2/11 334分鐘、3/11 20分鐘"
     flagged = "2/11 334分鐘、4/11 上班缺卡"
     days, pending, worst = late_charges(late, flagged, {})
@@ -104,6 +104,12 @@ def test_cctv_minutes_replace_the_punch_lateness():
     _days, pending = early_charges("7/11 下班缺卡", {"7/11": CCTV_UNSURE})
     if _days or pending:
         raise SystemExit((_days, pending))
+    marks = parse_cctv("1/11:c")
+    if marks != {"1/11": CCTV_COVER} or cctv_text(marks) != "1/11:c":
+        raise SystemExit(marks)
+    days, pending, worst = late_charges("1/11 89分鐘", "1/11 89分鐘", marks)
+    if days or pending or worst:
+        raise SystemExit((days, pending, worst))
 
 
 def test_the_slip_lists_each_late_day_and_early_leave():
