@@ -109,21 +109,17 @@ def _sheet_rows(path, sheet_name):
 
 
 def _roster_files(info):
-    from payroll.attendance.rosters import _matches
-    from payroll.core.config import ROSTER_COPY_DIR, ROSTER_SOURCES
+    from payroll.attendance.rosters import locate_roster, roster_copy_dirs
+    from payroll.core.config import ROSTER_SOURCES
 
     year, token = info["year"], info["month_token"]
     files = []
-    copied = Path(info["rosters"])
-    inbox = Path(ROSTER_COPY_DIR) if ROSTER_COPY_DIR else None
+    roots = roster_copy_dirs()
     for _folder, pattern, shop in ROSTER_SOURCES:
         file_name = pattern.format(year=year, mon=token)
-        local = _matches(copied / shop, file_name) if copied.exists() else []
-        chosen = local
-        if not chosen and inbox is not None:
-            chosen = _matches(inbox / shop, file_name)
-        if chosen:
-            files.append(chosen[0])
+        chosen = locate_roster(shop, file_name, roots, [info["rosters"] / shop])
+        if chosen is not None:
+            files.append(chosen)
     return files
 
 

@@ -56,15 +56,25 @@ _PROGRESS = {}
 
 def _progress_stamp(info):
     from pathlib import Path
-    from payroll.core.config import ROSTER_COPY_DIR, book_info
+    from payroll.attendance.rosters import roster_copy_dirs
+    from payroll.core.config import book_info
     paths = [
         info["daka"],
         info["system"] / "daily_facts.xlsx",
         info["system"] / "late_checked.txt",
         info["folder"] / "payroll_draft.xlsx",
     ]
-    if ROSTER_COPY_DIR:
-        paths.append(Path(ROSTER_COPY_DIR))
+    for root in roster_copy_dirs():
+        paths.append(Path(root))
+        paths.append(Path(root) / "_copied_at.txt")
+        if not Path(root).exists():
+            continue
+        for child in Path(root).iterdir():
+            if child.is_dir():
+                paths.append(child)
+        for path in Path(root).rglob("*.xlsx"):
+            if not path.name.startswith("~$"):
+                paths.append(path)
     for book in ("bg", "md", "admin"):
         paths.append(book_info(info, book)["slip_output"])
     stamps = []
@@ -98,8 +108,10 @@ def _month_progress(info):
         _info, _found, missing_files = roster_files(_date(info["year"], info["month"], 1))
         rosters_ready = not missing_files
     except SystemExit:
+        missing_files = []
         rosters_ready = False
     except Exception:
+        missing_files = []
         rosters_ready = False
     try:
         names_ready = _names_ready(info)
@@ -108,14 +120,61 @@ def _month_progress(info):
     except Exception:
         names_ready = False
     slips = [book_info(info, book)["slip_output"].exists() for book in ("bg", "md", "admin")]
+    roster_label = "更表已找到"
+    if missing_files:
+        roster_label = "更表已找到：缺 " + "、".join(_roster_gap(info, missing_files))
     return [
         ("DAKA 已上傳", daka_ready),
-        ("更表已找到", rosters_ready),
+        (roster_label, rosters_ready),
         ("名字已配對", names_ready),
         ("遲到已核對", (info["system"] / "late_checked.txt").exists()),
         ("糧單已計算", (info["folder"] / "payroll_draft.xlsx").exists()),
         ("糧單已製作", all(slips)),
     ]
+
+
+def _roster_gap(info, missing_files):
+    """Shop code plus the file name, for the checklist line."""
+    from payroll.core.config import ROSTER_SOURCES
+
+    labels = []
+    for file_name in missing_files:
+        shop = ""
+        for _folder, pattern, code in ROSTER_SOURCES:
+            expected = pattern.format(year=info["year"], mon=info["month_token"])
+            if expected == file_name:
+                shop = code
+                break
+        labels.append(f"{shop}（{file_name}）" if shop else str(file_name))
+    return labels
+
+
+def data_warnings():
+    """Folders that are configured but missing, and DAKA exports left unfiled."""
+    from payroll.core.settings import configured_paths
+    from payroll.daka.daka_inbox import inbox_dirs
+
+    notes = []
+    labels = {"roster_copies": "更表資料夾", "daka_inbox": "DAKA 資料夾"}
+    for name, label in labels.items():
+        for path, exists in configured_paths(name):
+            if not exists:
+                notes.append(f"{label}不存在：{path}")
+    cutoff = datetime.now().timestamp() - 2 * 60 * 60
+    for folder in inbox_dirs():
+        if not folder.exists():
+            continue
+        stale = []
+        for path in sorted(folder.glob("*.csv")):
+            try:
+                if path.stat().st_mtime < cutoff:
+                    stale.append(path.name)
+            except OSError:
+                continue
+        if stale:
+            shown = "、".join(stale[:3])
+            notes.append(f"DAKA 匯出超過兩小時未存入月份（{folder}）：{shown}")
+    return notes
 
 
 def _names_ready(info):

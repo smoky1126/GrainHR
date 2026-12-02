@@ -54,13 +54,55 @@ def _run_page(page):
             print(f"GRAINHR_TIMING {title} {role_for(actor())} {elapsed:.3f}", flush=True)
 
 
+def _presence_month():
+    import os
+    key = st.session_state.get("payroll-month") or ""
+    if not key and os.environ.get("PAYROLL_DEMO") == "1":
+        key = "2026-10"
+    if not key or "-" not in str(key):
+        return ""
+    year, month = str(key).split("-", 1)
+    try:
+        return f"{year}年{int(month)}月"
+    except ValueError:
+        return ""
+
+
+@st.fragment(run_every="60s")
+def _who_is_here():
+    """Heartbeat plus the people using GrainHR in the last few minutes."""
+    from app.presence import active, ago, beat
+
+    page = st.session_state.get("grainhr-page") or ""
+    try:
+        beat(page, _presence_month())
+        people = active()
+    except OSError:
+        people = []
+    with st.sidebar:
+        st.markdown("**現在使用中**")
+        if not people:
+            st.caption("暫時沒有人在線。")
+            return
+        for person in people:
+            bits = [person.get("name") or person.get("user") or "—", person.get("page") or "—"]
+            if person.get("month"):
+                bits.append(person["month"])
+            when = person.get("when")
+            if when is not None:
+                bits.append(ago(when))
+            st.caption(" · ".join(str(bit) for bit in bits if bit))
+
+
 def main():
     st.set_page_config(page_title="GrainHR", page_icon=":material/bakery_dining:", layout="wide")
     from app.auth import allow_sign_in
     if not allow_sign_in():
         return
     page = st.navigation(_pages(), expanded=True)
+    st.session_state["grainhr-page"] = getattr(page, "title", "") or ""
     restart_notice()
+    _who_is_here()
     try:
         _run_page(page)
     except SystemExit as error:

@@ -158,6 +158,102 @@ def test_month_checklist_and_audit():
         _fail("the same adjustment was logged twice")
 
 
+def test_export_leave_presence_and_paths():
+    import time
+    from datetime import date
+    from io import BytesIO
+    from openpyxl import load_workbook
+    from app.presence import active, beat, leave
+    from app.state import data_warnings
+    from app.views.leave import leave_visible
+    from app.views.staff import export_file_name, export_workbook_bytes
+    from payroll.core import settings
+    from payroll.core.settings import configured_paths, paths_for
+
+    rows = [
+        {"employee_no": "A001", "name_zh": "甲", "status": "在職", "pay_basis": "月薪",
+         "group": "admin", "group_label": "寫字樓", "salary": 100, "bank_name": "銀行甲"},
+        {"employee_no": "B002", "name_zh": "乙", "status": "在職", "pay_basis": "月薪",
+         "group": "bg_prod", "group_label": "工場", "salary": 200, "bank_name": "銀行乙"},
+        {"employee_no": "P003", "name_zh": "丙", "status": "在職", "pay_basis": "時薪",
+         "group": "bg_prod", "group_label": "工場", "salary": 50},
+        {"employee_no": "B009", "name_zh": "丁", "status": "已離職", "pay_basis": "月薪",
+         "group": "bg_prod", "group_label": "工場", "salary": 80, "leave_date": "2026-01-01"},
+    ]
+    book = load_workbook(BytesIO(export_workbook_bytes(rows, "hr")))
+    if book.sheetnames != ["在職全職", "兼職", "已離職"]:
+        _fail(book.sheetnames)
+    full = list(book["在職全職"].iter_rows(values_only=True))
+    headers = list(full[0])
+    salary_at = headers.index("薪金")
+    name_at = headers.index("中文姓名")
+    bank_at = headers.index("銀行名稱")
+    by_name = {row[name_at]: row for row in full[1:]}
+    if set(by_name) != {"乙", "甲"}:
+        _fail(list(by_name))
+    if by_name["甲"][salary_at] not in (None, "") or by_name["甲"][bank_at] not in (None, ""):
+        _fail(by_name["甲"])
+    if by_name["乙"][salary_at] != 200:
+        _fail(by_name["乙"])
+    if book["在職全職"].freeze_panes != "A2":
+        _fail(book["在職全職"].freeze_panes)
+    part = [row[0] for row in book["兼職"].iter_rows(values_only=True)]
+    left = [row[0] for row in book["已離職"].iter_rows(values_only=True)]
+    if part != ["員工編號", "P003"] or left != ["員工編號", "B009"]:
+        _fail((part, left))
+    if export_file_name(date(2026, 12, 2)) != "員工總表_20261202.xlsx":
+        _fail(export_file_name(date(2026, 12, 2)))
+    if leave_visible({"status": "已離職", "leave_date": "2026-11-01"}, 2026, 12) != "hide":
+        _fail("someone who left before the month was shown")
+    if leave_visible({"status": "已離職", "leave_date": "2026-12-05"}, 2026, 12) != "leaving":
+        _fail("someone leaving this month was not marked")
+    if leave_visible({"status": "在職"}, 2026, 12) != "show":
+        _fail("current staff were hidden")
+    beat("員工總表", "2026年12月", user="tester")
+    if not any(person.get("user") == "tester" and person.get("page") == "員工總表" for person in active()):
+        _fail(active())
+    leave("tester")
+    if any(person.get("user") == "tester" for person in active()):
+        _fail("logout left the presence file")
+    present = HOME / "rosters_a"
+    missing = HOME / "rosters_missing"
+    present.mkdir()
+    body = COMPANY.read_text(encoding="utf-8").replace(
+        'roster_copies = ""',
+        "roster_copies = ['" + str(present) + "', '" + str(missing) + "']",
+    )
+    listed = HOME / "listed.toml"
+    listed.write_text(body, encoding="utf-8")
+    os.environ["PAYROLL_COMPANY"] = str(listed)
+    settings._loaded["path"] = None
+    settings._loaded["stamp"] = None
+    settings._loaded["data"] = None
+    try:
+        found = paths_for("roster_copies")
+        if found != [present]:
+            _fail(found)
+        flags = dict((str(path), exists) for path, exists in configured_paths("roster_copies"))
+        if flags.get(str(missing)) is not False:
+            _fail(flags)
+        inbox = HOME / "daka_inbox"
+        inbox.mkdir(exist_ok=True)
+        stale = inbox / "old.csv"
+        stale.write_text("姓名,日期\n", encoding="utf-8")
+        old = time.time() - 3 * 60 * 60
+        os.utime(stale, (old, old))
+        notes = "\n".join(data_warnings())
+        if str(missing) not in notes or "old.csv" not in notes:
+            _fail(notes)
+    finally:
+        os.environ["PAYROLL_COMPANY"] = str(COMPANY)
+        settings._loaded["path"] = None
+        settings._loaded["stamp"] = None
+        settings._loaded["data"] = None
+        stale = HOME / "daka_inbox" / "old.csv"
+        if stale.exists():
+            stale.unlink()
+
+
 def test_log_file():
     from app.errors import log_path, write_log
     write_log("improvement check")
@@ -172,5 +268,6 @@ if __name__ == "__main__":
     test_excel_cache_and_replace()
     test_staff_cache_follows_the_file()
     test_month_checklist_and_audit()
+    test_export_leave_presence_and_paths()
     test_log_file()
     print("improvements ok")

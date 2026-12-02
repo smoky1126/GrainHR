@@ -1,11 +1,27 @@
 """Leave balances for one group at a time."""
 
+from datetime import date
+
 import streamlit as st
 
 from app.components.cards import page_header
 from app.components.theme import inject, show_logo
 from app.context import _context, _month_label
 from payroll.staff.directory import GROUPS, staff_directory
+from payroll.staff.staff import _as_date
+
+
+def leave_visible(row, year, month):
+    """hide when they left before this month, leaving when they leave during it."""
+    if row.get("status") != "已離職":
+        return "show"
+    left = _as_date(row.get("leave_date"))
+    start = date(int(year), int(month), 1)
+    if left is not None and left < start:
+        return "hide"
+    if left is not None and left.year == int(year) and left.month == int(month):
+        return "leaving"
+    return "show"
 
 
 def page_leave():
@@ -25,28 +41,44 @@ def page_leave():
     except SystemExit as error:
         st.error(str(error))
         return
+    visible = []
+    hidden = 0
+    for row in rows:
+        kind = leave_visible(row, info["year"], info["month"])
+        if kind == "hide":
+            hidden += 1
+        else:
+            visible.append((row, kind))
+    if hidden:
+        st.caption(f"已隱藏 {hidden} 位早前離職員工")
     labels = {key: label for key, label in GROUPS}
-    counts = {key: sum(row["group"] == key for row in rows) for key, _label in GROUPS}
+    counts = {key: sum(row["group"] == key for row, _kind in visible) for key, _label in GROUPS}
     options = [f"{labels[key]} {counts[key]}" for key, _label in GROUPS]
-    if any(not row["group"] for row in rows):
-        options.append(f"未分類 {sum(not row['group'] for row in rows)}")
+    if any(not row["group"] for row, _kind in visible):
+        options.append(f"未分類 {sum(not row['group'] for row, _kind in visible)}")
     picked = st.segmented_control("組別", options, default=options[0], key="leave-group") or options[0]
     group_key = ""
     for key, _label in GROUPS:
         if picked.startswith(f"{labels[key]} "):
             group_key = key
             break
-    shown = [
-        {
+    shown = []
+    for row, kind in visible:
+        if row.get("group") != group_key:
+            continue
+        status = ""
+        if kind == "leaving":
+            status = "本月離職"
+        elif row.get("status") == "已離職":
+            status = "已離職"
+        shown.append({
             "員工編號": row.get("employee_no", ""),
             "姓名": row.get("name", ""),
             "年假": row.get("annual", ""),
             "休假": rests.get(row.get("employee_no"), ""),
             "年資": row.get("service", ""),
-        }
-        for row in rows
-        if row.get("group") == group_key
-    ]
+            "狀況": status,
+        })
     if not shown:
         st.info("這個組別沒有員工。")
         return

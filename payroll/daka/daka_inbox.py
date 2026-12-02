@@ -19,8 +19,28 @@ _PAID = ("payslips.docx", "payslips_md.docx", "payslips_admin.xlsx")
 _EXPORT = re.compile(r"^daka_share_(\d{8}_\d{6})\.csv$")
 
 
+def _same_folder(left, right):
+    try:
+        return Path(left).resolve() == Path(right).resolve()
+    except OSError:
+        return str(left).lower() == str(right).lower()
+
+
+def inbox_dirs():
+    """Every folder a DAKA export might land in. The first is where this app writes."""
+    from payroll.core.settings import paths_for
+
+    primary = home() / "daka_inbox"
+    found = [primary]
+    for path in paths_for("daka_inbox"):
+        if any(_same_folder(path, item) for item in found):
+            continue
+        found.append(path)
+    return found
+
+
 def inbox_dir():
-    folder = home() / "daka_inbox"
+    folder = inbox_dirs()[0]
     folder.mkdir(parents=True, exist_ok=True)
     return folder
 
@@ -49,7 +69,11 @@ def _read_json(path):
 def read_status():
     """The server uploads _server.json with each export. The newer report wins."""
     status = _read_json(status_path())
-    server = _read_json(inbox_dir() / "_server.json")
+    server = {}
+    for folder in inbox_dirs():
+        found = _read_json(folder / "_server.json")
+        if found.get("time") and found["time"] >= (server.get("time") or ""):
+            server = found
     known = (status.get("server") or {}).get("time") or ""
     if server.get("time") and server["time"] >= known:
         status["server"] = server
@@ -222,9 +246,9 @@ def _drop_superseded(folder):
             _discard(path)
 
 
-def file_inbox(folder=None):
-    """Split every new CSV by the month in 日期 and merge it into that month's daka.csv."""
-    folder = Path(folder) if folder else inbox_dir()
+def _file_folder(folder):
+    """File one inbox. Returns the months updated and the months or files skipped."""
+    folder = Path(folder)
     folder.mkdir(parents=True, exist_ok=True)
     _clear_old(folder)
     _drop_superseded(folder)
@@ -266,6 +290,27 @@ def file_inbox(folder=None):
             if label not in updated:
                 updated.append(label)
         _discard(path)
+    return updated, skipped
+
+
+def file_inbox(folder=None):
+    """Split every new CSV by the month in 日期 and merge it into that month's daka.csv.
+
+    With no folder, every configured inbox is read. Writes stay in the month folder.
+    """
+    if folder is not None:
+        folders = [Path(folder)]
+    else:
+        folders = [path for path in inbox_dirs() if path.exists()] or [inbox_dir()]
+    updated, skipped = [], []
+    for one in folders:
+        part_updated, part_skipped = _file_folder(one)
+        for label in part_updated:
+            if label not in updated:
+                updated.append(label)
+        for label in part_skipped:
+            if label not in skipped:
+                skipped.append(label)
     payload = read_status()
     payload.update({"filed_at": _now(), "updated": updated, "skipped": skipped})
     _write_status(payload)
@@ -281,13 +326,17 @@ def _default_run(args, timeout=40):
 def request_export():
     """Ask for a fresh export through the shared drive. The robot checks for these every minute.
 
+    The same request is dropped in every inbox, so it is seen wherever the robot uploads.
     Returns the request time; an export at or after it answers the request.
     """
     stamp = datetime.now()
     host = "".join(ch for ch in socket.gethostname() if ch.isalnum()) or "pc"
     name = f"_request_{host}_{stamp:%Y%m%d_%H%M%S}.txt"
-    (inbox_dir() / name).write_text(stamp.strftime("%Y-%m-%d %H:%M"), encoding="utf-8")
-    return stamp.strftime("%Y-%m-%d %H:%M")
+    text = stamp.strftime("%Y-%m-%d %H:%M")
+    targets = [path for path in inbox_dirs() if path.exists()] or [inbox_dir()]
+    for folder in targets:
+        (folder / name).write_text(text, encoding="utf-8")
+    return text
 
 
 def export_now(run=None):

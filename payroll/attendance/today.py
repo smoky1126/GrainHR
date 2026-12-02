@@ -63,10 +63,8 @@ def _cell_date(value):
 
 
 def _one_file(folder, file_name):
-    matches = _matches(folder, file_name)
-    if len(matches) == 1:
-        return matches[0]
-    return None
+    from payroll.attendance.rosters import newest_roster
+    return newest_roster(_matches(folder, file_name), file_name)
 
 
 def google_sheets_present(day):
@@ -83,19 +81,20 @@ def google_sheets_present(day):
 
 
 def roster_files(day):
-    """Excel copies for that month. The Drive copy is preferred, then the month folder."""
+    """Excel copies for that month. Every inbox is searched, then the month folder."""
+    from payroll.attendance.rosters import locate_roster, roster_copy_dirs
+    from payroll.core.history import archived_roster
+
     info = parse_month(f"{day.year}-{day.month:02d}")
+    roots = roster_copy_dirs()
     found, missing = [], []
     for _folder, pattern, shop in ROSTER_SOURCES:
         file_name = pattern.format(year=info["year"], mon=info["month_token"])
-        path = _one_file(ROSTER_COPY_DIR / shop, file_name)
-        if path is None:
-            path = _one_file(info["rosters"] / shop, file_name)
-        if path is None:
-            from payroll.core.history import archived_roster
-            archive = archived_roster(info["year"], info["month"], shop)
-            if archive is not None:
-                path = _one_file(archive, file_name)
+        extras = [info["rosters"] / shop]
+        archive = archived_roster(info["year"], info["month"], shop)
+        if archive is not None:
+            extras.append(archive)
+        path = locate_roster(shop, file_name, roots, extras)
         if path is None:
             missing.append(file_name)
         else:

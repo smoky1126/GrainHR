@@ -181,16 +181,64 @@ def load_daka(path):
     return punches
 
 
+def _column_at(columns, *names):
+    for name in names:
+        if name in columns:
+            return columns.index(name)
+    return None
+
+
+def _departed():
+    """Employee number and Chinese name to the date they left. Empty when staff cannot be read."""
+    try:
+        from payroll.staff.staff import _as_date, _text, load_staff
+        staff = load_staff()
+    except (Exception, SystemExit):
+        return {}, {}
+    columns = getattr(staff, "columns", [])
+    if "leave_date" not in columns:
+        return {}, {}
+    by_no, by_name = {}, {}
+    for record in staff.to_dict("records"):
+        left = _as_date(record.get("leave_date"))
+        if left is None:
+            continue
+        number = _text(record.get("employee_no"))
+        name = _text(record.get("name_zh"))
+        if number:
+            by_no[number] = left
+        if name and name not in by_name:
+            by_name[name] = left
+    return by_no, by_name
+
+
+def _left_before(name, number, when, by_no, by_name):
+    """True when this person had already left before this date."""
+    left = by_no.get(number) if number else None
+    if left is None:
+        left = by_name.get(name)
+    if left is None or not when:
+        return False
+    try:
+        day = datetime.strptime(str(when)[:10], "%Y-%m-%d").date()
+    except ValueError:
+        return False
+    return left < day
+
+
 def _parse_daka(path):
     """One punch record per person per date.
 
     Clock-in is the first 上班 column. Clock-out is the last 下班 column.
     A lunch break is the pair in between and is not the start or the end.
+    An empty row for someone who had already left is ignored.
     """
     table = _read(path)
     columns = [str(name) for name in table.columns]
     name_at = columns.index("姓名")
     date_at = columns.index("日期")
+    number_at = _column_at(columns, "编号", "編號", "員工編號")
+    by_no, by_name = _departed()
     punches = {}
     names = set()
     for row in table.itertuples(index=False):
@@ -198,12 +246,19 @@ def _parse_daka(path):
         name = str(values[name_at]).strip()
         if not name or name.lower() == "nan":
             continue
-        names.add(name)
         try:
             date = pd.to_datetime(values[date_at]).strftime("%Y-%m-%d")
         except Exception:
             continue
         clock_in, in_place, clock_out, out_place = _pair_punches(columns, values)
+        number = ""
+        if number_at is not None and number_at < len(values):
+            number = str(values[number_at]).strip()
+            if number.lower() == "nan":
+                number = ""
+        if not clock_in and not clock_out and _left_before(name, number, date, by_no, by_name):
+            continue
+        names.add(name)
         punches[(name, date)] = {
             "in": clock_in,
             "out": clock_out,

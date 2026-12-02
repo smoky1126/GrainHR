@@ -12,6 +12,16 @@ from payroll.core.config import parse_month, scratch_dir
 from payroll.attendance.daka import load_daka
 from payroll.daka.daka_inbox import OFFLINE, export_now, file_inbox, pull_from_server
 
+# Never read the real inboxes. A failed pull calls file_inbox() with no folder.
+_PIN = ROOT / "_tmp" / "daka-tests-company.toml"
+_PIN.parent.mkdir(parents=True, exist_ok=True)
+_PIN.write_text("private = false\n[paths]\nroster_copies = \"\"\ndaka_inbox = \"\"\n", encoding="utf-8")
+os.environ["PAYROLL_COMPANY"] = str(_PIN)
+from payroll.core import settings as _settings
+_settings._loaded["path"] = None
+_settings._loaded["stamp"] = None
+_settings._loaded["data"] = None
+
 HEADER = "姓名,日期,上班,上班位置,下班,下班位置,上班,上班位置,下班,下班位置\n"
 
 
@@ -87,9 +97,29 @@ def test_pull_failure_does_not_raise():
         os.environ.pop("PAYROLL_HOME", None)
 
 
+def _use_company(home, text):
+    path = home / "company.toml"
+    path.write_text(text, encoding="utf-8")
+    os.environ["PAYROLL_COMPANY"] = str(path)
+    from payroll.core import settings
+    settings._loaded["path"] = None
+    settings._loaded["stamp"] = None
+    settings._loaded["data"] = None
+    return settings
+
+
+def _restore_company():
+    os.environ["PAYROLL_COMPANY"] = str(_PIN)
+    from payroll.core import settings
+    settings._loaded["path"] = None
+    settings._loaded["stamp"] = None
+    settings._loaded["data"] = None
+
+
 def test_export_now_offline_keeps_shared_status():
     home = scratch_dir("daka-export")
     os.environ["PAYROLL_HOME"] = str(home)
+    _use_company(home, "private = false\n[paths]\nroster_copies = \"\"\ndaka_inbox = \"\"\n")
     try:
         message = export_now(run=lambda _args: _Result(255))
         if "已請伺服器匯出" not in message:
@@ -102,6 +132,55 @@ def test_export_now_offline_keeps_shared_status():
             raise SystemExit("an offline PC marked the shared status failed")
     finally:
         os.environ.pop("PAYROLL_HOME", None)
+        _restore_company()
+
+
+def test_a_second_inbox_is_filed():
+    home = scratch_dir("daka-two")
+    os.environ["PAYROLL_HOME"] = str(home)
+    other = home / "other_inbox"
+    other.mkdir()
+    _use_company(
+        home,
+        "private = false\n[paths]\ndaka_inbox = ['" + str(other) + "']\n",
+    )
+    try:
+        _csv(other, "extra.csv", "甲,2026-11-08,09:00,North,18:00,North,,,,\n")
+        filed = file_inbox()
+        text = parse_month("2026-11")["daka"].read_text(encoding="utf-8-sig")
+        if "2026-11-08" not in text or "2026-11" not in filed["updated"]:
+            raise SystemExit(f"second inbox was not filed {filed}")
+        if list(other.glob("*.csv")):
+            raise SystemExit("the second inbox kept the export")
+    finally:
+        os.environ.pop("PAYROLL_HOME", None)
+        _restore_company()
+
+
+def test_empty_rows_after_leaving_are_ignored():
+    from datetime import date
+    home = scratch_dir("daka-left")
+    path = home / "daka.csv"
+    path.write_text(
+        "姓名,编号,日期,上班,下班\n"
+        "走了,B999,2026-12-02,,\n"
+        "走了,B999,2026-12-03,09:00,18:00\n"
+        "當日,B998,2026-12-01,,\n",
+        encoding="utf-8",
+    )
+    from payroll.attendance import daka as daka_mod
+    original = daka_mod._departed
+    daka_mod._departed = lambda: ({"B999": date(2026, 12, 1), "B998": date(2026, 12, 1)}, {})
+    try:
+        punches = load_daka(path)
+    finally:
+        daka_mod._departed = original
+    if ("走了", "2026-12-02") in punches or "走了" not in punches.get("__names__", ()):
+        raise SystemExit(f"empty row after leaving was kept, or the real punch was dropped: {punches}")
+    if punches.get(("走了", "2026-12-03"), {}).get("in") != "9:00":
+        raise SystemExit("a punch after the leave date should stay")
+    if ("當日", "2026-12-01") not in punches:
+        raise SystemExit("an empty row on the leave date should stay")
 
 
 def test_old_exports_are_skipped():
@@ -145,5 +224,7 @@ if __name__ == "__main__":
     test_old_exports_are_skipped()
     test_pull_failure_does_not_raise()
     test_export_now_offline_keeps_shared_status()
+    test_a_second_inbox_is_filed()
+    test_empty_rows_after_leaving_are_ignored()
     test_a_long_daka_note_does_not_stop_the_inbox()
     print("daka inbox ok")

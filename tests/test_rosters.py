@@ -3,13 +3,14 @@
 import os
 import shutil
 import sys
+import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 os.environ.pop("PAYROLL_HOME", None)
 os.environ.pop("PAYROLL_DEMO", None)
 
-from openpyxl import Workbook
+from openpyxl import Workbook, load_workbook
 
 from payroll.core.config import ROSTER_SOURCES, parse_month, scratch_dir
 from payroll.attendance.rosters import RosterProblem, copy_rosters
@@ -84,13 +85,40 @@ def main():
 
         doubled = root / "doubled"
         _fill(doubled, extra=shop)
+        extra_path = doubled / shop / f"{file_name} (1).xlsx"
+        extra_book = load_workbook(extra_path)
+        extra_book.create_sheet("newer")
+        extra_book.save(extra_path)
+        moment = time.time()
+        os.utime(doubled / shop / f"{file_name}.xlsx", (moment, moment))
+        os.utime(extra_path, (moment + 30, moment + 30))
+        copy_rosters(info, source=doubled, destination=root / "doubled_out")
+        chosen = load_workbook(root / "doubled_out" / shop / f"{file_name}.xlsx", read_only=True)
         try:
-            copy_rosters(info, source=doubled, destination=root / "doubled_out")
-        except RosterProblem as error:
-            if "多於一份" not in str(error):
-                raise SystemExit(f"two files were not reported:\n{error}")
-        else:
-            raise SystemExit("two roster files should stop the copy")
+            if "newer" not in chosen.sheetnames:
+                raise SystemExit("two roster files should copy the newest")
+        finally:
+            chosen.close()
+
+        loose = root / "loose"
+        _fill(loose, skip=shop)
+        loose_file = loose / f"{file_name}.xlsx"
+        _book(loose_file, ["10月"])
+        if (loose / shop).exists():
+            shutil.rmtree(loose / shop)
+        saved = copy_rosters(info, source=loose, destination=root / "loose_out")
+        if not (root / "loose_out" / shop / f"{file_name}.xlsx").exists():
+            raise SystemExit("a roster left in the inbox, not a shop folder, was missed")
+        if len(saved) != len(ROSTER_SOURCES):
+            raise SystemExit(f"loose inbox copied {len(saved)}")
+
+        spaced = root / "spaced"
+        spaced.mkdir()
+        _book(spaced / "Office_BG_roaster_2026_Oct.xlsx", ["10月"])
+        from payroll.attendance.rosters import _matches
+        found = _matches(spaced, "Office BG roaster_2026_Oct")
+        if len(found) != 1:
+            raise SystemExit(f"spaces and underscores should match, got {found}")
 
         wrong_sheet = root / "sheet"
         _fill(wrong_sheet, bad_sheet=shop)

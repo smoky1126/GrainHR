@@ -227,7 +227,9 @@ linux_root = ""
 [paths]
 staff_record = ""
 roster_sheets = ""
+# One path, or a list. Every folder that exists is read.
 roster_copies = ""
+daka_inbox = ""
 accounting = ""
 attendance_archive = ""
 

@@ -297,9 +297,10 @@ def map_server_path(text, windows_root, linux_root):
     return f"{linux}/{rest}" if rest else linux
 
 
-def path_for(name):
+def _resolved_paths(name):
+    """Every path configured for this name. A missing folder is kept so a warning can name it."""
     if name == "roster_sheets" and os.name != "nt":
-        return None
+        return []
     value = (load().get("paths") or {}).get(name)
     choices = value if isinstance(value, list) else [value]
     server = load().get("server") or {}
@@ -313,9 +314,24 @@ def path_for(name):
         if os.name != "nt":
             raw = map_server_path(raw, windows_root, linux_root)
         paths.append(_on_this_pc(Path(raw)))
+    return paths
+
+
+def path_for(name):
+    paths = _resolved_paths(name)
     if not paths:
         return None
     return next((found for found in paths if found.exists()), paths[0])
+
+
+def paths_for(name):
+    """Folders that exist. roster_copies and daka_inbox may list more than one."""
+    return [path for path in _resolved_paths(name) if path.exists()]
+
+
+def configured_paths(name):
+    """Each configured folder and whether it is on this computer."""
+    return [(path, path.exists()) for path in _resolved_paths(name)]
 
 
 def daka():

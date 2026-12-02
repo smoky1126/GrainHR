@@ -24,6 +24,12 @@ def _banner():
         )
 
 
+def _health():
+    from app.state import data_warnings
+    for note in data_warnings():
+        st.warning(note)
+
+
 def _export_time(status):
     server = status.get("server") or {}
     return server.get("time") or ""
@@ -363,6 +369,7 @@ def render():
     show_logo()
     first_tip("today", "這裡看今天誰應出勤、誰已打卡。換月份請用左邊的「月份」。")
     _banner()
+    _health()
     today = date.today()
     if "board-date" not in st.session_state:
         st.session_state["board-date"] = today
@@ -378,6 +385,7 @@ def render():
     with head[1]:
         live_clock()
     _freshness(updated, exported)
+    st.caption("在 DAKA 刪除員工後，之後的打卡會停止。已經入到 GrainHR 的打卡會保留，用來計最後一個月的糧。")
     _month_progress()
     with st.container(horizontal=True, vertical_alignment="bottom"):
         if st.button("今天", key="today-now"):

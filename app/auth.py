@@ -102,7 +102,9 @@ def _allow_known_user(who, streamlit_logout):
             _logout_link("登出")
         elif st.button("登出", key="grainhr-logout"):
             from app.lock import release_all
+            from app.presence import leave
             release_all()
+            leave()
             streamlit_logout()
     return True
 
@@ -125,5 +127,7 @@ def _logout_link(label):
     url = escape(logout_url(), quote=True)
     if st.button(label, key=f"grainhr-out-{label}"):
         from app.lock import release_all
+        from app.presence import leave
         release_all()
+        leave()
         st.html(f'<meta http-equiv="refresh" content="0;url={url}">')

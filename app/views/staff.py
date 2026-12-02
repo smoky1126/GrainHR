@@ -424,22 +424,92 @@ def _export_file():
     )
 
 
-def _export(rows):
+_EXPORT_COLUMNS = (
+    ("employee_no", "員工編號"),
+    ("name_zh", "中文姓名"),
+    ("name_en", "英文姓名"),
+    ("group_label", "組別"),
+    ("position", "職位"),
+    ("department", "部門"),
+    ("status", "狀況"),
+    ("join_date", "入職日期"),
+    ("leave_date", "離職日期"),
+    ("service_days", "在職日數"),
+    ("salary", "薪金"),
+    ("pay_basis", "計薪"),
+    ("annual_entitled", "本年年假"),
+    ("annual_taken", "已用年假"),
+    ("annual", "剩餘年假"),
+    ("rest", "剩餘休假"),
+    ("phone", "手提電話"),
+    ("bank_name", "銀行名稱"),
+)
+
+
+def export_file_name(today=None):
+    today = today or date.today()
+    return f"員工總表_{today:%Y%m%d}.xlsx"
+
+
+def _export_sheet(row):
+    if row.get("status") == "已離職":
+        return "已離職"
+    if row.get("pay_basis") == "時薪":
+        return "兼職"
+    return "在職全職"
+
+
+def _export_frame(rows, role):
     from payroll.core.access import scrub_office_row
-    frame = pd.DataFrame([scrub_office_row(row, _role()) for row in rows])
-    if "status" in frame.columns:
-        frame["status"] = [_status_text(row) for row in rows]
-    secret = set()
-    keep = [column for column in (
-        "employee_no", "name_zh", "name_en", "group_label", "position", "department",
-        "status", "join_date", "leave_date", "service_days", "salary", "pay_basis",
-        "annual_entitled", "annual_taken", "annual", "rest",
-        "phone", "bank_name",
-    ) if column in frame.columns and column not in secret]
-    from payroll.core.excel_io import safe_frame
+
+    headers = [header for _key, header in _EXPORT_COLUMNS]
+    prepared = []
+    for row in sorted(rows, key=lambda item: (str(item.get("group_label") or ""), str(item.get("employee_no") or ""))):
+        hidden = dict(scrub_office_row(row, role))
+        hidden["status"] = _status_text(hidden)
+        prepared.append([hidden.get(key, "") for key, _header in _EXPORT_COLUMNS])
+    return pd.DataFrame(prepared, columns=headers)
+
+
+def export_workbook_bytes(rows, role):
+    """Three sheets: current full-time, current part-time, and everyone who has left."""
+    from openpyxl.utils import get_column_letter
+
+    groups = {"在職全職": [], "兼職": [], "已離職": []}
+    for row in rows:
+        groups[_export_sheet(row)].append(row)
     buffer = BytesIO()
-    safe_frame(frame[keep]).to_excel(buffer, index=False)
-    st.download_button("下載員工總表", buffer.getvalue(), file_name="員工總表.xlsx", key="staff-export")
+    with pd.ExcelWriter(buffer, engine="openpyxl") as writer:
+        for name in ("在職全職", "兼職", "已離職"):
+            frame = _export_frame(groups[name], role)
+            frame.to_excel(writer, sheet_name=name, index=False)
+            sheet = writer.sheets[name]
+            sheet.freeze_panes = "A2"
+            if sheet.dimensions:
+                sheet.auto_filter.ref = sheet.dimensions
+            for index, column in enumerate(sheet.columns, start=1):
+                letter = get_column_letter(index)
+                width = 10
+                for cell in column:
+                    width = max(width, min(len(str(cell.value or "")) + 2, 22))
+                sheet.column_dimensions[letter].width = width
+    return buffer.getvalue()
+
+
+def _export(info, staff):
+    role = _role()
+
+    def _bytes():
+        return export_workbook_bytes(staff_directory(info, staff), role)
+
+    st.download_button(
+        "下載員工總表",
+        data=_bytes,
+        file_name=export_file_name(),
+        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        key="staff-export",
+        on_click="ignore",
+    )
 
 
 def render(info, readonly, staff, demo, month_label, salary_locked=None):
@@ -506,11 +576,12 @@ def render(info, readonly, staff, demo, month_label, salary_locked=None):
             view, hide_index=True, width="stretch",
             column_order=order,
         )
-    if shown or _see_private():
+    if rows or _see_private():
         with st.container(horizontal=True):
-            if shown:
-                _export(shown)
-            _export_file()
+            if rows:
+                _export(info, staff)
+            if _see_private():
+                _export_file()
     _restore_backup(readonly)
     # A dialog stays open on its own after this run. Calling it again from a
     # saved flag opens a second dialog and Streamlit rejects the page.
