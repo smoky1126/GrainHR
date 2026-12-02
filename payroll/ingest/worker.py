@@ -59,6 +59,8 @@ def ensure(month=None):
             run_once(months=months, locked=True)
     except store.Busy:
         return
+    except (RuntimeError, OSError, SystemExit):
+        return
 
 
 def run_once(months=None, books=None, force=False, excel=True, locked=False):
@@ -72,6 +74,7 @@ def run_once(months=None, books=None, force=False, excel=True, locked=False):
 def _run_body(months, books, force, excel):
     started = time.perf_counter()
     store.meta_set("worker_at", _now())
+    store.meta_set("last_error", "")
     changed = False
     try:
         with step("inbox"):
@@ -82,19 +85,20 @@ def _run_body(months, books, force, excel):
                 changed = True
         if _staff_changed(chosen):
             changed = True
-    except Exception as error:
-        store.meta_set("last_error", str(error))
+    except (Exception, SystemExit) as error:
+        message = str(error) or "更新中斷"
+        store.meta_set("last_error", message)
         store.meta_set("worker_at", _now())
-        print(f"GRAINHR_INGEST failed {error}", flush=True)
-        traceback.print_exc()
-        raise
+        print(f"GRAINHR_INGEST failed {message}", flush=True)
+        if not isinstance(error, SystemExit):
+            traceback.print_exc()
+        raise RuntimeError(message) from None
     finished = _now()
     store.meta_set("checked_at", finished)
     store.meta_set("worker_at", finished)
     if changed:
         store.meta_set("updated_at", finished)
         store.bump()
-        store.meta_set("last_error", "")
     elapsed = time.perf_counter() - started
     print(f"GRAINHR_INGEST {elapsed:.3f}s changed={int(changed)}", flush=True)
     return changed
