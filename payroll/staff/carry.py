@@ -302,12 +302,14 @@ def _left_before(info):
 
 
 def _attendance(info):
-    path = info["system"] / "days.xlsx"
-    if not path.exists():
-        return {}, {}, {}
-    frame = pd.read_excel(path, engine="openpyxl")
-    if "Name" not in frame.columns:
-        return {}, {}, {}
+    from payroll.core.excel_io import read_table
+    from payroll.ingest.store import get_frame
+
+    frame = get_frame("days", info["key"])
+    if frame is None:
+        frame = read_table(info["system"] / "days.xlsx")
+    if frame is None or "Name" not in getattr(frame, "columns", []):
+        return {}, {}
     links = _links(frame)
     rest, annual = {}, {}
     for _, row in frame.iterrows():

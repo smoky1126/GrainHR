@@ -223,6 +223,32 @@ def test_lunch_pair_is_not_clock_out():
         raise SystemExit("lunch clock-out was treated as leaving")
 
 
+def test_a_half_written_attendance_file_is_skipped():
+    import os
+    from payroll.core.config import parse_month, scratch_dir
+    from payroll.staff.carry import _attendance
+    from app.views.names import _days
+
+    home = scratch_dir("bad-days")
+    saved = os.environ.get("PAYROLL_HOME")
+    os.environ["PAYROLL_HOME"] = str(home)
+    os.environ["GRAINHR_DATA"] = str(home / "grainhr.db")
+    try:
+        info = parse_month("2026-12")
+        info["system"].mkdir(parents=True)
+        (info["system"] / "days.xlsx").write_bytes(b"not a workbook" * 20)
+        if _days(info) is not None:
+            raise SystemExit("a bad attendance file should be skipped")
+        if _attendance(info) != ({}, {}):
+            raise SystemExit("leave should continue when the attendance file is not ready")
+    finally:
+        if saved is None:
+            os.environ.pop("PAYROLL_HOME", None)
+        else:
+            os.environ["PAYROLL_HOME"] = saved
+        os.environ.pop("GRAINHR_DATA", None)
+
+
 def test_split_shop_uses_morning_and_afternoon():
     date = "2026-10-18"
     facts = _facts([
@@ -317,6 +343,7 @@ def main():
     test_second_company_is_separate_from_the_central_kitchen()
     test_worked_hours_follow_the_roster()
     test_a_map_link_is_not_a_clock_out()
+    test_a_half_written_attendance_file_is_skipped()
     print("day checks ok")
     return 0
 

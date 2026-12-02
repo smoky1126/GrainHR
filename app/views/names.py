@@ -10,7 +10,7 @@ from payroll.attendance.daka import daka_names, load_daka
 from payroll.attendance.lateness import link_groups
 from payroll.attendance.matching import unmatched_names
 from payroll.core.aliases import LEFT, drop_name_alias, ignore_left_name, set_name_alias
-from payroll.core.excel_io import read_excel
+from payroll.core.excel_io import read_table
 from payroll.core.settings import name_aliases, shop_label
 from payroll.staff.staff import _as_date, pay_table_path
 
@@ -19,17 +19,21 @@ def _tables():
     found = {}
     for book in ("bg", "md", "admin"):
         path = pay_table_path(book)
-        if path.exists():
-            found[book] = read_excel(path)
+        frame = read_table(path)
+        if frame is not None:
+            found[book] = frame
     return found
 
 
 def _days(info):
-    path = info["system"] / "days.xlsx"
-    if not path.exists():
-        return None
-    days = read_excel(path)
-    if "Name" not in getattr(days, "columns", []):
+    """Saved attendance rows. A Drive file that is still copying is skipped."""
+    from payroll.ingest.store import get_frame
+
+    stored = get_frame("days", info["key"])
+    if stored is not None and "Name" in getattr(stored, "columns", []):
+        return stored
+    days = read_table(info["system"] / "days.xlsx")
+    if days is None or "Name" not in getattr(days, "columns", []):
         return None
     return days
 
