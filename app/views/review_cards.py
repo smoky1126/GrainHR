@@ -138,6 +138,80 @@ def _absence_editor(booked, draft, row, book, staff_id, readonly):
     if editor(booked, row, f"{book}-{staff_id}", readonly):
         st.rerun(scope="fragment")
 
+def _has_ot(row):
+    for key in ("ot_hours_detected", "ot_hours"):
+        try:
+            if float(row.get(key) or 0) > 0:
+                return True
+        except (TypeError, ValueError):
+            continue
+    return False
+
+
+def _cover_blocks(booked, draft, row, book, staff_id, readonly):
+    """補鐘 on each lateness and early-leave day, when this person has overtime."""
+    if not _has_ot(row):
+        return
+    from payroll.pay.payroll import CCTV_COVER, _minute_parts, cctv_days, cctv_text, parse_cctv
+
+    late_flagged = {label for label, _shown in cctv_days(row.get("cctv_dates"))}
+    early_flagged = {label for label, _shown in cctv_days(row.get("cctv_out_dates"))}
+    late = [
+        (label, minutes) for label, minutes in _minute_parts(row.get("late_text"))
+        if label not in late_flagged
+    ]
+    early = [
+        (label, minutes) for label, minutes in _minute_parts(row.get("early_text"))
+        if label not in early_flagged
+    ]
+    if not late and not early:
+        return
+    stored_late = parse_cctv(row.get("cctv_late"))
+    stored_early = parse_cctv(row.get("cctv_early"))
+    if readonly:
+        chosen = [f"{label} 遲到" for label, _minutes in late if stored_late.get(label) == CCTV_COVER]
+        chosen += [f"{label} 早退" for label, _minutes in early if stored_early.get(label) == CCTV_COVER]
+        if chosen:
+            st.caption("補鐘：" + "、".join(chosen))
+        return
+    st.caption("有加班。勾了的那天當補鐘：不扣薪、不印糧單。")
+    picks = {}
+    with st.form(f"cover-days-{book}-{staff_id}", border=False):
+        for label, minutes in late:
+            picks[("cctv_late", label)] = st.checkbox(
+                f"{label} 遲到 {minutes} 分鐘　補鐘",
+                value=stored_late.get(label) == CCTV_COVER,
+                key=f"cover-late-{book}-{staff_id}-{label}",
+            )
+        for label, minutes in early:
+            picks[("cctv_early", label)] = st.checkbox(
+                f"{label} 早退 {minutes} 分鐘　補鐘",
+                value=stored_early.get(label) == CCTV_COVER,
+                key=f"cover-early-{book}-{staff_id}-{label}",
+            )
+        if not st.form_submit_button("儲存補鐘"):
+            return
+    changes = {}
+    for field, stored in (("cctv_late", stored_late), ("cctv_early", stored_early)):
+        merged = dict(stored)
+        touched = False
+        for (key, label), checked in picks.items():
+            if key != field:
+                continue
+            touched = True
+            if checked:
+                merged[label] = CCTV_COVER
+            elif merged.get(label) == CCTV_COVER:
+                merged.pop(label, None)
+        if touched:
+            changes[field] = cctv_text(merged)
+    save_one(booked, staff_id, changes)
+    _patch(draft, staff_id, book, **changes)
+    st.session_state["dirty"] = True
+    st.toast("已儲存補鐘")
+    st.rerun(scope="fragment")
+
+
 def _clock_panel(booked, draft, row, book, staff_id, readonly):
     """Lateness, early leave, and overtime, with a confirmation when the figure may be wrong."""
     from payroll.pay.payroll import clock_review
@@ -180,6 +254,8 @@ def _clock_panel(booked, draft, row, book, staff_id, readonly):
     if buffered and not office:
         lines.append(f"{'、'.join(buffered)} 不扣薪（{PAY_DEDUCT_MINUTES} 分鐘以下）。")
     st.markdown("  \n".join(lines))
+    if not office:
+        _cover_blocks(booked, draft, row, book, staff_id, readonly)
     forgot = facts["forgot"] if office else []
     if forgot:
         shown = "、".join(f"{day} {minutes}分鐘" for day, minutes in forgot)
@@ -245,7 +321,10 @@ def _problem_card(info, book, staff_id, readonly):
         callout(note)
         _clock_panel(booked, draft, row, book, staff_id, readonly)
         from app.views.cctv import editor as cctv_editor
-        if cctv_editor(booked, row, f"{book}-{staff_id}", readonly, _days_for(info, _text(row.roster_name))):
+        if cctv_editor(
+            booked, row, f"{book}-{staff_id}", readonly,
+            _days_for(info, _text(row.roster_name)), _has_ot(row),
+        ):
             st.rerun(scope="fragment")
         saved_memo = _text(row.get("ot_text"))
         suggested = _text(row.get("ot_suggest"))

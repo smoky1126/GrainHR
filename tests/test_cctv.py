@@ -110,6 +110,9 @@ def test_cctv_minutes_replace_the_punch_lateness():
     days, pending, worst = late_charges("1/11 89分鐘", "1/11 89分鐘", marks)
     if days or pending or worst:
         raise SystemExit((days, pending, worst))
+    days, pending, worst = late_charges("1/11 89分鐘、3/11 20分鐘", "", {"1/11": CCTV_COVER})
+    if days != [("3/11", 20)] or pending or worst != 20:
+        raise SystemExit((days, pending, worst))
 
 
 def test_the_slip_lists_each_late_day_and_early_leave():

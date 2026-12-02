@@ -9,7 +9,7 @@ INTRO = (
     "有些同事遲到或早走時故意不打卡，所以打卡時間不可信。請看 CCTV，填實際分鐘："
     "0 是準時，留空是還未看。分鐘會按月薪扣薪，並印在糧單上。"
     "CCTV 已經刪掉、無法判斷時，勾不確定：不扣薪、不印糧單，批准不再被擋住。要扣薪請自行填扣薪分鐘。"
-    "這天其實是補鐘、不是遲到或早退，勾補鐘：同樣不扣薪、不印糧單。"
+    "有加班時，每一天的遲到和早退都可以勾補鐘：不扣薪、不印糧單。沒有加班就不能補鐘。"
 )
 # (row field with flagged days, adjustment field, box heading, what the minutes mean)
 KINDS = (
@@ -49,7 +49,7 @@ def day_facts(days):
     return found
 
 
-def editor(booked, row, prefix, readonly, days=None):
+def editor(booked, row, prefix, readonly, days=None, has_ot=False):
     """One minute box per flagged day. Returns True after a save."""
     from payroll.pay.payroll import CCTV_COVER, CCTV_UNSURE, cctv_days, cctv_text, parse_cctv
 
@@ -97,9 +97,11 @@ def editor(booked, row, prefix, readonly, days=None):
                 values[(field, label, "unsure")] = row_box[1].checkbox(
                     "不確定", value=unsure, key=f"cctv-unsure-{prefix}-{field}-{label}",
                 )
-                values[(field, label, "cover")] = row_box[2].checkbox(
-                    "補鐘", value=covered, key=f"cctv-cover-{prefix}-{field}-{label}",
-                )
+                if has_ot or covered:
+                    values[(field, label, "cover")] = row_box[2].checkbox(
+                        "補鐘", value=covered, disabled=not has_ot,
+                        key=f"cctv-cover-{prefix}-{field}-{label}",
+                    )
         saved = st.form_submit_button("儲存 CCTV 核對")
     if not saved:
         return False

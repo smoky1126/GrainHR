@@ -435,6 +435,8 @@ def late_charges(late_text, flagged_text, marks):
     pending = []
     worst = 0
     for label, minutes in parts:
+        if marks.get(label) == CCTV_COVER:
+            continue
         if label in flagged:
             if label not in marks:
                 pending.append(label)
@@ -1068,9 +1070,10 @@ def price_person(
         )
         seen_early = {label for label, _minutes in early_days}
         for label, minutes in _minute_parts(detected.get("early_text")):
-            if label not in seen_early:
-                early_days.append((label, minutes))
-                seen_early.add(label)
+            if out_marks.get(label) == CCTV_COVER or label in seen_early:
+                continue
+            early_days.append((label, minutes))
+            seen_early.add(label)
     late_buffer = noted_minutes(late_days)
     early_buffer = noted_minutes(early_days)
     late_days = payable_late(late_days)
