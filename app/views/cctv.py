@@ -136,33 +136,74 @@ def month_alert(draft):
     )
 
 
-def _flagged(frame, column):
-    if column not in frame.columns:
-        return frame.iloc[0:0]
-    return frame[pd.to_numeric(frame[column], errors="coerce").fillna(0) > 0]
+def _age(label, today):
+    from datetime import date
+
+    try:
+        day, month = (int(part) for part in label[:5].split("/")[:2])
+        return (today - date(today.year, month, day)).days
+    except ValueError:
+        return 0
 
 
-def today_alert(frame):
-    """The day board: a clock-in an hour late or missing, and, for a finished day, a missing clock-out."""
-    if frame is None or not len(frame):
+def _first_label(text):
+    import re
+
+    match = re.match(r"(\d{1,2}/\d{1,2})", text)
+    return match.group(1) if match else ""
+
+
+def home_panel():
+    """This calendar month's unchecked punches, oldest first, with the boxes to answer them.
+
+    CCTV footage is overwritten after a while, so these are checked from the
+    first page as they come in, not at month end.
+    """
+    from datetime import date
+
+    from app.access import books as visible_books
+    from payroll.core.config import book_info, parse_month
+    from payroll.core.history import is_issued
+    from payroll.ingest.store import get_frame
+
+    today = date.today()
+    key = f"{today.year}-{today.month:02d}"
+    if is_issued(key):
         return
-    lines = []
-    for _, row in _flagged(frame, "CCTV").iterrows():
-        late = pd.to_numeric(row.get("Late"), errors="coerce")
-        what = f"遲 {int(late)} 分鐘" if late == late and late else "沒有上班卡"
-        lines.append(
-            f"{_text(row.get('Name'))}：更表 {_clock(row.get('Roster cell'))}，"
-            f"上班卡 {_clock(row.get('DAKA in'))}（{what}）"
-        )
-    for _, row in _flagged(frame, "CCTV out").iterrows():
-        lines.append(
-            f"{_text(row.get('Name'))}：更表 {_clock(row.get('Roster cell'))}，"
-            f"最後下班卡 {_clock(row.get('DAKA out'))}（沒有正式下班卡）"
-        )
-    if not lines:
+    try:
+        info = parse_month(key)
+    except (OSError, SystemExit):
         return
+    waiting = []
+    for book in visible_books():
+        if book == "admin":
+            continue
+        draft = get_frame("draft", key, book)
+        if draft is None or "cctv_pending" not in draft.columns:
+            continue
+        rows = draft[draft["cctv_pending"].map(_text).ne("")]
+        if "pay_this" in rows.columns:
+            rows = rows[rows["pay_this"].astype(bool)]
+        for _, row in rows.iterrows():
+            labels = [part for part in _text(row.get("cctv_pending")).split("、") if part]
+            oldest = max((_age(_first_label(label), today) for label in labels), default=0)
+            waiting.append((oldest, book, row, labels))
+    if not waiting:
+        return
+    waiting.sort(key=lambda item: -item[0])
+    count = sum(len(labels) for _oldest, _book, _row, labels in waiting)
     st.warning(
-        "請看 CCTV 核對上下班時間。這些同事可能遲到或早走但沒有打卡。"
-        "如屬實，到「審核」的「CCTV 核對」填分鐘，出糧時會扣。\n\n"
-        + "\n".join(f"- {line}" for line in lines)
+        f"本月有 {len(waiting)} 人共 {count} 次打卡可疑，要看 CCTV。最舊的已經 {waiting[0][0]} 日。"
+        "CCTV 錄影會被覆蓋，請盡快核對，填實際遲到或早走分鐘。"
     )
+    days = get_frame("days", key)
+    for oldest, book, row, labels in waiting:
+        name = _text(row.get("slip_name"))
+        staff_id = _text(row.get("staff_id"))
+        with st.expander(f"{name} · {'、'.join(labels)} · {oldest} 日前"):
+            roster_name = _text(row.get("roster_name"))
+            own = None
+            if days is not None and roster_name and "Name" in days.columns:
+                own = days[days["Name"].astype(str) == roster_name]
+            if editor(book_info(info, book), row, f"home-{book}-{staff_id}", False, own):
+                st.rerun()

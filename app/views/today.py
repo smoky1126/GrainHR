@@ -407,6 +407,8 @@ def render():
     _freshness(updated, exported)
     from app.freshness import caption
     caption()
+    from app.views.cctv import home_panel
+    home_panel()
     st.caption("在 DAKA 刪除員工後，之後的打卡會停止。已經入到 GrainHR 的打卡會保留，用來計最後一個月的糧。")
     _month_progress()
     with st.container(horizontal=True, vertical_alignment="bottom"):
@@ -429,8 +431,6 @@ def render():
     if notice:
         st.warning(notice)
     frame, missing = _load_board(picked)
-    from app.views.cctv import today_alert
-    today_alert(frame)
     query = st.text_input("搜尋姓名", key="today-query").strip()
     if query and len(frame):
         frame = frame[frame["Name"].astype(str).str.contains(query, regex=False)]
