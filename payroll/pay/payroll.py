@@ -365,18 +365,25 @@ def charge_worked(late_rule, absence, text, late_days, early_days, late_worst):
     return late_days, early_days, late_worst
 
 
+CCTV_UNSURE = -1
+
+
 def parse_cctv(text):
-    """`2/11:15、5/11:0` into {label: minutes late seen on CCTV}. 0 means on time."""
+    """`2/11:15、5/11:0、7/11:?` into {label: minutes}. 0 is on time. -1 is not sure."""
     found = {}
     for part in re.split(r"[、,;；\n]", _text(text)):
-        match = re.fullmatch(r"\s*(\d{1,2}/\d{1,2})\s*[:：]\s*(\d+)\s*", part)
+        match = re.fullmatch(r"\s*(\d{1,2}/\d{1,2})\s*[:：]\s*(\?|\d+)\s*", part)
         if match:
-            found[match.group(1)] = int(match.group(2))
+            found[match.group(1)] = CCTV_UNSURE if match.group(2) == "?" else int(match.group(2))
     return found
 
 
 def cctv_text(marks):
-    return "、".join(f"{label}:{int(minutes)}" for label, minutes in marks.items())
+    parts = []
+    for label, minutes in marks.items():
+        shown = "?" if int(minutes) == CCTV_UNSURE else str(int(minutes))
+        parts.append(f"{label}:{shown}")
+    return "、".join(parts)
 
 
 def cctv_days(text):
@@ -411,6 +418,8 @@ def late_charges(late_text, flagged_text, marks):
                 pending.append(label)
                 worst = max(worst, minutes)
                 continue
+            if marks[label] == CCTV_UNSURE:
+                continue
             minutes = marks[label]
         worst = max(worst, minutes)
         if minutes > 0:
@@ -421,6 +430,8 @@ def late_charges(late_text, flagged_text, marks):
             continue
         if label not in marks:
             pending.append(label)
+            continue
+        if marks[label] == CCTV_UNSURE:
             continue
         worst = max(worst, marks[label])
         if marks[label] > 0:
@@ -436,6 +447,8 @@ def early_charges(flagged_text, marks):
     for label, _shown in cctv_days(flagged_text):
         if label not in marks:
             pending.append(label)
+        elif marks[label] == CCTV_UNSURE:
+            continue
         elif marks[label] > 0:
             days.append((label, marks[label]))
     return days, pending
@@ -1220,13 +1233,21 @@ def price_person(
                 )
             checked = [
                 f"{label} 遲到 {cctv_marks[label]} 分鐘" if cctv_marks[label] else f"{label} 準時上班"
-                for label in flagged if label in cctv_marks
+                for label in flagged
+                if label in cctv_marks and cctv_marks[label] != CCTV_UNSURE
             ] + [
                 f"{label} 早走 {out_marks[label]} 分鐘" if out_marks[label] else f"{label} 準時下班"
-                for label in flagged_out if label in out_marks
+                for label in flagged_out
+                if label in out_marks and out_marks[label] != CCTV_UNSURE
             ]
+            unsure = (
+                [f"{label}上班" for label in flagged if cctv_marks.get(label) == CCTV_UNSURE]
+                + [f"{label}下班" for label in flagged_out if out_marks.get(label) == CCTV_UNSURE]
+            )
             if checked:
                 flags.append("CCTV 已核對：" + "、".join(checked))
+            if unsure:
+                flags.append("CCTV 不確定，不印糧單：" + "、".join(unsure))
             ask = bool(late_found) and _num(detected.get("ot_hours")) > 0
         else:
             ask = clock["forgot"] or clock["can_cover"]

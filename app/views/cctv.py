@@ -8,6 +8,7 @@ from app.context import _text
 INTRO = (
     "有些同事遲到或早走時故意不打卡，所以打卡時間不可信。請看 CCTV，填實際分鐘："
     "0 是準時，留空是還未看。分鐘會按月薪扣薪，並印在糧單上。"
+    "CCTV 已經刪掉、無法判斷時，勾不確定：不扣薪、不印糧單，批准不再被擋住。要扣薪請自行填扣薪分鐘。"
 )
 # (row field with flagged days, adjustment field, box heading, what the minutes mean)
 KINDS = (
@@ -49,7 +50,7 @@ def day_facts(days):
 
 def editor(booked, row, prefix, readonly, days=None):
     """One minute box per flagged day. Returns True after a save."""
-    from payroll.pay.payroll import cctv_days, cctv_text, parse_cctv
+    from payroll.pay.payroll import CCTV_UNSURE, cctv_days, cctv_text, parse_cctv
 
     groups = [
         (kind, cctv_days(row.get(kind[0])), parse_cctv(row.get(kind[1])))
@@ -66,7 +67,14 @@ def editor(booked, row, prefix, readonly, days=None):
         for (_flag, _field, part, word, _hint), flagged, stored in groups:
             for label, shown in flagged:
                 minutes = stored.get(label)
-                answer = "未看" if minutes is None else (f"準時{part}" if minutes == 0 else f"{word} {minutes} 分鐘")
+                if minutes is None:
+                    answer = "未看"
+                elif minutes == CCTV_UNSURE:
+                    answer = "不確定，不印糧單"
+                elif minutes == 0:
+                    answer = f"準時{part}"
+                else:
+                    answer = f"{word} {minutes} 分鐘"
                 st.caption(f"{label} {part}：{facts.get(label) or shown} → {answer}")
         return False
     values = {}
@@ -74,10 +82,16 @@ def editor(booked, row, prefix, readonly, days=None):
         for (_flag, field, part, word, hint), flagged, stored in groups:
             st.caption(hint)
             for label, shown in flagged:
-                values[(field, label)] = st.number_input(
+                saved_minutes = stored.get(label)
+                unsure = saved_minutes == CCTV_UNSURE
+                row_box = st.columns([4, 1])
+                values[(field, label)] = row_box[0].number_input(
                     f"{label} {part}（{word}分鐘）　{facts.get(label) or shown}",
-                    min_value=0, step=1, value=stored.get(label), placeholder="未看",
+                    min_value=0, step=1, value=None if unsure else saved_minutes, placeholder="未看",
                     key=f"cctv-{prefix}-{field}-{label}",
+                )
+                values[(field, label, "unsure")] = row_box[1].checkbox(
+                    "不確定", value=unsure, key=f"cctv-unsure-{prefix}-{field}-{label}",
                 )
         saved = st.form_submit_button("儲存 CCTV 核對")
     if not saved:
@@ -85,10 +99,13 @@ def editor(booked, row, prefix, readonly, days=None):
     changes = {}
     for (_flag, field, _part, _word, _hint), _flagged, stored in groups:
         merged = dict(stored)
-        for (key, label), value in values.items():
-            if key != field:
+        for key, value in values.items():
+            if len(key) != 2 or key[0] != field:
                 continue
-            if value is None:
+            label = key[1]
+            if values.get((field, label, "unsure")):
+                merged[label] = CCTV_UNSURE
+            elif value is None:
                 merged.pop(label, None)
             else:
                 merged[label] = int(value)
