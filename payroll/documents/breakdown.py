@@ -78,11 +78,20 @@ def day_marks(row, month=None):
         days.setdefault(label, []).append(what)
     for label, minutes in _day_minutes(_text(row, "late_deduct_text"), month).items():
         days.setdefault(label, []).append(f"遲到{minutes}分鐘")
+    for label, minutes in _day_minutes(_text(row, "late_buffer_text"), month).items():
+        if not any(part.startswith("遲到") for part in days.get(label, [])):
+            days.setdefault(label, []).append(f"遲到{minutes}分鐘")
     for label, minutes in _day_minutes(_text(row, "early_deduct_text"), month).items():
         days.setdefault(label, []).append(f"早退{minutes}分鐘")
     if _text(row, "book") != "admin" and not _number(row, "salary_deduct_minutes"):
+        from payroll.core.money import PAY_LATE_BUFFER
         for label, minutes in _day_minutes(_text(row, "early_text"), month).items():
-            days.setdefault(label, []).append(f"早退{minutes}分鐘（扣加班）")
+            if any(part.startswith("早退") for part in days.get(label, [])):
+                continue
+            if int(minutes) <= PAY_LATE_BUFFER:
+                days.setdefault(label, []).append(f"早退{minutes}分鐘")
+            else:
+                days.setdefault(label, []).append(f"早退{minutes}分鐘（扣加班）")
     if _text(row, "hours_only").upper() == "Y":
         for part in re.split(r"[、,，;；]", dates_in_month(_text(row, "worked_hours"), month) if month else _text(row, "worked_hours")):
             match = re.match(r"\s*(\d{1,2}/\d{1,2})\s+(\S+)", part.strip())

@@ -104,11 +104,30 @@ def test_the_form_saves_normal_minutes_or_leave_and_skips_a_blank_day():
         raise SystemExit(blank.session_state["saved"])
 
 
-def test_one_or_two_minutes_late_is_not_deducted():
+def test_one_or_two_minutes_are_listed_but_not_deducted():
+    from payroll.documents.breakdown import day_marks
     from payroll.pay.payroll import payable_late
     kept = payable_late([("2/11", 1), ("3/11", 2), ("4/11", 3), ("5/11", 15)])
     if kept != [("4/11", 3), ("5/11", 15)]:
         raise SystemExit(kept)
+    row = pd.Series({
+        "book": "bg",
+        "missing_text": "",
+        "late_deduct_text": "4/11 15分鐘",
+        "late_buffer_text": "2/11 2分鐘",
+        "early_deduct_text": "",
+        "early_text": "3/11 2分鐘、9/11 29分鐘",
+        "salary_deduct_minutes": 0,
+        "hours_only": "",
+        "worked_hours": "",
+    })
+    marks = day_marks(row, 11)
+    if marks != ["2/11 遲到2分鐘", "3/11 早退2分鐘", "4/11 遲到15分鐘", "9/11 早退29分鐘（扣加班）"]:
+        raise SystemExit(marks)
+
+
+def test_one_or_two_minutes_late_is_not_deducted():
+    test_one_or_two_minutes_are_listed_but_not_deducted()
 
 
 def main():

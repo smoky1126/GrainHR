@@ -720,6 +720,7 @@ def _blank_row(name, shops, problem, roster_name=""):
         "absent_text": "",
         "late_deduct_mins": 0,
         "late_deduct_text": "",
+        "late_buffer_text": "",
         "early_deduct_mins": 0,
         "early_deduct_text": "",
         "cctv_dates": "",
@@ -949,6 +950,10 @@ def price_person(
         late_days, early_days, late_worst = charge_worked(
             True, absence, adj.get("worked_time"), late_days, early_days, late_worst,
         )
+    from payroll.core.money import PAY_LATE_BUFFER
+    late_buffer = [
+        (label, minutes) for label, minutes in late_days if 0 < int(minutes) <= PAY_LATE_BUFFER
+    ]
     late_days = payable_late(late_days)
     late_found = sum(minutes for _label, minutes in late_days)
     late_charged = 0 if time_choice == "cover" else late_found
@@ -1208,6 +1213,9 @@ def price_person(
         "late_deduct_mins": 0 if left else charged_minutes,
         "late_deduct_text": "" if salary_deduct_minutes or not late_charged else "、".join(
             f"{label} {minutes}分鐘" for label, minutes in late_days
+        ),
+        "late_buffer_text": "" if left else "、".join(
+            f"{label} {int(minutes)}分鐘" for label, minutes in late_buffer
         ),
         "early_deduct_mins": 0 if salary_deduct_minutes else early_charged,
         "early_deduct_text": "" if salary_deduct_minutes or not early_charged else "、".join(
