@@ -153,28 +153,18 @@ def _first_label(text):
     return match.group(1) if match else ""
 
 
-# CCTV checking started with this month; older months were settled without it.
-FIRST_MONTH = "2026-11"
-
-
 def _open_months(today):
     from payroll.core.history import is_issued
 
-    year, month = (int(part) for part in FIRST_MONTH.split("-"))
-    keys = []
-    while (year, month) <= (today.year, today.month):
-        key = f"{year}-{month:02d}"
-        if not is_issued(key):
-            keys.append(key)
-        year, month = (year + 1, 1) if month == 12 else (year, month + 1)
-    return keys
+    key = f"{today.year}-{today.month:02d}"
+    return [] if is_issued(key) else [key]
 
 
 def home_panel():
-    """Unchecked punches of every unissued month, oldest first, with the boxes to answer them.
+    """This calendar month's unchecked punches, oldest first, with the boxes to answer them.
 
-    CCTV footage is overwritten after a while, so these are checked from the
-    first page as they come in, not at month end.
+    CCTV footage is overwritten after a while, so these are checked daily from
+    the first page. Earlier months are finished from 審核.
     """
     from datetime import date
 
@@ -204,14 +194,14 @@ def home_panel():
                 oldest = max((_age(_first_label(label), today, year) for label in labels), default=0)
                 waiting.append((oldest, key, info, book, row, labels))
     with st.container(border=True):
-        st.markdown("**CCTV 核對**")
+        st.markdown(f"**CCTV 核對** · {today.month}月")
         if not waiting:
-            st.success("沒有要看 CCTV 的打卡。")
+            st.success("本月沒有要看 CCTV 的打卡。")
             return
         waiting.sort(key=lambda item: -item[0])
         count = sum(len(item[5]) for item in waiting)
         st.warning(
-            f"{len(waiting)} 人共 {count} 次打卡可疑（沒有打卡，或打卡時間不合理），要看 CCTV。"
+            f"本月有 {len(waiting)} 人共 {count} 次打卡可疑（沒有打卡，或打卡時間不合理），要看 CCTV。"
             f"最舊的已經 {waiting[0][0]} 日。CCTV 錄影會被覆蓋，請盡快核對，填實際遲到或早走分鐘。"
         )
         frames = {}
