@@ -135,6 +135,8 @@ LATE_DEDUCT_MINUTES = 15
 OFFICE_HALF_DAY_MINUTES = 240
 BONUS_MONTHS = (3, 6, 9, 12)
 LATE_GRACE_MINUTES = 5
+# One or two minutes late is not taken off the salary. A longer lateness is charged in full.
+PAY_LATE_BUFFER = 2
 # A first clock-in this late is usually the punch after lunch. HR checks CCTV for the real arrival.
 CCTV_LATE_MINUTES = 60
 

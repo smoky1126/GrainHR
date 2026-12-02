@@ -104,9 +104,17 @@ def test_the_form_saves_normal_minutes_or_leave_and_skips_a_blank_day():
         raise SystemExit(blank.session_state["saved"])
 
 
+def test_one_or_two_minutes_late_is_not_deducted():
+    from payroll.pay.payroll import payable_late
+    kept = payable_late([("2/11", 1), ("3/11", 2), ("4/11", 3), ("5/11", 15)])
+    if kept != [("4/11", 3), ("5/11", 15)]:
+        raise SystemExit(kept)
+
+
 def main():
     test_minutes_are_charged_and_a_normal_day_is_not()
     test_a_partial_save_keeps_earlier_days()
+    test_one_or_two_minutes_late_is_not_deducted()
     test_the_form_saves_normal_minutes_or_leave_and_skips_a_blank_day()
     print("worked time ok")
     return 0

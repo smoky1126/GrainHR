@@ -235,6 +235,12 @@ def update_worked_time(text, updates):
     return "、".join(f"{label}:{body}" for label, body in marks.items())
 
 
+def payable_late(days):
+    """Salary is not deducted for a day that is only one or two minutes late."""
+    from payroll.core.money import PAY_LATE_BUFFER
+    return [(label, minutes) for label, minutes in days if int(minutes) > PAY_LATE_BUFFER]
+
+
 def worked_charges(absence, text):
     """Minutes typed for a no-punch day that counts as worked. Unpaid and sick days add nothing."""
     late = {}
@@ -943,6 +949,7 @@ def price_person(
         late_days, early_days, late_worst = charge_worked(
             True, absence, adj.get("worked_time"), late_days, early_days, late_worst,
         )
+    late_days = payable_late(late_days)
     late_found = sum(minutes for _label, minutes in late_days)
     late_charged = 0 if time_choice == "cover" else late_found
     early_charged = sum(minutes for _label, minutes in early_days)
