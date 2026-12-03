@@ -12,7 +12,8 @@ foreach ($name in @("PAYROLL_HOME", "PAYROLL_STAFF", "PAYROLL_SOURCE", "PAYROLL_
     Remove-Item "Env:$name" -ErrorAction SilentlyContinue
 }
 $env:GRAINHR_NO_INGEST = "1"
-$env:GRAINHR_DATA = Join-Path $root "_tmp\test-grainhr.db"
+$dataDir = Join-Path $root "_tmp\test-data"
+New-Item -ItemType Directory -Force $dataDir | Out-Null
 # A company.toml beside the code supplies labels. PAYROLL_HOME stays empty so tests write under _tmp.
 if (-not $env:PAYROLL_COMPANY) {
     $company = Join-Path $root "company.toml"
@@ -27,6 +28,9 @@ foreach ($test in (Get-ChildItem "$root\tests\test_*.py" | Sort-Object Name)) {
         continue
     }
     Write-Output "RUN $($test.Name)"
+    # Each file starts from an empty database; rows left by another file change the results.
+    $env:GRAINHR_DATA = Join-Path $dataDir ($test.BaseName + ".db")
+    Get-ChildItem $dataDir -Filter ($test.BaseName + ".db*") | Remove-Item -Force -ErrorAction SilentlyContinue
     & $py $test.FullName
     if ($LASTEXITCODE -ne 0) {
         $failed += $test.Name

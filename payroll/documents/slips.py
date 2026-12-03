@@ -11,6 +11,7 @@ from docx import Document
 from docx.oxml import OxmlElement
 from docx.oxml.ns import qn
 from docx.table import Table
+from docx.text.paragraph import Paragraph
 from openpyxl import Workbook
 
 from payroll.core.config import home
@@ -39,6 +40,20 @@ def _put(doc, anchor, text):
     if not anchor:
         return
     set_paragraph_text(_paragraph(doc, anchor), text)
+
+
+def _write_ot_lines(doc, anchors, lines):
+    """Fill the overtime lines. Extra 補鐘 lines are added under the last one."""
+    for index, anchor in enumerate(anchors):
+        _put(doc, anchor, lines[index] if index < len(lines) else "")
+    if len(lines) <= len(anchors) or not anchors:
+        return
+    paragraph = _paragraph(doc, anchors[-1])
+    for text in lines[len(anchors):]:
+        clone = deepcopy(paragraph._p)
+        paragraph._p.addnext(clone)
+        paragraph = Paragraph(clone, paragraph._parent)
+        set_paragraph_text(paragraph, text)
 
 
 def rest_taken_blank(row):
@@ -514,16 +529,21 @@ def fill_document(info, draft):
             paragraph = _paragraph(document, anchors["period"])
             period = _text(row.get("period")) or info["period_text"]
             set_paragraph_text(paragraph, _after_colon(paragraph.text, period))
-        from payroll.pay.payroll import slip_ot_lines
+        from payroll.pay.payroll import cover_items, cover_slip_lines, parse_cctv, slip_ot_lines
         ot_lines = slip_ot_lines(row.ot_text)
+        for line in cover_slip_lines(cover_items(
+            row.get("late_text"), row.get("early_text"),
+            parse_cctv(row.get("cctv_late")), parse_cctv(row.get("cctv_early")),
+        )):
+            if line not in ot_lines:
+                ot_lines.append(line)
         if float(row.ot_pay or 0) > 0:
             amount = f"HKD${float(row.ot_pay):.2f}"
             if ot_lines:
                 ot_lines[0] = f"{ot_lines[0]} {amount}"
             else:
                 ot_lines = [f"加班 {amount}"]
-        for index, anchor in enumerate(slip["ot_anchors"]):
-            _put(document, anchor, ot_lines[index] if index < len(ot_lines) else "")
+        _write_ot_lines(document, slip["ot_anchors"], ot_lines)
         shown_mins = _charged_minutes(row)
         if shown_mins and anchors.get("absent_header"):
             paragraph = _paragraph(document, anchors["absent_header"])

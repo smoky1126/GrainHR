@@ -48,6 +48,31 @@ def test_cover_beyond_overtime_is_still_deducted():
         raise SystemExit(cover_sentence(over))
 
 
+def test_the_slip_lists_each_cover_day_under_the_overtime():
+    from payroll.pay.payroll import CCTV_COVER, _cover_ot_text, cover_items, cover_slip_lines, slip_ot_lines
+    items = cover_items(
+        "9/11 57分鐘、11/11 42分鐘",
+        "1/11 29分鐘、4/11 59分鐘、21/11 56分鐘",
+        {"9/11": CCTV_COVER, "11/11": CCTV_COVER},
+        {"1/11": CCTV_COVER, "4/11": CCTV_COVER, "21/11": CCTV_COVER},
+    )
+    lines = cover_slip_lines(items)
+    if lines != [
+        "1/11 早退 29 分鐘　補鐘",
+        "4/11 早退 59 分鐘　補鐘",
+        "9/11 遲到 57 分鐘　補鐘",
+        "11/11 遲到 42 分鐘　補鐘",
+        "21/11 早退 56 分鐘　補鐘",
+    ]:
+        raise SystemExit(lines)
+    note = _cover_ot_text("OT (Hours): 5\n10/11 : 0.5\n18/11 : 4.5", 5, 98 / 60, lines)
+    printed = slip_ot_lines(note)
+    if printed[0].startswith("加班 (小時): 5 –") is False or printed[1:3] != ["10/11 : 0.5", "18/11 : 4.5"]:
+        raise SystemExit(printed)
+    if printed[3:] != lines:
+        raise SystemExit(printed)
+
+
 def test_three_punches_are_listed_and_a_passed_day_says_forgot_on_the_slip():
     from app.views.cctv import day_facts
     from payroll.documents.breakdown import day_marks
@@ -250,6 +275,7 @@ def test_the_slip_lists_each_late_day_and_early_leave():
 
 
 def main():
+    test_the_slip_lists_each_cover_day_under_the_overtime()
     test_three_punches_are_listed_and_a_passed_day_says_forgot_on_the_slip()
     test_cover_beyond_overtime_is_still_deducted()
     test_an_unticked_early_leave_on_a_cctv_day_gets_its_own_row()

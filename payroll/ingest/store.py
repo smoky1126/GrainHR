@@ -470,6 +470,29 @@ def roster_ready(month):
     return _ready(f"roster_ready:{month}")
 
 
+def load_roster(month):
+    """Every stored roster cell for the month, or None when this month was never imported."""
+    if not roster_ready(month):
+        return None
+    db = _connect(create=False)
+    if db is None:
+        return None
+    try:
+        rows = db.execute(
+            """
+            SELECT shop, name, day, roster FROM roster_cells
+            WHERE month = ?
+            """,
+            (month,),
+        ).fetchall()
+    finally:
+        db.close()
+    return [
+        {"shop": row["shop"], "name": row["name"], "date": row["day"], "roster": row["roster"]}
+        for row in rows
+    ]
+
+
 def roster_day(month, day):
     """Cells for one date. Empty when that date has no shift. None when not imported."""
     if not roster_ready(month):

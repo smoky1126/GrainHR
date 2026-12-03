@@ -25,13 +25,16 @@ def offer(month_key):
 
     caption()
     label = _month_label(month_key)
+    from payroll.ingest.worker import roster_waiting
+    if roster_waiting(month_key):
+        st.warning("有新的更表檔案，尚未讀入。")
     if st.button("立即更新", key="ingest-now", help=f"重新讀取{label}的更表和打卡。"):
         from payroll.ingest.store import Busy
-        from payroll.ingest.worker import run_once
+        from payroll.ingest.worker import run_attached
 
         try:
             with st.spinner(f"正在更新{label}的更表和出勤"):
-                run_once(months=[month_key], force=True, excel=False, wait=False)
+                run_attached(months=[month_key], force=True, excel=False)
         except Busy:
             st.warning("上一個更新還未結束，所以這次沒有開始。稍後再按一次。")
         except Exception as error:

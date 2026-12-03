@@ -5,6 +5,7 @@ already keeping the database fresh.
 """
 
 import os
+import sys
 import time
 import traceback
 from datetime import date, datetime, timedelta
@@ -39,28 +40,180 @@ def _covered(month):
     return _recent(store.meta_get(f"checked:{month}"), 180)
 
 
+# A Drive read that is still holding the update after this long is stuck.
+STUCK_SECONDS = 600
+
+
+def roster_is_newer(newest_ns, saved_ns):
+    """True when a roster file is newer than the one this month was built from."""
+    try:
+        newest = int(newest_ns or 0)
+        saved = int(saved_ns or 0)
+    except (TypeError, ValueError):
+        return False
+    return newest > saved
+
+
+def _newest_roster_ns(month_key):
+    """Save time, in nanoseconds, of the newest roster Excel for one month."""
+    from payroll.attendance.today import roster_files
+    from payroll.core.config import parse_month
+
+    info = parse_month(month_key)
+    try:
+        _info, found, _missing = roster_files(date(info["year"], info["month"], 1))
+    except (Exception, SystemExit):
+        return 0
+    newest = 0
+    for _shop, path, _sheet in found:
+        stamp = store.file_stamp(path)
+        if stamp:
+            newest = max(newest, int(stamp[0]))
+    return newest
+
+
+def roster_waiting(month_key):
+    """A roster file has landed since the last finished rebuild of this month."""
+    if not month_key:
+        return False
+    return roster_is_newer(_newest_roster_ns(month_key), store.meta_get(f"roster_built:{month_key}"))
+
+
+def _pid_alive(pid):
+    if pid <= 0 or pid == os.getpid():
+        return False
+    if os.name == "nt":
+        import ctypes
+        handle = ctypes.windll.kernel32.OpenProcess(0x1000, False, pid)
+        if not handle:
+            return False
+        ctypes.windll.kernel32.CloseHandle(handle)
+        return True
+    try:
+        os.kill(pid, 0)
+    except OSError:
+        return False
+    return True
+
+
+def _command_line(pid):
+    if os.name == "nt":
+        try:
+            return subprocess_command(pid)
+        except (OSError, subprocess_error()):
+            return ""
+    try:
+        return open(f"/proc/{pid}/cmdline", "rb").read().replace(b"\x00", b" ").decode("utf-8", "replace")
+    except OSError:
+        return ""
+
+
+def subprocess_error():
+    import subprocess
+    return subprocess.SubprocessError
+
+
+def subprocess_command(pid):
+    import subprocess
+    return subprocess.check_output(
+        ["powershell", "-NoProfile", "-Command",
+         f"(Get-CimInstance Win32_Process -Filter \"ProcessId={int(pid)}\").CommandLine"],
+        text=True, timeout=15, stderr=subprocess.DEVNULL,
+    )
+
+
+def release_stuck_update():
+    """Stop an ingest process that has held the update for more than ten minutes.
+
+    The page process is never stopped. Only a payroll.ingest process is.
+    """
+    raw = (store.meta_get("ingest_pid") or "").strip()
+    if not raw.isdigit():
+        return False
+    pid = int(raw)
+    age = _age_seconds(store.meta_get("worker_at"))
+    if age is None or age < STUCK_SECONDS or not _pid_alive(pid):
+        return False
+    command = _command_line(pid)
+    if "payroll.ingest" not in command:
+        return False
+    import signal
+    try:
+        os.kill(pid, signal.SIGTERM)
+    except OSError:
+        return False
+    store.meta_set("last_error", "上一個更新超過十分鐘，已停下。")
+    return True
+
+
+def _age_seconds(text):
+    if not text:
+        return None
+    try:
+        when = datetime.strptime(text, "%Y-%m-%d %H:%M:%S")
+    except ValueError:
+        return None
+    return (datetime.now() - when).total_seconds()
+
+
+def _up_to_date(month):
+    if month and roster_waiting(month):
+        return False
+    fresh = _recent(store.meta_get("worker_at"), 180)
+    return fresh and (not month or _covered(month))
+
+
 def ensure(month=None):
-    """One pass when the timer is quiet, or when this month has never been checked.
+    """One pass when the timer is quiet, or when a newer roster file is waiting.
 
     The website timer keeps worker_at fresh, so a page does not wait. A PC
     without the timer does the pass itself, then reads the database.
     """
     if os.environ.get("PAYROLL_DEMO") == "1" or os.environ.get("GRAINHR_NO_INGEST") == "1":
         return
-    fresh = _recent(store.meta_get("worker_at"), 180)
-    if fresh and (not month or _covered(month)):
+    if _up_to_date(month):
         return
     months = [month] if month else None
     try:
-        with store.exclusive(block=False):
-            fresh = _recent(store.meta_get("worker_at"), 180)
-            if fresh and (not month or _covered(month)):
-                return
-            run_once(months=months, locked=True)
-    except store.Busy:
+        run_attached(months=months, force=bool(month and roster_waiting(month)), excel=True)
+    except (RuntimeError, OSError, SystemExit, store.Busy):
         return
-    except (RuntimeError, OSError, SystemExit):
-        return
+
+
+def run_attached(months=None, force=False, excel=True, timeout=STUCK_SECONDS):
+    """Run the update in its own process so a cancelled page does not keep the lock.
+
+    A previous ingest that is still running after ten minutes is stopped first.
+    """
+    import subprocess
+    release_stuck_update()
+    env = os.environ.copy()
+    env["GRAINHR_INGEST_CHILD"] = "1"
+    env["GRAINHR_MONTHS"] = ",".join(months or [])
+    env["GRAINHR_FORCE"] = "1" if force else "0"
+    env["GRAINHR_EXCEL"] = "0" if excel is False else "1"
+    flags = {}
+    if os.name == "nt":
+        flags["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    try:
+        proc = subprocess.Popen(
+            [sys.executable, "-m", "payroll.ingest.worker"], env=env, **flags,
+        )
+    except OSError:
+        return run_once(months=months, force=force, excel=excel, wait=False)
+    store.meta_set("ingest_pid", str(proc.pid))
+    try:
+        code = proc.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait(timeout=30)
+        store.meta_set("last_error", "更新超過十分鐘，已停下。")
+        store.meta_set("worker_at", _now())
+        raise RuntimeError("更新超過十分鐘，已停下。請再按一次。")
+    if code != 0:
+        message = (store.meta_get("last_error") or "").strip() or "上一個更新還未結束，所以這次沒有開始。"
+        raise store.Busy(message) if code == 2 else RuntimeError(message)
+    return True
 
 
 def run_once(months=None, books=None, force=False, excel=True, locked=False, wait=True):
@@ -74,6 +227,7 @@ def run_once(months=None, books=None, force=False, excel=True, locked=False, wai
 def _run_body(months, books, force, excel):
     started = time.perf_counter()
     store.meta_set("worker_at", _now())
+    store.meta_set("ingest_pid", str(os.getpid()))
     store.meta_set("last_error", "")
     changed = False
     try:
@@ -102,6 +256,8 @@ def _run_body(months, books, force, excel):
     finished = _now()
     store.meta_set("checked_at", finished)
     store.meta_set("worker_at", finished)
+    if (store.meta_get("ingest_pid") or "").strip() == str(os.getpid()):
+        store.meta_set("ingest_pid", "")
     if changed:
         store.meta_set("updated_at", finished)
         store.bump()
@@ -203,7 +359,7 @@ def _one_month(key, books, force, excel):
         store.meta_set(f"checked:{key}", _now())
         return changed
     daka_changed = _import_daka(info, force)
-    roster_changed = _import_rosters(info, force)
+    roster_changed, changed_names = _import_rosters(info, force)
     pay_changed = _import_pay(info, force)
     leave_changed = _import_leave(info, force)
     changed = daka_changed or roster_changed or pay_changed or leave_changed
@@ -211,10 +367,12 @@ def _one_month(key, books, force, excel):
     version = app_version()
     inputs = info["daka"].exists() and info["rosters"].exists()
     new_code = inputs and store.meta_get(f"built_with:{key}") != version
-    need_attendance = force or new_code or daka_changed or roster_changed or not store.has_frame("facts", key)
+    need_attendance = new_code or daka_changed or roster_changed or not store.has_frame("facts", key)
     need_drafts = need_attendance or pay_changed or not _drafts_ready(key)
-    if need_attendance and inputs:
-        _rebuild_attendance(info, books, excel)
+    unchanged_people = changed_names == set() and not daka_changed and not new_code
+    if need_attendance and inputs and not unchanged_people:
+        only_names = None if daka_changed or new_code or changed_names is None else changed_names
+        _rebuild_attendance(info, books, excel, only_names=only_names)
         store.meta_set(f"built_with:{key}", version)
         changed = True
     elif need_drafts and store.has_frame("facts", key):
@@ -254,13 +412,48 @@ def _drafts_ready(key):
     return store.has_frame("facts", key)
 
 
+def _roster_names_changed(old_rows, new_rows):
+    """Roster names whose shift for a day was added, removed, or edited."""
+    def keyed(rows):
+        found = {}
+        for row in rows:
+            found[(row.get("name"), row.get("date"), row.get("shop"))] = row.get("roster")
+        return found
+
+    old = keyed(old_rows)
+    new = keyed(new_rows)
+    names = set()
+    for key in set(old) | set(new):
+        if old.get(key) != new.get(key) and key[0]:
+            names.add(key[0])
+    return names
+
+
+def _mirror_roster(info, shop, path):
+    """Keep the month folder copy aligned with the inbox file that was just read."""
+    from pathlib import Path
+    from payroll.core.excel_io import copy_file
+
+    source = Path(path)
+    target = info["rosters"] / shop / source.name
+    try:
+        if source.resolve() == target.resolve():
+            return
+    except OSError:
+        return
+    try:
+        copy_file(source, target)
+    except OSError:
+        return
+
+
 def _import_daka(info, force):
+    del force
     path = info["daka"]
     if not path.exists():
         return False
-    if not force and not store.file_changed(path) and store.punches_ready(info["key"]):
-        if store.punches_include_clocks(info["key"]):
-            return False
+    if not store.file_changed(path) and store.punches_ready(info["key"]) and store.punches_include_clocks(info["key"]):
+        return False
     from payroll.attendance.daka import _parse_daka
 
     with step("daka-parse"):
@@ -271,28 +464,56 @@ def _import_daka(info, force):
 
 
 def _import_rosters(info, force):
+    """Read roster workbooks that changed. Unchanged shops stay as stored.
+
+    Returns (changed, names). names is None the first time a month is read.
+    The copy script saves every shop again on each run, so a new file does not
+    mean new shifts; names holds only the people whose cells differ.
+    """
+    del force
     from datetime import date as date_cls
     from payroll.attendance.today import cells_from_book, roster_files
 
     day = date_cls(info["year"], info["month"], 1)
     _info, found, missing = roster_files(day)
-    changed = force or any(store.file_changed(path) for _shop, path, _sheet in found)
-    if not changed and store.roster_ready(info["key"]):
-        return False
-    if found and (force or changed):
-        _copy_rosters(info)
-        _info, found, missing = roster_files(day)
-    rows = []
+    ready = store.roster_ready(info["key"])
+    to_read = found if not ready else [item for item in found if store.file_changed(item[1])]
+    if not to_read:
+        return False, set()
+    old = store.load_roster(info["key"]) or []
+    new_rows = []
+    read_shops = set()
     failed = list(missing)
-    for shop, path, sheet in found:
+    for shop, path, sheet in to_read:
         try:
-            rows.extend(cells_from_book(path, sheet, shop))
-            store.mark_file(path, "roster")
+            new_rows.extend(cells_from_book(path, sheet, shop))
         except (OSError, ValueError, KeyError):
             failed.append(path.name)
+            continue
+        read_shops.add(shop)
+        store.mark_file(path, "roster")
+        _mirror_roster(info, shop, path)
+    if not read_shops:
+        _save_roster_report(info, failed)
+        return False, set()
+    if not ready:
+        rows = new_rows
+        names = None
+    else:
+        rows = [row for row in old if row.get("shop") not in read_shops] + new_rows
+        names = _roster_names_changed(
+            [row for row in old if row.get("shop") in read_shops], new_rows,
+        )
     store.save_roster(info["key"], rows)
     _save_roster_report(info, failed)
-    return True
+    newest = 0
+    for _shop, path, _sheet in found:
+        stamp = store.file_stamp(path)
+        if stamp:
+            newest = max(newest, int(stamp[0]))
+    if newest:
+        store.meta_set(f"roster_built:{info['key']}", str(newest))
+    return True, names
 
 
 def _copy_rosters(info):
@@ -375,7 +596,7 @@ def _import_leave(info, force):
     return True
 
 
-def _rebuild_attendance(info, books, excel):
+def _rebuild_attendance(info, books, excel, only_names=None):
     from payroll.attendance.attendance import run_attendance
     from payroll.core.excel_io import read_excel
     from payroll.pay.payroll import build_draft
@@ -392,7 +613,7 @@ def _rebuild_attendance(info, books, excel):
     except SystemExit as error:
         store.meta_set("last_error", str(error))
     store.put_frame("facts", info["key"], facts)
-    drafts = _store_drafts(info, facts, books)
+    drafts = _store_drafts(info, facts, books, only_names=only_names)
     days_path = info["system"] / "days.xlsx"
     if days_path.exists():
         try:
@@ -403,7 +624,7 @@ def _rebuild_attendance(info, books, excel):
         _write_excel(info, drafts)
 
 
-def _store_drafts(info, facts, books):
+def _store_drafts(info, facts, books, only_names=None):
     from payroll.core.config import book_info
     from payroll.core.labels import BOOKS
     from payroll.pay.payroll import build_draft
@@ -415,7 +636,7 @@ def _store_drafts(info, facts, books):
         if not pay_table_path(book).exists():
             continue
         with step(f"draft-{book}"):
-            drafted = build_draft(book_info(info, book), facts)
+            drafted = build_draft(book_info(info, book), facts, only_names=only_names)
         store.put_frame("draft", info["key"], drafted, book)
         drafts[book] = drafted
     return drafts
@@ -570,7 +791,19 @@ def after_edit(info, books=None, edits=None):
 
 def main():
     try:
-        run_once()
+        if os.environ.get("GRAINHR_INGEST_CHILD") == "1":
+            months = [part for part in os.environ.get("GRAINHR_MONTHS", "").split(",") if part]
+            try:
+                run_once(
+                    months=months or None,
+                    force=os.environ.get("GRAINHR_FORCE") == "1",
+                    excel=os.environ.get("GRAINHR_EXCEL", "1") != "0",
+                    wait=False,
+                )
+            except store.Busy:
+                return 2
+        else:
+            run_once()
     except Exception:
         return 1
     return 0

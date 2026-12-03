@@ -109,6 +109,76 @@ def test_frame_round_trip():
         _fail(loaded)
 
 
+def test_only_a_changed_roster_name_is_recalculated():
+    from payroll.ingest.worker import _roster_names_changed
+
+    old = [
+        {"name": "甲", "date": "2026-11-01", "shop": "JD", "roster": "11:45-15:00"},
+        {"name": "乙", "date": "2026-11-01", "shop": "JD", "roster": "09:00-18:00"},
+    ]
+    new = [
+        {"name": "甲", "date": "2026-11-01", "shop": "JD", "roster": "11:45-21:15"},
+        {"name": "乙", "date": "2026-11-01", "shop": "JD", "roster": "09:00-18:00"},
+    ]
+    if _roster_names_changed(old, new) != {"甲"}:
+        _fail(_roster_names_changed(old, new))
+
+
+def test_every_shop_saved_again_recalculates_only_the_edited_person():
+    import time
+
+    from payroll.attendance import today
+    from payroll.ingest import worker
+
+    folder = DATA / "rosters-saved-again"
+    folder.mkdir(exist_ok=True)
+    files = {shop: folder / f"{shop}.xlsx" for shop in ("JD", "TW")}
+    cells = {
+        "JD": [{"shop": "JD", "name": "甲", "date": "2026-10-01", "roster": "11:45-15:00"}],
+        "TW": [{"shop": "TW", "name": "乙", "date": "2026-10-01", "roster": "09:00-18:00"}],
+    }
+
+    saves = []
+
+    def save_all():
+        saves.append(1)
+        stamp = time.time() - 1000 + 10 * len(saves)
+        for path in files.values():
+            path.write_bytes(b"x")
+            os.utime(path, (stamp, stamp))
+
+    real = (today.roster_files, today.cells_from_book, worker._save_roster_report, worker._mirror_roster)
+    today.roster_files = lambda day: (None, [(shop, path, "s") for shop, path in files.items()], [])
+    today.cells_from_book = lambda path, sheet, shop: [dict(row) for row in cells[shop]]
+    worker._save_roster_report = lambda info, failed: None
+    worker._mirror_roster = lambda info, shop, path: None
+    info = {"key": "2026-10", "year": 2026, "month": 10}
+    try:
+        save_all()
+        first = worker._import_rosters(info, False)
+        cells["JD"][0]["roster"] = "11:45-21:15"
+        save_all()
+        edited = worker._import_rosters(info, False)
+        save_all()
+        same = worker._import_rosters(info, False)
+    finally:
+        today.roster_files, today.cells_from_book, worker._save_roster_report, worker._mirror_roster = real
+    if first != (True, None) or edited != (True, {"甲"}) or same != (True, set()):
+        _fail((first, edited, same))
+
+
+def test_a_newer_roster_file_is_waiting_and_this_process_is_not_stopped():
+    import os
+    from payroll.ingest.worker import release_stuck_update, roster_is_newer
+
+    if roster_is_newer(0, 0) or roster_is_newer(5, 5) or not roster_is_newer(6, 5):
+        _fail("roster comparison")
+    store.meta_set("ingest_pid", str(os.getpid()))
+    store.meta_set("worker_at", "2000-01-01 00:00:00")
+    if release_stuck_update():
+        _fail("the page process must not be stopped")
+
+
 def test_a_save_does_not_wait_for_a_running_update():
     import time
 
@@ -148,6 +218,9 @@ def test_a_save_does_not_wait_for_a_running_update():
 
 
 if __name__ == "__main__":
+    test_only_a_changed_roster_name_is_recalculated()
+    test_every_shop_saved_again_recalculates_only_the_edited_person()
+    test_a_newer_roster_file_is_waiting_and_this_process_is_not_stopped()
     test_roster_day_comes_from_the_database()
     test_frame_round_trip()
     test_a_save_does_not_wait_for_a_running_update()

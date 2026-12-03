@@ -546,14 +546,28 @@ def cover_sentence(result):
     )
 
 
-def _cover_ot_text(text, gross_hours, net_hours):
+def cover_slip_lines(items):
+    """One payslip line per ticked 補鐘 day, after the overtime hours."""
+    lines = []
+    for label, minutes, side in items:
+        word = "遲到" if side == "late" else "早退"
+        lines.append(f"{label} {word} {int(minutes)} 分鐘　補鐘")
+    return lines
+
+
+def _cover_ot_text(text, gross_hours, net_hours, cover_lines=(), rewrite=True):
     """Show the overtime the payslip pays after 補鐘 has spent some of it."""
-    spent = max(0.0, float(gross_hours or 0) - float(net_hours or 0))
-    first = f"OT (Hours): {_hour_text(gross_hours)} – {_hour_text(spent)} = {_hour_text(net_hours)}"
     lines = [line for line in _text(text).splitlines() if line.strip()]
-    if not lines:
-        return first
-    lines[0] = first
+    if rewrite:
+        spent = max(0.0, float(gross_hours or 0) - float(net_hours or 0))
+        first = f"OT (Hours): {_hour_text(gross_hours)} – {_hour_text(spent)} = {_hour_text(net_hours)}"
+        if not lines:
+            lines = [first]
+        else:
+            lines[0] = first
+    for line in cover_lines:
+        if line not in lines:
+            lines.append(line)
     return "\n".join(lines)
 
 
@@ -1410,8 +1424,14 @@ def price_person(
         if note and not any("勤工獎" in flag for flag in flags):
             flags.append(note)
     suggestion = "" if left or manual_case else suggest_ot(detected)
-    if suggestion and cover_result and cover_result["used"]:
-        suggestion = _cover_ot_text(suggestion, cover_result["pool"] / 60, cover_result["remaining"] / 60)
+    if suggestion and cover_result and cover_result["items"]:
+        suggestion = _cover_ot_text(
+            suggestion,
+            cover_result["pool"] / 60,
+            cover_result["remaining"] / 60,
+            cover_slip_lines(cover_result["items"]),
+            rewrite=bool(cover_result["used"]),
+        )
     final_transport = 0 if left else _num(adj.get("final_transport"))
     final_health = 0 if left else _num(adj.get("final_health"))
     if not left and leaving:
@@ -1623,18 +1643,18 @@ def reprice_ids(info, draft, staff_ids):
     return updated
 
 
-def build_draft(info, facts=None, write=True):
+def build_draft(info, facts=None, write=True, only_names=None):
     del write
     book = info.get("book", "bg")
     token = (book, int(info["year"]), int(info["month"]))
     _BUILDING.add(token)
     try:
-        return _build_draft(info, facts, book)
+        return _build_draft(info, facts, book, only_names)
     finally:
         _BUILDING.discard(token)
 
 
-def _build_draft(info, facts, book):
+def _build_draft(info, facts, book, only_names=None):
     staff = load_staff()
     pay_table = ensure_pay_table(staff, book=book)
     ensure_adjustments(info, pay_table)
@@ -1676,8 +1696,25 @@ def _build_draft(info, facts, book):
     early_ids, early_numbers = early_keys(info)
     rows = []
     matched_names = set()
+    kept = {}
+    if only_names is not None:
+        from payroll.ingest.store import get_frame
+        existing = get_frame("draft", info["key"], book)
+        if existing is not None and "staff_id" in getattr(existing, "columns", []):
+            for _, old in existing.iterrows():
+                staff_id = _text(old.get("staff_id"))
+                if staff_id:
+                    kept[staff_id] = old
 
     for _, person in pay_table.iterrows():
+        roster_name = _text(person.roster_name)
+        staff_id = _text(person.staff_id)
+        old = kept.get(staff_id)
+        if only_names is not None and roster_name not in only_names and old is not None:
+            rows.append(old.to_dict())
+            if roster_name:
+                matched_names.add(roster_name)
+            continue
         row, roster_name = price_person(
             info, book, person, by_number, opening, line_by_id, summaries,
             days, duplicate_ids, early_ids, early_numbers, outside_monthly,

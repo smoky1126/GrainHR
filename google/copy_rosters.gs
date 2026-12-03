@@ -100,7 +100,9 @@ function copyOne(root, copyRoot, folderPath, fileName, shop) {
   if (unchanged(source, shopFolder, downloadName)) {
     return "完成 " + shop + " " + fileName + " 未有更改";
   }
-  writeCopy(shopFolder, downloadName, asXlsx(source, downloadName));
+  if (!writeCopy(shopFolder, downloadName, asXlsx(source, downloadName))) {
+    return "完成 " + shop + " " + fileName + " 內容相同，未有更改";
+  }
   return "完成 " + shop + " " + fileName + " 已重新匯出";
 }
 
@@ -137,12 +139,26 @@ function asXlsx(file, downloadName) {
   return response.getBlob().setName(downloadName);
 }
 
+// Returns false when the copy already holds the same bytes, so GrainHR does not
+// see a new file for a sheet nobody edited.
 function writeCopy(folder, downloadName, blob) {
   var files = folder.getFilesByName(downloadName);
+  var existing = [];
   while (files.hasNext()) {
-    files.next().setTrashed(true);
+    existing.push(files.next());
   }
+  if (existing.length === 1 && digest(existing[0].getBlob()) === digest(blob)) {
+    return false;
+  }
+  existing.forEach(function (file) {
+    file.setTrashed(true);
+  });
   folder.createFile(blob);
+  return true;
+}
+
+function digest(blob) {
+  return Utilities.base64Encode(Utilities.computeDigest(Utilities.DigestAlgorithm.MD5, blob.getBytes()));
 }
 
 function hrCopyRoot(config) {
