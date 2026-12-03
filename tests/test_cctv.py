@@ -25,6 +25,17 @@ def _punches(times):
     return punches
 
 
+def test_an_unticked_early_leave_on_a_cctv_day_gets_its_own_row():
+    from payroll.pay.payroll import CCTV_COVER
+    from app.views.cctv import companion_early_rows
+    rows = companion_early_rows("2/11 58分鐘、21/11 56分鐘", "2/11 上班缺卡", "", {})
+    if rows != [("2/11", "58分鐘")]:
+        raise SystemExit(rows)
+    covered = companion_early_rows("2/11 58分鐘", "2/11 上班缺卡", "", {"2/11": CCTV_COVER})
+    if covered:
+        raise SystemExit(covered)
+
+
 def test_real_punches_follow_clock_in_and_clock_out():
     from app.views.cctv import real_gaps
     days = pd.DataFrame([
@@ -194,6 +205,7 @@ def test_the_slip_lists_each_late_day_and_early_leave():
 
 
 def main():
+    test_an_unticked_early_leave_on_a_cctv_day_gets_its_own_row()
     test_real_punches_follow_clock_in_and_clock_out()
     test_after_lunch_clock_in_and_no_clock_in_are_flagged()
     test_a_missing_or_lunch_clock_out_is_flagged()

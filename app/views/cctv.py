@@ -10,7 +10,7 @@ INTRO = (
     "0 是準時，留空是還未看。分鐘會按月薪扣薪，並印在糧單上。"
     "CCTV 已經刪掉、無法判斷時，勾不確定：不扣薪、不印糧單，批准不再被擋住。要扣薪請自行填扣薪分鐘。"
     "有加班時，每一天的遲到和早退都可以勾補鐘：不扣薪、不印糧單。沒有加班就不能補鐘。"
-    "打卡時間就是實際上下班，勾照打卡：遲到按上班卡和更表開始計，早退按下班卡和更表結束計，並印在糧單上。"
+    "照打卡只確認這一格：上班格用上班卡計遲到，下班格用下班卡計早退。"
 )
 # (row field with flagged days, adjustment field, box heading, what the minutes mean)
 KINDS = (
@@ -84,15 +84,26 @@ def real_gaps(days):
     return found
 
 
-def _punch_caption(late, early):
-    bits = []
-    if late:
-        bits.append(f"遲到{late}")
-    if early:
-        bits.append(f"早退{early}")
-    if not bits:
-        return "照打卡（準時）"
-    return "照打卡（" + "、".join(bits) + "）"
+def _punch_caption(word, minutes):
+    if not minutes:
+        return f"照打卡（準時）"
+    return f"照打卡（{word}{minutes}）"
+
+
+def companion_early_rows(early_text, late_flags, early_flags, early_marks):
+    """Early leave on a CCTV lateness day, still to confirm because 補鐘 was not ticked."""
+    from payroll.pay.payroll import CCTV_COVER, _minute_parts, cctv_days
+
+    late_labels = {label for label, _shown in cctv_days(late_flags)}
+    early_labels = {label for label, _shown in cctv_days(early_flags)}
+    rows = []
+    for label, minutes in _minute_parts(early_text):
+        if label not in late_labels or label in early_labels:
+            continue
+        if early_marks.get(label) == CCTV_COVER:
+            continue
+        rows.append((label, f"{minutes}分鐘"))
+    return rows
 
 
 def editor(booked, row, prefix, readonly, days=None, has_ot=False):
@@ -103,6 +114,19 @@ def editor(booked, row, prefix, readonly, days=None, has_ot=False):
         (kind, cctv_days(row.get(kind[0])), parse_cctv(row.get(kind[1])))
         for kind in KINDS
     ]
+    early_kind = KINDS[1]
+    extra_early = companion_early_rows(
+        row.get("early_text"), row.get("cctv_dates"), row.get("cctv_out_dates"),
+        parse_cctv(row.get("cctv_early")),
+    )
+    if extra_early:
+        groups = [
+            (kind, flagged + (extra_early if kind is early_kind else []), stored)
+            if kind is early_kind else (kind, flagged, stored)
+            for kind, flagged, stored in groups
+        ]
+        if not any(kind is early_kind for kind, _flagged, _stored in groups):
+            groups.append((early_kind, extra_early, parse_cctv(row.get("cctv_early"))))
     groups = [group for group in groups if group[1]]
     if not groups:
         return False
@@ -128,33 +152,45 @@ def editor(booked, row, prefix, readonly, days=None, has_ot=False):
                 st.caption(f"{label} {part}：{facts.get(label) or shown} → {answer}")
         return False
     values = {}
+    extra_labels = {label for label, _shown in extra_early}
     with st.form(f"cctv-form-{prefix}", border=False):
         for (_flag, field, part, word, hint), flagged, stored in groups:
-            st.caption(hint)
-            for label, shown in flagged:
-                saved_minutes = stored.get(label)
-                unsure = saved_minutes == CCTV_UNSURE
-                covered = saved_minutes == CCTV_COVER
-                gap = gaps.get(label)
-                values[(field, label)] = st.number_input(
-                    f"{label} {part}（{word}分鐘）　{facts.get(label) or shown}",
-                    min_value=0, step=1, value=None if unsure or covered else saved_minutes,
-                    placeholder="未看", key=f"cctv-{prefix}-{field}-{label}",
-                )
-                choices = st.columns(3)
-                values[(field, label, "unsure")] = choices[0].checkbox(
-                    "不確定", value=unsure, key=f"cctv-unsure-{prefix}-{field}-{label}",
-                )
-                if has_ot or covered:
-                    values[(field, label, "cover")] = choices[1].checkbox(
-                        "補鐘", value=covered, disabled=not has_ot,
-                        key=f"cctv-cover-{prefix}-{field}-{label}",
+            standard = [item for item in flagged if item[0] not in extra_labels]
+            added = [item for item in flagged if item[0] in extra_labels]
+
+            def draw(items, allow_cover):
+                for label, shown in items:
+                    saved_minutes = stored.get(label)
+                    unsure = saved_minutes == CCTV_UNSURE
+                    covered = saved_minutes == CCTV_COVER
+                    gap = gaps.get(label)
+                    values[(field, label)] = st.number_input(
+                        f"{label} {part}（{word}分鐘）　{facts.get(label) or shown}",
+                        min_value=0, step=1, value=None if unsure or covered else saved_minutes,
+                        placeholder="未看", key=f"cctv-{prefix}-{field}-{label}",
                     )
-                if gap is not None:
-                    values[(field, label, "punch")] = choices[2].checkbox(
-                        _punch_caption(*gap), value=False,
-                        key=f"cctv-punch-{prefix}-{field}-{label}",
+                    choices = st.columns(3)
+                    values[(field, label, "unsure")] = choices[0].checkbox(
+                        "不確定", value=unsure, key=f"cctv-unsure-{prefix}-{field}-{label}",
                     )
+                    if allow_cover and (has_ot or covered):
+                        values[(field, label, "cover")] = choices[1].checkbox(
+                            "補鐘", value=covered, disabled=not has_ot,
+                            key=f"cctv-cover-{prefix}-{field}-{label}",
+                        )
+                    side = None if gap is None else (gap[0] if field == "cctv_late" else gap[1])
+                    if side is not None:
+                        values[(field, label, "punch")] = choices[2].checkbox(
+                            _punch_caption(word, side), value=False,
+                            key=f"cctv-punch-{prefix}-{field}-{label}",
+                        )
+
+            if standard:
+                st.caption(hint)
+                draw(standard, True)
+            if added:
+                st.caption("上面的早退沒有勾補鐘。這裡只確認這一天的早退。")
+                draw(added, False)
         saved = st.form_submit_button("儲存 CCTV 核對")
     if not saved:
         return False
@@ -166,14 +202,9 @@ def editor(booked, row, prefix, readonly, days=None, has_ot=False):
                 continue
             label = key[1]
             gap = gaps.get(label)
-            if gap is not None and (
-                values.get(("cctv_late", label, "punch")) or values.get(("cctv_early", label, "punch"))
-            ):
-                late, early = gap
-                chosen = late if field == "cctv_late" else early
-                if chosen is None:
-                    continue
-                merged[label] = chosen
+            side = None if gap is None else (gap[0] if field == "cctv_late" else gap[1])
+            if values.get((field, label, "punch")) and side is not None:
+                merged[label] = side
             elif values.get((field, label, "cover")):
                 merged[label] = CCTV_COVER
             elif values.get((field, label, "unsure")):
@@ -183,17 +214,6 @@ def editor(booked, row, prefix, readonly, days=None, has_ot=False):
             else:
                 merged[label] = int(value)
         changes[field] = cctv_text(merged)
-    for label, (late, early) in gaps.items():
-        if not (
-            values.get(("cctv_late", label, "punch")) or values.get(("cctv_early", label, "punch"))
-        ):
-            continue
-        for field, chosen in (("cctv_late", late), ("cctv_early", early)):
-            if chosen is None:
-                continue
-            marks = parse_cctv(changes.get(field, row.get(field)))
-            marks[label] = chosen
-            changes[field] = cctv_text(marks)
     from payroll.pay.review import save_one
     with st.spinner("儲存中…"):
         rebuilt = save_one(booked, staff_id, changes)
