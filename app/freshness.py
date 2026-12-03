@@ -11,10 +11,13 @@ def caption():
     st.caption(f"資料更新時間：{when}")
     error = (meta_get("last_error") or "").strip()
     attempt = (meta_get("worker_at") or "").strip()
+    finished = (meta_get("checked_at") or "").strip()
     if error:
         st.warning(f"上次更新沒有完成：{error}")
-    elif attempt and when != "尚未更新" and attempt > when:
-        st.caption(f"更新已開始（{attempt}），尚未完成。完成後時間才會前進。")
+    elif attempt and attempt > finished:
+        st.caption(f"更新已開始（{attempt}），尚未完成。")
+    elif finished and finished != when:
+        st.caption(f"最後檢查：{finished}，沒有新改動。")
     if meta_keys(STALE):
         st.caption("剛才儲存的改動已記錄。系統正在更新考勤，完成後會重新計算金額（約一兩分鐘）。")
 
@@ -34,9 +37,9 @@ def offer(month_key):
 
         try:
             with st.spinner(f"正在更新{label}的更表和出勤"):
-                run_attached(months=[month_key], force=True, excel=False)
+                run_attached(months=[month_key], excel=False)
         except Busy:
-            st.warning("上一個更新還未結束，所以這次沒有開始。稍後再按一次。")
+            st.info("背景更新正在進行，會讀入新的更表。完成後這頁的時間會更新，不用再按。")
         except Exception as error:
             st.error(str(error))
         else:

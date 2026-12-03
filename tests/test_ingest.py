@@ -166,6 +166,46 @@ def test_every_shop_saved_again_recalculates_only_the_edited_person():
     if first != (True, None) or edited != (True, {"甲"}) or same != (True, set()):
         _fail((first, edited, same))
 
+    real = (today.roster_files, worker._save_roster_report)
+    today.roster_files = lambda day: (None, [(shop, path, "s") for shop, path in files.items()], [])
+    worker._save_roster_report = lambda info, failed: None
+    store.meta_set("roster_built:2026-10", "")
+    try:
+        nothing = worker._import_rosters(info, False)
+    finally:
+        today.roster_files, worker._save_roster_report = real
+    if nothing != (False, set()) or not store.meta_get("roster_built:2026-10"):
+        _fail(("files already read must still count as built", nothing))
+
+
+def test_a_roster_saved_again_with_the_same_shifts_rebuilds_nothing():
+    from payroll.core.settings import app_version
+    from payroll.ingest import worker
+
+    import pandas as pd
+
+    key = "2026-09"
+    store.put_frame("facts", key, pd.DataFrame([{"name": "甲"}]))
+    store.meta_set(f"built_with:{key}", app_version())
+    rebuilt = []
+    names = ("_import_daka", "_import_rosters", "_import_pay", "_import_leave",
+             "_rebuild_attendance", "_rebuild_drafts", "_drafts_ready")
+    real = {name: getattr(worker, name) for name in names}
+    worker._import_daka = lambda info, force: False
+    worker._import_rosters = lambda info, force: (True, set())
+    worker._import_pay = lambda info, force: False
+    worker._import_leave = lambda info, force: False
+    worker._rebuild_attendance = lambda *args, **kwargs: rebuilt.append("attendance")
+    worker._rebuild_drafts = lambda *args, **kwargs: rebuilt.append("drafts")
+    worker._drafts_ready = lambda key: True
+    try:
+        changed = worker._one_month(key, None, False, False)
+    finally:
+        for name, value in real.items():
+            setattr(worker, name, value)
+    if changed or rebuilt:
+        _fail((changed, rebuilt))
+
 
 def test_a_newer_roster_file_is_waiting_and_this_process_is_not_stopped():
     import os
@@ -220,6 +260,7 @@ def test_a_save_does_not_wait_for_a_running_update():
 if __name__ == "__main__":
     test_only_a_changed_roster_name_is_recalculated()
     test_every_shop_saved_again_recalculates_only_the_edited_person()
+    test_a_roster_saved_again_with_the_same_shifts_rebuilds_nothing()
     test_a_newer_roster_file_is_waiting_and_this_process_is_not_stopped()
     test_roster_day_comes_from_the_database()
     test_frame_round_trip()

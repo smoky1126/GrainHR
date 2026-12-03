@@ -175,7 +175,7 @@ def ensure(month=None):
         return
     months = [month] if month else None
     try:
-        run_attached(months=months, force=bool(month and roster_waiting(month)), excel=True)
+        run_attached(months=months, excel=True)
     except (RuntimeError, OSError, SystemExit, store.Busy):
         return
 
@@ -362,17 +362,18 @@ def _one_month(key, books, force, excel):
     roster_changed, changed_names = _import_rosters(info, force)
     pay_changed = _import_pay(info, force)
     leave_changed = _import_leave(info, force)
-    changed = daka_changed or roster_changed or pay_changed or leave_changed
     from payroll.core.settings import app_version
     version = app_version()
     inputs = info["daka"].exists() and info["rosters"].exists()
     new_code = inputs and store.meta_get(f"built_with:{key}") != version
-    need_attendance = new_code or daka_changed or roster_changed or not store.has_frame("facts", key)
+    roster_changed = roster_changed and changed_names != set()
+    changed = daka_changed or roster_changed or pay_changed or leave_changed
+    has_facts = store.has_frame("facts", key)
+    need_attendance = new_code or daka_changed or roster_changed or not has_facts
     need_drafts = need_attendance or pay_changed or not _drafts_ready(key)
-    unchanged_people = changed_names == set() and not daka_changed and not new_code
-    if need_attendance and inputs and not unchanged_people:
-        only_names = None if daka_changed or new_code or changed_names is None else changed_names
-        _rebuild_attendance(info, books, excel, only_names=only_names)
+    if need_attendance and inputs:
+        partial = roster_changed and changed_names is not None and has_facts and not (daka_changed or new_code)
+        _rebuild_attendance(info, books, excel, only_names=changed_names if partial else None)
         store.meta_set(f"built_with:{key}", version)
         changed = True
     elif need_drafts and store.has_frame("facts", key):
@@ -478,6 +479,7 @@ def _import_rosters(info, force):
     _info, found, missing = roster_files(day)
     ready = store.roster_ready(info["key"])
     to_read = found if not ready else [item for item in found if store.file_changed(item[1])]
+    _note_roster_built(info, found)
     if not to_read:
         return False, set()
     old = store.load_roster(info["key"]) or []
@@ -506,6 +508,11 @@ def _import_rosters(info, force):
         )
     store.save_roster(info["key"], rows)
     _save_roster_report(info, failed)
+    return True, names
+
+
+def _note_roster_built(info, found):
+    """Remember the newest roster file this pass has seen, so the page stops saying one is waiting."""
     newest = 0
     for _shop, path, _sheet in found:
         stamp = store.file_stamp(path)
@@ -513,7 +520,6 @@ def _import_rosters(info, force):
             newest = max(newest, int(stamp[0]))
     if newest:
         store.meta_set(f"roster_built:{info['key']}", str(newest))
-    return True, names
 
 
 def _copy_rosters(info):
