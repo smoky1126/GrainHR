@@ -206,6 +206,52 @@ def _cover_blocks(booked, draft, row, book, staff_id, readonly):
     st.rerun(scope="fragment")
 
 
+def _ot_day_picks(booked, draft, row, book, staff_id, readonly, days, text):
+    """One tick per overtime day. An unticked day is not paid, not printed, and cannot cover lateness."""
+    from payroll.pay.payroll import ot_day_rows, parse_ot_refused
+
+    rows = ot_day_rows(days, text)
+    if not rows:
+        st.markdown("加班備註")
+        return
+    refused = set(parse_ot_refused(row.get("ot_refused")))
+    if readonly:
+        for stamp, note, _clocks in rows:
+            st.markdown(f"加班備註 {note}" + ("（不批）" if stamp in refused else ""))
+        return
+    picks = {}
+    with st.form(f"ot-days-{book}-{staff_id}", border=False):
+        st.caption("加班備註：取消勾選＝不批那天加班，不計加班費、不印糧單、不可用來補鐘。")
+        for stamp, note, _clocks in rows:
+            picks[stamp] = st.checkbox(
+                note, value=stamp not in refused, key=f"otday-{book}-{staff_id}-{stamp}",
+            )
+        if not st.form_submit_button("儲存加班日子"):
+            return
+    chosen = [stamp for stamp, kept in picks.items() if not kept]
+    if set(chosen) == refused:
+        st.toast("沒有改動")
+        return
+    text = "、".join(chosen)
+    result = save_one(booked, staff_id, {"ot_refused": text})
+    _patch(draft, staff_id, book, ot_refused=text)
+    st.session_state["dirty"] = True
+    if result and _text(row.get("ot_text")):
+        from payroll.ingest import store
+
+        fresh = store.get_frame("draft", booked["key"], book)
+        if fresh is not None and "staff_id" in fresh.columns:
+            hit = fresh[fresh["staff_id"].map(_text) == staff_id]
+            if len(hit):
+                new_text = _text(hit.iloc[0].get("ot_suggest"))
+                save_one(booked, staff_id, {"ot_text": new_text})
+                _patch(draft, staff_id, book, ot_text=new_text)
+    for key in ("otmemo", "otbase", "otkept"):
+        st.session_state.pop(f"{key}-{book}-{staff_id}", None)
+    st.toast("已儲存加班日子" if result is not False else "已記錄。背景更新完成後，加班時數會跟著改。")
+    st.rerun(scope="fragment")
+
+
 def _clock_panel(booked, draft, row, book, staff_id, readonly):
     """Lateness, early leave, and overtime, with a confirmation when the figure may be wrong."""
     from payroll.pay.payroll import clock_review
@@ -340,9 +386,10 @@ def _problem_card(info, book, staff_id, readonly):
             st.rerun(scope="fragment")
         saved_memo = _text(row.get("ot_text"))
         suggested = _text(row.get("ot_suggest"))
+        all_days = _text(row.get("ot_days"))
         memo = saved_memo
-        if saved_memo or suggested:
-            from payroll.pay.payroll import ot_clock_notes, review_hours
+        if saved_memo or suggested or all_days:
+            from payroll.pay.payroll import review_hours
             memo_key = f"otmemo-{book}-{staff_id}"
             base_key = f"otbase-{book}-{staff_id}"
             hours = review_hours(suggested or saved_memo)
@@ -363,9 +410,7 @@ def _problem_card(info, book, staff_id, readonly):
                 st.session_state[memo_key] = hours
                 st.session_state[base_key] = hours
             days = _days_for(info, _text(row.roster_name))
-            notes = ot_clock_notes(days, hours)
-            for note in notes or [""]:
-                st.markdown(f"加班備註 {note}".rstrip())
+            _ot_day_picks(booked, draft, row, book, staff_id, readonly, days, all_days or hours)
             memo = st.text_area("加班備註", key=memo_key, disabled=readonly, label_visibility="collapsed")
             if suggested and not saved_memo:
                 st.caption("未確認。這是按打卡預算的時數，批准後才會印上糧單。")

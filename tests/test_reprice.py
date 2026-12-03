@@ -36,8 +36,8 @@ def _same(left, right):
     return None
 
 
-def test_one_person_matches_a_full_draft():
-    home = scratch_dir("reprice")
+def _month(folder, days):
+    home = scratch_dir(folder)
     os.environ["PAYROLL_HOME"] = str(home)
     os.environ["PAYROLL_STAFF"] = str(home / "staff.xlsx")
     os.environ["GRAINHR_NO_INGEST"] = "1"
@@ -61,11 +61,7 @@ def test_one_person_matches_a_full_draft():
     info["system"].mkdir(parents=True, exist_ok=True)
     facts = []
     punches = ["姓名,日期,上班,下班"]
-    for day, roster, clock_in, clock_out in (
-        (2, "07:00-16:30", "12:34", "16:30"),
-        (3, "09:00-18:00", "", ""),
-        (4, "09:00-18:00", "09:00", "18:00"),
-    ):
+    for day, roster, clock_in, clock_out in days:
         facts.append({
             "name": "Ada", "date": datetime(2026, 11, day), "roster": roster,
             "shop": "S3_Make", "wrong_site": 0,
@@ -74,6 +70,45 @@ def test_one_person_matches_a_full_draft():
             punches.append(f"Ada,2026-11-{day:02d},{clock_in},{clock_out}")
     pd.DataFrame(facts).to_excel(info["system"] / "daily_facts.xlsx", index=False)
     info["daka"].write_text("\n".join(punches), encoding="utf-8")
+    return info
+
+
+def test_a_refused_overtime_day_is_not_paid_or_printed():
+    info = _month("reprice-ot", (
+        (4, "09:00-18:00", "09:00", "19:00"),
+        (5, "09:00-18:00", "09:00", "20:00"),
+    ))
+    from payroll.pay.payroll import build_draft, reprice_ids
+    from payroll.pay.review import save_one
+    build_draft(info, write=False)
+    save_one(info, "243-1", {"ot_choice": "Pay"})
+    before = build_draft(info, write=False)
+    row = before.iloc[0]
+    if float(row["ot_hours_detected"]) != 3 or "4/11 : 1" not in str(row["ot_suggest"]):
+        raise SystemExit(row[["ot_hours_detected", "ot_suggest"]].to_dict())
+    paid_both = float(row["ot_pay"])
+    if paid_both <= 0:
+        raise SystemExit(("overtime was not paid", row["ot_choice"], paid_both))
+    save_one(info, "243-1", {"ot_refused": "4/11"})
+    fast = reprice_ids(info, before, ["243-1"]).iloc[0]
+    full = build_draft(info, write=False).iloc[0]
+    differ = _same(fast, full)
+    if differ:
+        raise SystemExit(differ)
+    if float(full["ot_hours_detected"]) != 2 or "4/11" in str(full["ot_suggest"]):
+        raise SystemExit(full[["ot_hours_detected", "ot_suggest"]].to_dict())
+    if "4/11 : 1" not in str(full["ot_days"]) or str(full["ot_refused"]) != "4/11":
+        raise SystemExit(full[["ot_days", "ot_refused"]].to_dict())
+    if abs(float(full["ot_pay"]) - paid_both * 2 / 3) > 0.05:
+        raise SystemExit((paid_both, full["ot_pay"]))
+
+
+def test_one_person_matches_a_full_draft():
+    info = _month("reprice", (
+        (2, "07:00-16:30", "12:34", "16:30"),
+        (3, "09:00-18:00", "", ""),
+        (4, "09:00-18:00", "09:00", "18:00"),
+    ))
     from payroll.pay.payroll import build_draft, reprice_ids
     from payroll.pay.review import save_one
     before = build_draft(info, write=False)
@@ -118,6 +153,7 @@ def test_one_person_matches_a_full_draft():
 
 def main():
     test_one_person_matches_a_full_draft()
+    test_a_refused_overtime_day_is_not_paid_or_printed()
     print("reprice ok")
     return 0
 

@@ -118,8 +118,8 @@ def _hhmm(value):
     return f"{int(match.group(1)):02d}:{match.group(2)}"
 
 
-def ot_clock_notes(days, text):
-    """Clock-in and clock-out for each overtime day, shown beside 加班備註."""
+def ot_day_rows(days, text):
+    """(day, note, has_clocks) for each overtime day in the 加班備註 lines."""
     wanted = []
     hours_for = {}
     for line in review_hours(text).splitlines():
@@ -127,23 +127,19 @@ def ot_clock_notes(days, text):
         if match and match.group(1) not in hours_for:
             wanted.append(match.group(1))
             hours_for[match.group(1)] = match.group(2)
-    if not wanted or days is None or not len(days):
-        return []
     found = {}
-    for _, row in days.iterrows():
-        stamp = _day_stamp(row.get("Date"))
-        if not stamp or stamp not in wanted or stamp in found:
-            continue
-        clock_in = _hhmm(row.get("DAKA in"))
-        clock_out = _hhmm(row.get("DAKA out"))
-        if clock_in or clock_out:
-            found[stamp] = (clock_in, clock_out)
-    notes = []
+    if wanted and days is not None and len(days):
+        for _, row in days.iterrows():
+            stamp = _day_stamp(row.get("Date"))
+            if not stamp or stamp not in wanted or stamp in found:
+                continue
+            clock_in = _hhmm(row.get("DAKA in"))
+            clock_out = _hhmm(row.get("DAKA out"))
+            if clock_in or clock_out:
+                found[stamp] = (clock_in, clock_out)
+    rows = []
     for stamp in wanted:
-        clocks = found.get(stamp)
-        if not clocks:
-            continue
-        clock_in, clock_out = clocks
+        clock_in, clock_out = found.get(stamp, ("", ""))
         parts = []
         if clock_in:
             parts.append(f"上班 {clock_in}")
@@ -152,8 +148,42 @@ def ot_clock_notes(days, text):
         amount = hours_for.get(stamp)
         if amount:
             parts.append(f"{amount}小時")
-        notes.append(f"{stamp} " + " ".join(parts))
-    return notes
+        rows.append((stamp, f"{stamp} " + " ".join(parts), stamp in found))
+    return rows
+
+
+def ot_clock_notes(days, text):
+    """Clock-in and clock-out for each overtime day, shown beside 加班備註."""
+    return [note for _stamp, note, has_clocks in ot_day_rows(days, text) if has_clocks]
+
+
+def parse_ot_refused(text):
+    """Overtime days the reviewer did not approve, such as 27/11、28/11."""
+    found = []
+    for part in re.split(r"[、,，\s]+", _text(text)):
+        label = _day_stamp(part.strip())
+        if label and label not in found:
+            found.append(label)
+    return found
+
+
+def refuse_overtime(detected, refused):
+    """The detected summary without the refused overtime days."""
+    dates = detected.get("ot_dates")
+    if not refused or not isinstance(dates, list):
+        return detected
+    kept, dropped = [], 0.0
+    for item in dates:
+        if isinstance(item, (list, tuple)) and len(item) >= 2 and _day_stamp(_text(item[0])) in refused:
+            dropped += float(item[1] or 0)
+        else:
+            kept.append(item)
+    if not dropped:
+        return detected
+    detected = dict(detected)
+    detected["ot_dates"] = kept
+    detected["ot_hours"] = max(0.0, float(detected.get("ot_hours") or 0) - dropped)
+    return detected
 
 
 def suggest_ot(detected):
@@ -948,6 +978,8 @@ def _blank_row(name, shops, problem, roster_name=""):
         "ot_hours_detected": 0,
         "ot_text": "",
         "ot_suggest": "",
+        "ot_days": "",
+        "ot_refused": "",
         "salary_reference": "",
         "ot_choice": "",
         "ot_hours_paid": "",
@@ -1110,6 +1142,9 @@ def price_person(
         detected = empty_summary()
     raw_detected = copy.deepcopy(detected)
     detected = copy.deepcopy(raw_detected)
+    all_overtime = "" if left or manual_case else suggest_ot(detected)
+    ot_refused = [] if left else parse_ot_refused(adj.get("ot_refused"))
+    detected = refuse_overtime(detected, set(ot_refused))
     full_basic = _num(person.basic_salary)
     partial = (not left) and _partial(window, info)
     basic = 0 if left else (full_basic if not partial else round_money(full_basic / days * ((window[1] - window[0]).days + 1)))
@@ -1554,6 +1589,8 @@ def price_person(
         "ot_hours_detected": 0 if left else detected["ot_hours"],
         "ot_text": "" if left else _text(adj.ot_text),
         "ot_suggest": suggestion,
+        "ot_days": all_overtime,
+        "ot_refused": "、".join(ot_refused),
         "salary_reference": "" if left else _text(adj.get("salary_reference")),
         "allowance_reference": "" if left else _text(adj.get("allowance_reference")),
         "ot_choice": "" if left else _text(adj.get("ot_choice")),

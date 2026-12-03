@@ -779,6 +779,7 @@ def blank_adjustment(person):
         "ot_pay": "",
         "ot_choice": "",
         "ot_hours_paid": "",
+        "ot_refused": "",
         "other_income": 0,
         "stated_extra": 0,
         "manual_delta": 0,
