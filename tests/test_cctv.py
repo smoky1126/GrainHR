@@ -25,6 +25,51 @@ def _punches(times):
     return punches
 
 
+def test_cover_beyond_overtime_is_still_deducted():
+    from payroll.pay.payroll import CCTV_COVER, cover_outcome, cover_sentence
+    early = {"1/11": CCTV_COVER, "2/11": CCTV_COVER, "4/11": CCTV_COVER, "21/11": CCTV_COVER}
+    late = {"9/11": CCTV_COVER, "11/11": CCTV_COVER, "25/11": CCTV_COVER}
+    fitted = cover_outcome(
+        "", "1/11 29分鐘、2/11 58分鐘、4/11 59分鐘、21/11 56分鐘", {}, early, 300,
+    )
+    if fitted["short"] or fitted["used"] != 202 or fitted["remaining"] != 98:
+        raise SystemExit(fitted)
+    if "補完後加班剩" not in cover_sentence(fitted):
+        raise SystemExit(cover_sentence(fitted))
+    over = cover_outcome(
+        "9/11 57分鐘、11/11 42分鐘、25/11 86分鐘",
+        "1/11 29分鐘、2/11 58分鐘、4/11 59分鐘、21/11 56分鐘",
+        late, early, 300,
+    )
+    gap = sum(minutes for _label, minutes, _side, _original in over["short"])
+    if over["used"] != 300 or over["remaining"] or gap != 87:
+        raise SystemExit(over)
+    if "尚欠" not in cover_sentence(over) or "加班費計 0" not in cover_sentence(over):
+        raise SystemExit(cover_sentence(over))
+
+
+def test_three_punches_are_listed_and_a_passed_day_says_forgot_on_the_slip():
+    from app.views.cctv import day_facts
+    from payroll.documents.breakdown import day_marks
+    days = pd.DataFrame([
+        {"Date": "2026-11-02", "Roster cell": "07:45-17:15", "DAKA in": "", "DAKA out": "16:17",
+         "DAKA count": 3, "DAKA clocks": "下班 13:06、上班 14:01、下班 16:17"},
+        {"Date": "2026-11-03", "Roster cell": "07:45-17:15", "DAKA in": "07:34", "DAKA out": "17:16",
+         "DAKA count": 4, "DAKA clocks": "上班 07:34、下班 13:00、上班 14:01、下班 17:16"},
+    ])
+    facts = day_facts(days)
+    if "打卡 3 次（下班 13:06、上班 14:01、下班 16:17）" not in facts["2/11"]:
+        raise SystemExit(facts["2/11"])
+    if "很可能忘記打上班卡" not in facts["2/11"]:
+        raise SystemExit(facts["2/11"])
+    if "打卡 4 次" not in facts["3/11"] or "忘記" in facts["3/11"]:
+        raise SystemExit(facts["3/11"])
+    waiting = day_marks(pd.Series({"missing_text": "2/11上班", "cctv_late": ""}), 11)
+    passed = day_marks(pd.Series({"missing_text": "2/11上班", "cctv_late": "2/11:0"}), 11)
+    if waiting != ["2/11 上班缺卡"] or passed != ["2/11 忘記打上班卡"]:
+        raise SystemExit((waiting, passed))
+
+
 def test_an_unticked_early_leave_on_a_cctv_day_gets_its_own_row():
     from payroll.pay.payroll import CCTV_COVER
     from app.views.cctv import companion_early_rows
@@ -205,6 +250,8 @@ def test_the_slip_lists_each_late_day_and_early_leave():
 
 
 def main():
+    test_three_punches_are_listed_and_a_passed_day_says_forgot_on_the_slip()
+    test_cover_beyond_overtime_is_still_deducted()
     test_an_unticked_early_leave_on_a_cctv_day_gets_its_own_row()
     test_real_punches_follow_clock_in_and_clock_out()
     test_after_lunch_clock_in_and_no_clock_in_are_flagged()

@@ -34,8 +34,32 @@ def _clock(value):
     return text or "—"
 
 
+def _punch_count(value):
+    try:
+        number = int(float(value))
+    except (TypeError, ValueError):
+        return 0
+    return 0 if number < 0 else number
+
+
+def punch_line(count, clocks):
+    """How many times DAKA recorded, and the forgotten-clock-in hint for three punches."""
+    count = _punch_count(count)
+    if not count:
+        return ""
+    listed = _text(clocks)
+    line = f"打卡 {count} 次"
+    if listed:
+        line += f"（{listed}）"
+    if count == 3 and listed.startswith("下班"):
+        line += "，很可能忘記打上班卡，請看 CCTV"
+    elif count == 3:
+        line += "，少一次打卡，請看 CCTV"
+    return line
+
+
 def day_facts(days):
-    """{label: '更表 07:00-16:30 · 上班 12:34 · 下班 16:30'} from the attendance rows."""
+    """{label: '更表 07:00-16:30 · 上班 12:34 · 下班 16:30 · 打卡 3 次…'} from the attendance rows."""
     found = {}
     if days is None or not len(days) or "Date" not in days.columns:
         return found
@@ -43,10 +67,15 @@ def day_facts(days):
         label = _label(row.get("Date"))
         if not label:
             continue
-        found[label] = (
-            f"更表 {_clock(row.get('Roster cell'))} · "
-            f"上班 {_clock(row.get('DAKA in'))} · 下班 {_clock(row.get('DAKA out'))}"
-        )
+        parts = [
+            f"更表 {_clock(row.get('Roster cell'))}",
+            f"上班 {_clock(row.get('DAKA in'))}",
+            f"下班 {_clock(row.get('DAKA out'))}",
+        ]
+        punches = punch_line(row.get("DAKA count"), row.get("DAKA clocks"))
+        if punches:
+            parts.append(punches)
+        found[label] = " · ".join(parts)
     return found
 
 

@@ -259,7 +259,8 @@ def _import_daka(info, force):
     if not path.exists():
         return False
     if not force and not store.file_changed(path) and store.punches_ready(info["key"]):
-        return False
+        if store.punches_include_clocks(info["key"]):
+            return False
     from payroll.attendance.daka import _parse_daka
 
     with step("daka-parse"):

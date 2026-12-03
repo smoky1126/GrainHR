@@ -312,6 +312,7 @@ def _parse_daka(path):
             "out_place": out_place,
             "in_code": _place_code(in_place),
             "out_code": _place_code(out_place),
+            "clocks": _clocks(columns, values),
         }
     punches["__names__"] = names
     return punches

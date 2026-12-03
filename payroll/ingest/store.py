@@ -365,6 +365,28 @@ def punches_ready(month):
     return _ready(f"punch_ready:{month}")
 
 
+def punches_include_clocks(month):
+    """False when saved punches predate the full clock list and should be read again."""
+    if not punches_ready(month):
+        return False
+    db = _connect(create=False)
+    if db is None:
+        return False
+    try:
+        row = db.execute(
+            "SELECT payload FROM punches WHERE month = ? LIMIT 1", (month,)
+        ).fetchone()
+    finally:
+        db.close()
+    if row is None:
+        return True
+    try:
+        payload = json.loads(row["payload"])
+    except json.JSONDecodeError:
+        return False
+    return isinstance(payload, dict) and "clocks" in payload
+
+
 def punches_for(month):
     """The load_daka shape, or None when this month has not been imported."""
     if not punches_ready(month):

@@ -260,6 +260,8 @@ def test_a_missing_morning_clock_in_is_not_the_afternoon_return():
     row = load_daka(path)[("Ada", "2026-11-02")]
     if row["in"] or row["out"] != "16:17":
         raise SystemExit(row)
+    if row.get("clocks") != [("下班", "13:06"), ("上班", "14:01"), ("下班", "16:17")]:
+        raise SystemExit(row.get("clocks"))
     facts = _facts([
         {"shop": "S1", "name": "Ada", "date": "2026-11-02", "roster": "07:45-17:15",
          "late_mins": 0, "early_mins": 0, "ot_hours": 0, "wrong_site": 0},
@@ -272,6 +274,9 @@ def test_a_missing_morning_clock_in_is_not_the_afternoon_return():
         raise SystemExit(person["early_dates"])
     if person["late_mins"]:
         raise SystemExit(person["late_mins"])
+    shown = _days.iloc[0]
+    if int(shown["DAKA count"]) != 3 or not str(shown["DAKA clocks"]).startswith("下班 13:06"):
+        raise SystemExit(shown.to_dict())
 
 
 def test_lunch_pair_is_not_clock_out():

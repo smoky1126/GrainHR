@@ -64,13 +64,26 @@ def _day_key(label):
     return month, day
 
 
+def _passed_clock_in(text):
+    """Days where CCTV says the arrival was on time."""
+    found = set()
+    for part in re.split(r"[、,;；\n]", str(text or "")):
+        match = re.fullmatch(r"\s*(\d{1,2}/\d{1,2})\s*[:：]\s*0\s*", part.strip())
+        if match:
+            found.add(match.group(1))
+    return found
+
+
 def day_marks(row, month=None, deducted=True):
     """One line per day. Deducted lateness is omitted when the money line already carries the date."""
     if row is None:
         return []
+    passed = _passed_clock_in(_text(row, "cctv_late"))
     days = {}
     for mark in missing_punch_marks(_text(row, "punch_missing") or _text(row, "missing_text"), month):
         label, _space, what = mark.partition(" ")
+        if what == "上班缺卡" and label in passed:
+            what = "忘記打上班卡"
         days.setdefault(label, []).append(what)
     if deducted:
         for label, minutes in _day_minutes(_text(row, "late_deduct_text"), month).items():

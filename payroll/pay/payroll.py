@@ -483,6 +483,80 @@ def early_charges(flagged_text, marks):
     return days, pending
 
 
+def cover_items(late_text, early_text, late_marks, early_marks):
+    """Days ticked as 補鐘, with the minutes that tick is asking overtime to cover."""
+    late_marks = late_marks or {}
+    early_marks = early_marks or {}
+    items = [(label, int(minutes), "late") for label, minutes in _minute_parts(late_text) if late_marks.get(label) == CCTV_COVER]
+    items += [(label, int(minutes), "early") for label, minutes in _minute_parts(early_text) if early_marks.get(label) == CCTV_COVER]
+    items.sort(key=lambda item: (*_day_order(item[0]), 0 if item[2] == "late" else 1))
+    return items
+
+
+def spend_overtime(items, ot_minutes):
+    """Spend overtime on 補鐘 days, earliest first.
+
+    Returns the minutes still short `(label, minutes, side, original minutes)`,
+    the overtime minutes left, and the overtime minutes used.
+    A day is short only after the overtime has run out.
+    """
+    left = max(0, int(ot_minutes or 0))
+    short = []
+    used = 0
+    for label, minutes, side in items:
+        minutes = int(minutes)
+        if minutes <= 0:
+            continue
+        if left >= minutes:
+            left -= minutes
+            used += minutes
+            continue
+        used += left
+        short.append((label, minutes - left, side, minutes))
+        left = 0
+    return short, left, used
+
+
+def cover_outcome(late_text, early_text, late_marks, early_marks, ot_minutes, extra_late=()):
+    """補鐘 against one overtime balance, plus lateness the old 用加班補鐘 choice adds."""
+    items = cover_items(late_text, early_text, late_marks, early_marks)
+    seen = {label for label, _minutes, side in items if side == "late"}
+    for label, minutes in extra_late:
+        if label not in seen:
+            items.append((label, int(minutes), "late"))
+    items.sort(key=lambda item: (*_day_order(item[0]), 0 if item[2] == "late" else 1))
+    short, remaining, used = spend_overtime(items, ot_minutes)
+    return {"items": items, "short": short, "remaining": remaining, "used": used, "pool": max(0, int(ot_minutes or 0))}
+
+
+def cover_sentence(result):
+    """One line for the review card. Blank when nothing was ticked as 補鐘."""
+    if not result or not result.get("items"):
+        return ""
+    gross = result["used"] + sum(minutes for _label, minutes, _side, _original in result["short"])
+    if result["short"]:
+        gap = sum(minutes for _label, minutes, _side, _original in result["short"])
+        return (
+            f"補鐘 {_same_unit(gross)}。加班 {_same_unit(result['pool'])}。"
+            f"尚欠 {_same_unit(gap)}，這段照扣薪，加班費計 0。"
+        )
+    return (
+        f"補鐘 {_same_unit(result['used'])}。加班 {_same_unit(result['pool'])}。"
+        f"補完後加班剩 {_same_unit(result['remaining'])}。"
+    )
+
+
+def _cover_ot_text(text, gross_hours, net_hours):
+    """Show the overtime the payslip pays after 補鐘 has spent some of it."""
+    spent = max(0.0, float(gross_hours or 0) - float(net_hours or 0))
+    first = f"OT (Hours): {_hour_text(gross_hours)} – {_hour_text(spent)} = {_hour_text(net_hours)}"
+    lines = [line for line in _text(text).splitlines() if line.strip()]
+    if not lines:
+        return first
+    lines[0] = first
+    return "\n".join(lines)
+
+
 def _link_office(pay_table, facts):
     """Fill a blank office roster name. Never overwrite one that is already set."""
     if facts is None or facts.empty or "name" not in facts.columns:
@@ -1057,6 +1131,7 @@ def price_person(
     time_choice = _text(adj.get("time_choice"))
     cctv_marks = parse_cctv(adj.get("cctv_late"))
     out_marks = parse_cctv(adj.get("cctv_early"))
+    cover_result = None
     late_rule = not left and not manual_case and book != "admin"
     late_days, cctv_pending, late_worst = [], [], None
     early_days, out_pending = [], []
@@ -1079,12 +1154,32 @@ def price_person(
                 continue
             early_days.append((label, minutes))
             seen_early.add(label)
+    if late_rule:
+        pool = 0 if left else int(round(float(_hours_paid(adj, detected.get("ot_hours")) or 0) * 60))
+        extra_late = list(late_days) if time_choice == "cover" else []
+        if extra_late:
+            late_days = []
+        cover_result = cover_outcome(
+            detected.get("late_text"), detected.get("early_text"),
+            cctv_marks, out_marks, pool, extra_late,
+        )
     late_buffer = noted_minutes(late_days)
     early_buffer = noted_minutes(early_days)
     late_days = payable_late(late_days)
     early_days = payable_late(early_days)
+    if cover_result:
+        from payroll.core.money import PAY_DEDUCT_MINUTES
+        for label, minutes, side, original in cover_result["short"]:
+            if side == "late":
+                (late_days if original >= PAY_DEDUCT_MINUTES else late_buffer).append((label, minutes))
+            else:
+                (early_days if original >= PAY_DEDUCT_MINUTES else early_buffer).append((label, minutes))
+        late_days.sort(key=lambda item: _day_order(item[0]))
+        early_days.sort(key=lambda item: _day_order(item[0]))
+        late_buffer.sort(key=lambda item: _day_order(item[0]))
+        early_buffer.sort(key=lambda item: _day_order(item[0]))
     late_found = sum(minutes for _label, minutes in late_days)
-    late_charged = 0 if time_choice == "cover" else late_found
+    late_charged = late_found
     early_charged = sum(minutes for _label, minutes in early_days)
     auto_minutes = late_charged + early_charged
     salary_deduct_minutes = 0 if left else minutes_for_pay(book, adj.get("salary_deduct_minutes"))
@@ -1105,7 +1200,12 @@ def price_person(
     mpf_ee = 0 if left else employee_mpf(mpf_income, scheme)
     mpf_er = 0 if left else employer_mpf(mpf_income, scheme)
     other_income = 0 if left else _num(adj.other_income)
-    paid_hours = 0 if left else _hours_paid(adj, detected["ot_hours"])
+    if left:
+        paid_hours = 0
+    elif cover_result and cover_result["items"]:
+        paid_hours = cover_result["remaining"] / 60
+    else:
+        paid_hours = _hours_paid(adj, detected["ot_hours"])
     from payroll.staff.contracts import term_cutoff
     contract = term_cutoff(record, window[1]) if record is not None and window is not None else None
     contract_ends = contract is not None and window is not None and window[0] <= contract <= window[1]
@@ -1282,11 +1382,15 @@ def price_person(
                 flags.append("CCTV 已核對：" + "、".join(checked))
             if unsure:
                 flags.append("CCTV 不確定，不印糧單：" + "、".join(unsure))
-            if covered:
+            if covered and not (cover_result and cover_result["short"]):
                 flags.append("CCTV 補鐘，不扣薪、不印糧單：" + "、".join(covered))
             ask = bool(late_found) and _num(detected.get("ot_hours")) > 0
         else:
             ask = clock["forgot"] or clock["can_cover"]
+        if cover_result and cover_result["short"]:
+            flags.append("補鐘多過加班，不夠補的照扣：" + "、".join(
+                f"{label} {minutes}分鐘" for label, minutes, _side, _original in cover_result["short"]
+            ))
         if ask:
             if time_choice == "forgot":
                 flags.append("已確認：過長遲到是忘記打上班卡，不算遲到。")
@@ -1306,6 +1410,8 @@ def price_person(
         if note and not any("勤工獎" in flag for flag in flags):
             flags.append(note)
     suggestion = "" if left or manual_case else suggest_ot(detected)
+    if suggestion and cover_result and cover_result["used"]:
+        suggestion = _cover_ot_text(suggestion, cover_result["pool"] / 60, cover_result["remaining"] / 60)
     final_transport = 0 if left else _num(adj.get("final_transport"))
     final_health = 0 if left else _num(adj.get("final_health"))
     if not left and leaving:

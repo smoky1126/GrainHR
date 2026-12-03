@@ -231,6 +231,24 @@ def _clock_panel(booked, draft, row, book, staff_id, readonly):
             lines.append(_text(row.get("early_text")))
     if facts["compare"]:
         lines.append(facts["compare"])
+    from payroll.pay.payroll import _minute_parts, cover_outcome, cover_sentence, parse_cctv
+    pool = facts["ot_mins"]
+    if _text(row.get("ot_hours_paid")):
+        try:
+            pool = int(round(float(row.get("ot_hours_paid")) * 60))
+        except (TypeError, ValueError):
+            pool = facts["ot_mins"]
+    extra = []
+    if _text(row.get("time_choice")) == "cover":
+        extra = _minute_parts(row.get("late_text"))
+    outcome = cover_outcome(
+        row.get("late_text"), row.get("early_text"),
+        parse_cctv(row.get("cctv_late")), parse_cctv(row.get("cctv_early")),
+        pool, extra,
+    )
+    sentence = cover_sentence(outcome)
+    if sentence:
+        lines.append(sentence)
     office = book == "admin"
     charged = _number(row.get("late_deduct_mins"))
     if not office and charged:

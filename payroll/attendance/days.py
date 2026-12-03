@@ -342,7 +342,7 @@ def merge_days(facts, punches, assume_until=None):
     """
     if facts is None or len(facts) == 0:
         return {}, pd.DataFrame()
-    from payroll.attendance.daka import daka_names, punch_for
+    from payroll.attendance.daka import daka_names, format_clocks, punch_for
     from payroll.core.labels import STATUS, punch_label
     from payroll.core.money import CCTV_LATE_MINUTES
 
@@ -557,6 +557,8 @@ def merge_days(facts, punches, assume_until=None):
             "Roster cell": roster_cell,
             "DAKA in": clock_in,
             "DAKA out": clock_out,
+            "DAKA clocks": format_clocks(punch.get("clocks") or []),
+            "DAKA count": len(punch.get("clocks") or []),
             "DAKA place": in_place if not out_place or out_place == in_place else f"{in_place} → {out_place}",
             "DAKA in place": in_place,
             "DAKA out place": out_place,
