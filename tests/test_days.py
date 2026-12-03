@@ -246,6 +246,34 @@ def test_overtime_pay():
         raise SystemExit(f"overtime pay should be 203.74, got {amount}")
 
 
+def test_a_missing_morning_clock_in_is_not_the_afternoon_return():
+    from payroll.attendance.daka import load_daka
+
+    folder = Path(__file__).resolve().parents[1] / "_tmp" / "daka_punches"
+    folder.mkdir(parents=True, exist_ok=True)
+    path = folder / "three.csv"
+    path.write_text(
+        "姓名,日期,上班,下班,上班,下班\n"
+        "Ada,2026/11/2,,13:06,14:01,16:17\n",
+        encoding="utf-8-sig",
+    )
+    row = load_daka(path)[("Ada", "2026-11-02")]
+    if row["in"] or row["out"] != "16:17":
+        raise SystemExit(row)
+    facts = _facts([
+        {"shop": "S1", "name": "Ada", "date": "2026-11-02", "roster": "07:45-17:15",
+         "late_mins": 0, "early_mins": 0, "ot_hours": 0, "wrong_site": 0},
+    ])
+    summary, _days = merge_days(facts, {"__names__": {"Ada"}, ("Ada", "2026-11-02"): row})
+    person = summary["Ada"]
+    if "2/11上班" not in person["missing_dates"]:
+        raise SystemExit(person["missing_dates"])
+    if person["early_dates"] != "2/11 58分鐘":
+        raise SystemExit(person["early_dates"])
+    if person["late_mins"]:
+        raise SystemExit(person["late_mins"])
+
+
 def test_lunch_pair_is_not_clock_out():
     from payroll.attendance.daka import load_daka
 
@@ -384,6 +412,7 @@ def main():
     test_open_shift_counts_late_before_clock_out()
     test_two_shifts_are_flagged()
     test_overtime_pay()
+    test_a_missing_morning_clock_in_is_not_the_afternoon_return()
     test_lunch_pair_is_not_clock_out()
     test_split_shop_uses_morning_and_afternoon()
     test_second_company_is_separate_from_the_central_kitchen()

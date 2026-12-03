@@ -131,6 +131,35 @@ def _place_ok(punch_code, codes):
     return any(shares_site(punch_code, code) for code in codes)
 
 
+def _departure(roster, clock_out):
+    """Early minutes, overtime, and whether the clock-out is too early to trust.
+
+    Used when the morning clock-in is missing but there is still a clock-out.
+    """
+    match = SHIFT.search(_text(roster))
+    if not match:
+        return 0, 0.0, False
+    start_text, end_text = match.group(0).split("-")
+    start = _minutes(start_text)
+    end = _minutes(end_text)
+    left = _minutes(clock_out)
+    if start is None or end is None or left is None:
+        return 0, 0.0, False
+    if end <= start:
+        end += 24 * 60
+        if left <= start:
+            left += 24 * 60
+    if left < end:
+        gap = end - left
+        if gap <= 60:
+            return gap, 0.0, False
+        return 0, 0.0, True
+    overtime = 0.0
+    if left - end >= 30:
+        overtime = ((left - end) // 30) / 2
+    return 0, overtime, False
+
+
 def _arrival_late(roster, clock_in):
     """Minutes after the roster start. A missing clock-out does not hide this."""
     match = SHIFT.search(_text(roster))
@@ -459,6 +488,19 @@ def merge_days(facts, punches, assume_until=None):
             status = STATUS["missing clock-in"]
             person["missing"].append(punch_label(label, "in"))
             cctv = True
+            if has_out:
+                early, overtime, left_very_early = _departure(chosen.get("roster"), clock_out)
+                if left_very_early:
+                    cctv_out = f"下班 {clock_out}"
+                    status = f"{status}、{STATUS['missing clock-out']}"
+                elif early:
+                    person["early"] += early
+                    person["early_dates"].append(f"{label} {int(early)}分鐘")
+                    status = f"{status}、早退 {int(early)} 分鐘"
+                elif overtime:
+                    person["ot"] += overtime
+                    person["ot_dates"].append((label, overtime, "", clock_out))
+                    status = f"{status}、加班 {_hour_label(overtime)}"
         elif kind == "shift" and not has_out:
             roster_for_late = chosen.get("roster")
             if two_shifts and morning is not None:

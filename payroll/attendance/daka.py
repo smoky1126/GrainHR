@@ -77,20 +77,29 @@ def _read(path):
 
 
 def _pair_punches(columns, values):
-    """First 上班 is arrival. Last 下班 is leaving. The lunch pair in between is ignored."""
+    """First 上班 is arrival. Last 下班 is leaving. The lunch pair in between is ignored.
+
+    A day that starts with 下班 is a forgotten morning clock-in. A later 上班 is the
+    return from lunch, not the start of the shift.
+    """
     arrivals = []
     leaves = []
     pending_in = None
     pending_out = None
+    seen_in = False
+    missing_morning_in = False
     for index, name in enumerate(columns):
         kind = _column_kind(name)
         if kind == "in":
             if pending_in is not None and _clock(pending_in[0]):
                 arrivals.append(pending_in)
+                seen_in = True
             pending_in = (values[index], "")
         elif kind == "in-place" and pending_in is not None:
             pending_in = (pending_in[0], _shown(values[index]))
         elif kind == "out":
+            if _clock(values[index]) and not seen_in and not (pending_in and _clock(pending_in[0])):
+                missing_morning_in = True
             if pending_out is not None and _clock(pending_out[0]):
                 leaves.append(pending_out)
             pending_out = (values[index], "")
@@ -98,11 +107,12 @@ def _pair_punches(columns, values):
             pending_out = (pending_out[0], _shown(values[index]))
     if pending_in is not None and _clock(pending_in[0]):
         arrivals.append(pending_in)
+        seen_in = True
     if pending_out is not None and _clock(pending_out[0]):
         leaves.append(pending_out)
     clock_in, in_place = ("", "")
     clock_out, out_place = ("", "")
-    if arrivals:
+    if arrivals and not missing_morning_in:
         clock_in, in_place = _clock(arrivals[0][0]), arrivals[0][1]
     if leaves:
         clock_out, out_place = _clock(leaves[-1][0]), leaves[-1][1]
