@@ -1352,7 +1352,7 @@ def price_person(
     flags = []
     varying = _varying_pay(record, person.slip_name)
     if varying:
-        flags.append(VARYING_PAY_NOTE)
+        flags.append(VARYING_PAY_NOTE.format(amount=full_basic))
     elif missing_record:
         flags.append(NOT_IN_STAFF)
     elif left:
