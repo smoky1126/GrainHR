@@ -110,9 +110,6 @@ def step_problems(info, status, draft, readonly):
         tabs = st.tabs([label for _book, label, _group in chosen])
         for tab, (book, _label, group) in zip(tabs, chosen):
             with tab:
-                jump = st.session_state.pop(f"review-jump-{book}", None)
-                if jump in {"未批准", "全部", "已批准"}:
-                    st.session_state[f"review-view-{book}"] = jump
                 view = st.segmented_control(
                     "顯示", ["未批准", "全部", "已批准"], default="未批准", key=f"review-view-{book}",
                 ) or "未批准"
@@ -460,8 +457,6 @@ def _problem_card(info, book, staff_id, readonly):
                 _patch(draft, staff_id, book, **changes)
                 st.session_state[f"otbase-{book}-{staff_id}"] = memo
                 st.session_state["dirty"] = True
-                if toggled != approved:
-                    st.session_state[f"review-jump-{book}"] = "已批准" if toggled else "未批准"
                 st.toast("已批准" if toggled else "已取消批准")
                 st.rerun()
         with st.expander("進階"):
