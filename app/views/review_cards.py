@@ -124,12 +124,9 @@ def step_problems(info, status, draft, readonly):
                         _problem_card(info, book, _text(row.staff_id), readonly)
                 if view in {"已批准", "全部"} and len(done_rows):
                     with st.expander(f"已批准（{len(done_rows)}）", expanded=view == "已批准"):
+                        st.caption("要再改，先關掉批准。這個人會回到未批准。")
                         for _, row in done_rows.iterrows():
-                            st.markdown(
-                                f"<strong>{html.escape(_text(row.slip_name))}</strong> "
-                                '<span class="pay-chip pay-chip-ok">已批准</span>',
-                                unsafe_allow_html=True,
-                            )
+                            _problem_card(info, book, _text(row.staff_id), readonly)
     return draft
 
 def _absence_editor(booked, draft, row, book, staff_id, readonly):
