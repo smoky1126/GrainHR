@@ -302,6 +302,8 @@ def problem_people(draft):
         mask = mask | (early > 0)
     if "pay_this" in draft.columns:
         mask = mask & draft["pay_this"].astype(bool)
+    from payroll.pay.payroll import owner_rows
+    mask = mask & ~owner_rows(draft)
     return draft[mask].copy()
 
 

@@ -10,7 +10,7 @@ warnings.filterwarnings("ignore", message="Data Validation extension")
 
 from payroll.attendance.attendance import run_attendance
 from payroll.core.config import home, parse_month
-from payroll.pay.payroll import build_draft, write_closing
+from payroll.pay.payroll import build_draft, owner_rows, write_closing
 from payroll.setup.regression import attendance_differences, pay_differences
 from payroll.attendance.rosters import RosterProblem, copy_rosters
 from payroll.setup.seed import seed_october
@@ -170,7 +170,7 @@ def _one_slip(booked, draft):
         pending = suggest.ne("") & suggest.str.lower().ne("nan") & (saved.eq("") | saved.str.lower().eq("nan"))
         needs_review = needs_review | pending
     approved = draft["approved"].astype(str).str.upper().isin(["Y", "是"])
-    blocked = draft[on_payroll & needs_review & ~approved]
+    blocked = draft[on_payroll & needs_review & ~approved & ~owner_rows(draft)]
     if not blocked.empty:
         names = ", ".join(blocked["slip_name"].astype(str).head(8))
         raise SystemExit(

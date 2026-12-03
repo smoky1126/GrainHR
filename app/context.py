@@ -25,7 +25,7 @@ from payroll.core.money import bonus_rule_text
 from payroll.pay.part_time import (
     PT_BOOKS, build_pt, pt_reference, save_pt_lines, set_pt_reference, summary_book, summary_name,
 )
-from payroll.pay.payroll import pay_sheet_rows
+from payroll.pay.payroll import owner_rows, pay_sheet_rows
 from payroll.pay.review import apply_pay, apply_pay_date, approve_all, save_one
 from payroll.staff.staff import (
     add_new_joiner, ensure_pay_table, load_staff, pay_table_path, read_refs, set_batch, set_refs,
@@ -298,7 +298,7 @@ def _blocked(draft, book):
     if "ot_suggest" in group.columns:
         needs = needs | group.apply(_ot_pending, axis=1)
     approved = group["approved"].astype(str).str.strip().str.upper().isin(["Y", "是"])
-    return group[group["pay_this"].astype(bool) & needs & ~approved]
+    return group[group["pay_this"].astype(bool) & needs & ~approved & ~owner_rows(group)]
 
 
 def _context(steps=False, edit=False, payroll=True, build=True):

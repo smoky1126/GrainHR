@@ -162,7 +162,6 @@ NO_ROSTER_NAME = "未連結更表姓名"
 DUPLICATE = "員工編號重複"
 NEW_JOINER = "新同事，未設定薪金"
 VARYING_PAY = varying_pay()
-VARYING_PAY_NOTE = "老闆的基本薪金每月不同。本月是 ${amount:,.0f}。不對就到「薪金表」改，對就直接批准。"
 MANUAL_PAY = manual_pay()
 PART_TIME = "兼職，另一次過數（%s和 %s 分開）" % (BOOKS.get("bg", ""), BOOKS.get("md", ""))
 NOT_LINKED = "更表姓名未連結"

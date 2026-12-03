@@ -13,7 +13,7 @@ from payroll.core.holidays import holiday_count, holiday_known
 from payroll.attendance.days import empty_summary, merge_days, problem_lines
 from payroll.core.labels import (
     DUPLICATE, LEFT, MANUAL_PAY, NEW_JOINER, NOT_IN_STAFF, NO_ROSTER_NAME, NOT_LINKED, PART_TIME,
-    VARYING_PAY, VARYING_PAY_NOTE, chinese_note,
+    VARYING_PAY, chinese_note,
 )
 from payroll.core.money import (
     BONUS_MONTHS,
@@ -854,6 +854,13 @@ def _period_text(info, window):
     )
 
 
+def owner_rows(frame):
+    """Rows for owners who enter their own pay. They never wait for 批准."""
+    if frame is None or "owner_pay" not in getattr(frame, "columns", []):
+        return pd.Series(False, index=getattr(frame, "index", None), dtype=bool)
+    return frame["owner_pay"].map(lambda value: str(value).strip().lower() in {"true", "1", "1.0", "y"})
+
+
 def _varying_pay(record, slip_name):
     texts = [_text(slip_name)]
     if record is not None:
@@ -1352,7 +1359,7 @@ def price_person(
     flags = []
     varying = _varying_pay(record, person.slip_name)
     if varying:
-        flags.append(VARYING_PAY_NOTE.format(amount=full_basic))
+        pass
     elif missing_record:
         flags.append(NOT_IN_STAFF)
     elif left:
@@ -1613,6 +1620,7 @@ def price_person(
         ),
         "show_on_review": employee_no not in outside_monthly,
         "show_not_on_slip": False,
+        "owner_pay": bool(varying),
         "detected_raw": _dump_detected(raw_detected),
     }
     return row, roster_name
