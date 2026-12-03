@@ -121,10 +121,12 @@ def _hhmm(value):
 def ot_clock_notes(days, text):
     """Clock-in and clock-out for each overtime day, shown beside 加班備註."""
     wanted = []
+    hours_for = {}
     for line in review_hours(text).splitlines():
-        match = re.match(r"(\d{1,2}/\d{1,2})\s*:", line)
-        if match and match.group(1) not in wanted:
+        match = re.match(r"(\d{1,2}/\d{1,2})\s*:\s*(\S+)", line)
+        if match and match.group(1) not in hours_for:
             wanted.append(match.group(1))
+            hours_for[match.group(1)] = match.group(2)
     if not wanted or days is None or not len(days):
         return []
     found = {}
@@ -147,6 +149,9 @@ def ot_clock_notes(days, text):
             parts.append(f"上班 {clock_in}")
         if clock_out:
             parts.append(f"下班 {clock_out}")
+        amount = hours_for.get(stamp)
+        if amount:
+            parts.append(f"{amount}小時")
         notes.append(f"{stamp} " + " ".join(parts))
     return notes
 

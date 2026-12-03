@@ -344,13 +344,9 @@ def _problem_card(info, book, staff_id, readonly):
                 st.session_state[memo_key] = hours
                 st.session_state[base_key] = hours
                 st.session_state[f"otkept-{book}-{staff_id}"] = True
-            elif st.session_state.get(memo_key) == st.session_state.get(base_key):
-                cleaned = review_hours(st.session_state.get(memo_key, ""))
-                if cleaned != st.session_state.get(memo_key) or (
-                    suggested and cleaned != hours and st.session_state.get(memo_key) == suggested
-                ):
-                    st.session_state[memo_key] = hours
-                    st.session_state[base_key] = hours
+            elif st.session_state.get(memo_key) == st.session_state.get(base_key) and st.session_state.get(memo_key) != hours:
+                st.session_state[memo_key] = hours
+                st.session_state[base_key] = hours
             days = _days_for(info, _text(row.roster_name))
             notes = ot_clock_notes(days, hours)
             for note in notes or [""]:

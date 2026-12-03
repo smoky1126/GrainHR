@@ -144,7 +144,7 @@ def test_the_overtime_note_includes_the_clock_times():
         {"Date": "2026-11-04", "DAKA in": "", "DAKA out": ""},
     ])
     notes = ot_clock_notes(days, text)
-    if notes != ["2/11 上班 09:00 下班 19:30"]:
+    if notes != ["2/11 上班 09:00 下班 19:30 1.5小時"]:
         raise SystemExit(notes)
     printed = slip_ot_lines("加班備註 2/11 上班 09:00 下班 19:30\n" + text)
     if printed != ["加班 (小時): 2", "2/11 : 1.5", "4/11 : 0.5"]:
