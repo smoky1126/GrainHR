@@ -156,8 +156,33 @@ def test_a_missing_or_lunch_clock_out_is_flagged():
     from datetime import date
     today = date.today().isoformat()
     summaries, _days = merge_days(_facts([(today, "07:00-23:59")]), _punches([(today, "07:00", "")]))
-    if summaries["Ada"]["cctv_out_dates"]:
+    if summaries["Ada"]["cctv_out_dates"] or summaries["Ada"]["missing_dates"]:
         raise SystemExit("a shift still going today is not a missing clock-out yet")
+    summaries, days = merge_days(_facts([(today, "23:00-23:59")]), _punches([(today, "", "")]))
+    if summaries["Ada"]["missing_dates"] or summaries["Ada"]["cctv_dates"] or list(days["Status"]) != ["未上班"]:
+        raise SystemExit(("a shift that has not started today is not flagged", summaries["Ada"], list(days["Status"])))
+
+
+def test_the_last_punch_at_the_roster_end_counts_whichever_button_was_pressed():
+    facts = _facts([
+        ("2026-11-02", "7:30-17:00"),
+        ("2026-11-15", "7:30-17:00"),
+        ("2026-11-16", "07:45-17:15"),
+    ])
+    punches = {"__names__": {"Ada"}}
+    for day, clock_in, clock_out, clocks in (
+        ("2026-11-02", "7:18", "", [("上班", "7:18"), ("上班", "17:02")]),
+        ("2026-11-15", "7:18", "13:46", [("上班", "7:18"), ("上班", "12:47"), ("下班", "13:46"), ("上班", "17:02")]),
+        ("2026-11-16", "", "16:17", [("下班", "12:00"), ("上班", "14:01"), ("下班", "16:17")]),
+    ):
+        punches[("Ada", day)] = {"in": clock_in, "out": clock_out, "place": "", "code": "", "clocks": clocks}
+    summaries, days = merge_days(facts, punches)
+    if summaries["Ada"]["cctv_out_dates"]:
+        raise SystemExit(summaries["Ada"]["cctv_out_dates"])
+    if list(days["DAKA out"])[:2] != ["17:02", "17:02"]:
+        raise SystemExit(list(days["DAKA out"]))
+    if summaries["Ada"]["cctv_dates"] != "16/11 上班缺卡":
+        raise SystemExit(("a lunch-time first punch is still a forgotten clock-in", summaries["Ada"]["cctv_dates"]))
 
 
 def test_cctv_early_leave_is_charged_once_checked():
@@ -282,6 +307,7 @@ def main():
     test_real_punches_follow_clock_in_and_clock_out()
     test_after_lunch_clock_in_and_no_clock_in_are_flagged()
     test_a_missing_or_lunch_clock_out_is_flagged()
+    test_the_last_punch_at_the_roster_end_counts_whichever_button_was_pressed()
     test_cctv_early_leave_is_charged_once_checked()
     test_cctv_minutes_replace_the_punch_lateness()
     test_the_slip_lists_each_late_day_and_early_leave()

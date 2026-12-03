@@ -851,6 +851,20 @@ def save_adjustments(path, month, book, lines, meta, dirty=True, updated_at=None
     return when
 
 
+def adjustment_pending(path):
+    """True while a save to these lines has not been copied out to Excel yet."""
+    db = _connect(create=False)
+    if db is None:
+        return False
+    try:
+        row = db.execute(
+            "SELECT 1 FROM adjustment_dirty WHERE path = ?", (_adjustment_key(path),),
+        ).fetchone()
+    finally:
+        db.close()
+    return row is not None
+
+
 def dirty_adjustments():
     db = _connect(create=False)
     if db is None:

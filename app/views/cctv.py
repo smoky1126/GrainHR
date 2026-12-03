@@ -307,6 +307,37 @@ def _first_label(text):
     return match.group(1) if match else ""
 
 
+def unanswered(labels, late_marks, early_marks):
+    """Pending labels such as 18/11上班 that have no saved CCTV answer yet."""
+    left = []
+    for label in labels:
+        day = _first_label(label)
+        marks = early_marks if label.endswith("下班") else late_marks
+        if day and day in marks:
+            continue
+        left.append(label)
+    return left
+
+
+def _saved_marks(booked):
+    """Saved CCTV answers by staff id. A draft being rebuilt may not show them yet."""
+    from payroll.pay.lines import load
+    from payroll.pay.payroll import parse_cctv
+
+    try:
+        lines, _meta = load(booked)
+    except (OSError, ValueError, SystemExit):
+        return {}
+    if lines is None or "staff_id" not in getattr(lines, "columns", []):
+        return {}
+    found = {}
+    for _, line in lines.iterrows():
+        staff_id = _text(line.get("staff_id"))
+        if staff_id:
+            found[staff_id] = (parse_cctv(line.get("cctv_late")), parse_cctv(line.get("cctv_early")))
+    return found
+
+
 def _open_months(today):
     from payroll.core.history import is_issued
 
@@ -343,8 +374,19 @@ def home_panel():
             rows = draft[draft["cctv_pending"].map(_text).ne("")]
             if "pay_this" in rows.columns:
                 rows = rows[rows["pay_this"].astype(bool)]
+            saved = _saved_marks(book_info(info, book)) if len(rows) else {}
             for _, row in rows.iterrows():
                 labels = [part for part in _text(row.get("cctv_pending")).split("、") if part]
+                staff_id = _text(row.get("staff_id"))
+                late_marks, early_marks = saved.get(staff_id, ({}, {}))
+                labels = unanswered(labels, late_marks, early_marks)
+                if not labels:
+                    continue
+                if staff_id in saved:
+                    from payroll.pay.payroll import cctv_text
+                    row = row.copy()
+                    row["cctv_late"] = cctv_text(late_marks)
+                    row["cctv_early"] = cctv_text(early_marks)
                 oldest = max((_age(_first_label(label), today, year) for label in labels), default=0)
                 waiting.append((oldest, key, info, book, row, labels))
     with st.container(border=True):

@@ -331,8 +331,11 @@ def board_status(row, day, now=None):
     now = now or datetime.now()
     if expected(row) and _clocked_in(row) and not _clocked_out(row) and day == now.date():
         return "在工作"
-    if expected(row) and not _clocked_in(row) and day == now.date() and not missed(row, day, now):
-        return "未上班"
+    if expected(row) and not _clocked_in(row) and day == now.date():
+        if not missed(row, day, now):
+            return "未上班"
+        from payroll.core.labels import STATUS
+        return STATUS["missing punch"] if not _clocked_out(row) else _text(row.get("Status"))
     return _text(row.get("Status"))
 
 

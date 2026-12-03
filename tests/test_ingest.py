@@ -178,6 +178,25 @@ def test_every_shop_saved_again_recalculates_only_the_edited_person():
         _fail(("files already read must still count as built", nothing))
 
 
+def test_a_save_waiting_for_export_is_not_replaced_by_the_workbook():
+    import time
+
+    import pandas as pd
+
+    from payroll.core.excel_io import save_excel
+    from payroll.pay.lines import load_path
+
+    path = DATA / "adjust-race.xlsx"
+    meta = pd.DataFrame([{"pay_date": "", "salary_reference": "", "allowance_reference": ""}])
+    save_excel(path, sheets={"lines": pd.DataFrame([{"staff_id": "1", "cctv_late": ""}]), "meta": meta})
+    store.save_adjustments(path, "2026-11", "bg", pd.DataFrame([{"staff_id": "1", "cctv_late": "18/11:30"}]), meta)
+    later = time.time() + 30
+    os.utime(path, (later, later))
+    lines, _meta = load_path(path, "2026-11", "bg")
+    if str(lines.iloc[0]["cctv_late"]) != "18/11:30":
+        _fail(("the CCTV answer was replaced by the older workbook", lines.to_dict("records")))
+
+
 def test_a_roster_saved_again_with_the_same_shifts_rebuilds_nothing():
     from payroll.core.settings import app_version
     from payroll.ingest import worker
@@ -261,6 +280,7 @@ if __name__ == "__main__":
     test_only_a_changed_roster_name_is_recalculated()
     test_every_shop_saved_again_recalculates_only_the_edited_person()
     test_a_roster_saved_again_with_the_same_shifts_rebuilds_nothing()
+    test_a_save_waiting_for_export_is_not_replaced_by_the_workbook()
     test_a_newer_roster_file_is_waiting_and_this_process_is_not_stopped()
     test_roster_day_comes_from_the_database()
     test_frame_round_trip()

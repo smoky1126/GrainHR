@@ -19,7 +19,9 @@ def load_path(path, month="", book=""):
     path = Path(path)
     stored = store.load_adjustments(path)
     excel_time = f"{path.stat().st_mtime:.6f}" if path.exists() else ""
-    if stored is not None and (not excel_time or float(excel_time) <= float(stored[2]) + 1):
+    if stored is not None and (
+        not excel_time or float(excel_time) <= float(stored[2]) + 1 or store.adjustment_pending(path)
+    ):
         return stored[0], stored[1]
     if not path.exists():
         return pd.DataFrame(), pd.DataFrame([{"pay_date": "", "salary_reference": "", "allowance_reference": ""}])

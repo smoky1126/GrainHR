@@ -203,6 +203,36 @@ def _metrics(roster, clock_in, clock_out):
     return late, early, overtime, left_very_early
 
 
+FIT_MINUTES = 60
+
+
+def roster_fit_clocks(roster, clocks, clock_in, clock_out):
+    """The first and last punch of the day count as clock-in and clock-out when their
+    times fit the roster, whichever button was pressed. Lunch punches stay ignored.
+
+    A first punch far after the roster start is still a forgotten clock-in.
+    """
+    times = sorted(
+        (minutes, clock)
+        for minutes, clock in ((_minutes(clock), clock) for _kind, clock in clocks or [])
+        if minutes is not None
+    )
+    match = SHIFT.search(_text(roster))
+    if len(times) < 2 or not match:
+        return clock_in, clock_out
+    start_text, end_text = match.group(0).split("-")
+    start, end = _minutes(start_text), _minutes(end_text)
+    if start is None or end is None or end <= start:
+        return clock_in, clock_out
+    first, last = times[0], times[-1]
+    arrived, left = _minutes(clock_in), _minutes(clock_out)
+    if first[0] <= start + FIT_MINUTES and (arrived is None or first[0] < arrived):
+        clock_in = first[1]
+    if last[0] >= end - FIT_MINUTES and (left is None or last[0] > left):
+        clock_out = last[1]
+    return clock_in, clock_out
+
+
 def memo_source(roster, clock_in, clock_out):
     """Why this day is in the OT memo. Blank when the day did not add hours."""
     _late, early, overtime, _left_very_early = _metrics(roster, clock_in, clock_out)
@@ -419,6 +449,13 @@ def merge_days(facts, punches, assume_until=None):
         if jumped:
             chosen_shop = f"{_text(morning.get('shop'))}、{_text(afternoon.get('shop'))}"
             roster_cell = f"{_text(morning.get('roster'))} / {_text(afternoon.get('roster'))}"
+        elif kind == "shift" and not two_shifts:
+            fitted = roster_fit_clocks(chosen.get("roster"), punch.get("clocks"), clock_in, clock_out)
+            if fitted != (clock_in, clock_out):
+                clock_in, clock_out = fitted
+                has_in, has_out = bool(clock_in), bool(clock_out)
+                if has_in and has_out and chosen_shop:
+                    person["punched_shops"].add(chosen_shop)
         late = early = overtime = 0
         leave_kind = ""
         cctv = False
@@ -480,6 +517,8 @@ def merge_days(facts, punches, assume_until=None):
                     status = f"{status}、異地打卡" if status else "異地打卡"
         elif kind == "shift" and str(date)[:10] > today_iso:
             status = "未到"
+        elif kind == "shift" and str(date)[:10] == today_iso and not has_in and not has_out:
+            status = "未上班"
         elif kind == "shift" and not has_in and not has_out:
             status = STATUS["missing punch"]
             person["missing"].append(punch_label(label))
@@ -506,8 +545,11 @@ def merge_days(facts, punches, assume_until=None):
             if two_shifts and morning is not None:
                 roster_for_late = morning.get("roster")
             late = _arrival_late(roster_for_late, clock_in)
-            status = STATUS["missing clock-out"]
-            person["missing"].append(punch_label(label, "out"))
+            if str(date)[:10] >= today_iso:
+                status = "在工作"
+            else:
+                status = STATUS["missing clock-out"]
+                person["missing"].append(punch_label(label, "out"))
             if late:
                 person["late"] += late
                 person["late_dates"].append(f"{label} {int(late)}分鐘")
