@@ -10,7 +10,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import pandas as pd
 from openpyxl import Workbook
 
-from payroll.core.config import parse_month, scratch_dir
+from payroll.core.config import book_info, parse_month, scratch_dir
 
 
 def _same(left, right):
@@ -36,7 +36,7 @@ def _same(left, right):
     return None
 
 
-def _month(folder, days):
+def _month(folder, days, book_name="bg"):
     home = scratch_dir(folder)
     os.environ["PAYROLL_HOME"] = str(home)
     os.environ["PAYROLL_STAFF"] = str(home / "staff.xlsx")
@@ -50,13 +50,14 @@ def _month(folder, days):
     book.save(home / "staff.xlsx")
     data = home / "data"
     data.mkdir(parents=True, exist_ok=True)
-    pd.DataFrame([{
+    table = pd.DataFrame([{
         "employee_no": "C1", "staff_id": "243-1", "slip_name": "全勤", "roster_name": "Ada",
         "basic_salary": 20000, "scheme": "mpf", "rent_rate": 0, "rent_base": "basic",
         "water": 0, "bonus_eligible": 1, "rest_days_month": 4,
         "allowance_desc": "", "allowance_amount": 0, "allowance_note": "", "allowance_section": "",
-    }]).to_excel(data / "pay_table.xlsx", index=False)
-    info = parse_month("2026-11")
+    }])
+    table.to_excel(data / ("pay_table.xlsx" if book_name == "bg" else f"pay_table_{book_name}.xlsx"), index=False)
+    info = book_info(parse_month("2026-11"), book_name)
     info["folder"].mkdir(parents=True, exist_ok=True)
     info["system"].mkdir(parents=True, exist_ok=True)
     facts = []
@@ -101,6 +102,24 @@ def test_a_refused_overtime_day_is_not_paid_or_printed():
         raise SystemExit(full[["ot_days", "ot_refused"]].to_dict())
     if abs(float(full["ot_pay"]) - paid_both * 2 / 3) > 0.05:
         raise SystemExit((paid_both, full["ot_pay"]))
+
+
+def test_office_staff_have_no_overtime_to_review():
+    info = _month("reprice-office", (
+        (4, "09:00-18:00", "09:00", "19:00"),
+        (5, "09:00-18:00", "09:00", "20:00"),
+    ), book_name="admin")
+    from app.state import problem_people
+    from payroll.pay.payroll import build_draft
+    draft = build_draft(info, write=False)
+    row = draft.iloc[0]
+    shown = row[["ot_hours_detected", "ot_suggest", "ot_days", "ot_pay"]].to_dict()
+    if float(row["ot_hours_detected"]) or str(row["ot_suggest"]) or str(row["ot_days"]) or float(row["ot_pay"]):
+        raise SystemExit(("office overtime", shown))
+    if "加班" in str(row["review"]):
+        raise SystemExit(("office overtime note", row["review"]))
+    if "243-1" in set(problem_people(draft)["staff_id"].astype(str)):
+        raise SystemExit(("office overtime listed for 審核", row["review"]))
 
 
 def test_one_person_matches_a_full_draft():
@@ -154,6 +173,7 @@ def test_one_person_matches_a_full_draft():
 def main():
     test_one_person_matches_a_full_draft()
     test_a_refused_overtime_day_is_not_paid_or_printed()
+    test_office_staff_have_no_overtime_to_review()
     print("reprice ok")
     return 0
 

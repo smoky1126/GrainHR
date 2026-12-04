@@ -186,6 +186,14 @@ def refuse_overtime(detected, refused):
     return detected
 
 
+def no_overtime(detected):
+    """Office staff are never paid overtime, so there is nothing to review or cover lateness with."""
+    detected = dict(detected)
+    detected["ot_dates"] = []
+    detected["ot_hours"] = 0.0
+    return detected
+
+
 def suggest_ot(detected):
     """Overtime hours for the 審核 box. Clock times are shown beside the heading."""
     if not detected:
@@ -1149,6 +1157,8 @@ def price_person(
         detected = empty_summary()
     raw_detected = copy.deepcopy(detected)
     detected = copy.deepcopy(raw_detected)
+    if book == "admin":
+        detected = no_overtime(detected)
     all_overtime = "" if left or manual_case else suggest_ot(detected)
     ot_refused = [] if left else parse_ot_refused(adj.get("ot_refused"))
     detected = refuse_overtime(detected, set(ot_refused))
