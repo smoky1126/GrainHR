@@ -65,6 +65,24 @@ def early_keys(info):
     return ids, numbers
 
 
+def without_paid_early(rows, pay_table, info):
+    """Pay-sheet rows minus anyone already paid early this month, and those people's names."""
+    ids, numbers = early_keys(info)
+    if not ids and not numbers:
+        return rows, []
+    staff_ids = {}
+    if "staff_id" in pay_table.columns:
+        staff_ids = {
+            _text(number): _text(staff_id)
+            for number, staff_id in zip(pay_table["employee_no"], pay_table["staff_id"])
+        }
+    paid = rows["employee_no"].map(
+        lambda number: _text(number) in numbers or staff_ids.get(_text(number), "") in ids
+    )
+    names = [_text(row.get("slip_name")) or _text(row.get("employee_no")) for _, row in rows[paid].iterrows()]
+    return rows[~paid].copy(), names
+
+
 def early_employee_nos(info):
     _ids, numbers = early_keys(info)
     return numbers

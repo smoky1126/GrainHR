@@ -574,6 +574,35 @@ def test_a_compiled_slip_stays_on_the_leaver_list():
         raise SystemExit(people)
 
 
+def test_salary_sheet_leaves_out_people_paid_early():
+    from payroll.core.config import scratch_dir
+    from payroll.core.excel_io import save_excel
+    from payroll.pay.early import COLUMNS, without_paid_early
+    folder = scratch_dir("early-sheet")
+    system = folder / "system"
+    system.mkdir()
+    rows = pd.DataFrame([
+        {"employee_no": "ESL010", "slip_name": "Ann"},
+        {"employee_no": "ESL011", "slip_name": "Ben"},
+        {"employee_no": "ESL012", "slip_name": "Cy"},
+    ])
+    table = pd.DataFrame([
+        {"employee_no": "ESL010", "staff_id": "243-30"},
+        {"employee_no": "ESL011", "staff_id": "243-31"},
+        {"employee_no": "ESL012", "staff_id": "243-32"},
+    ])
+    kept, names = without_paid_early(rows, table, {"system": system})
+    if len(kept) != 3 or names:
+        raise SystemExit((kept, names))
+    save_excel(system / "early_paid.xlsx", pd.DataFrame([
+        {"employee_no": "ESL010", "staff_id": "", "name": "Ann", "kind": "full", "book": "bg"},
+        {"employee_no": "", "staff_id": "243-32", "name": "Cy", "kind": "full", "book": "bg"},
+    ]).reindex(columns=COLUMNS))
+    kept, names = without_paid_early(rows, table, {"system": system})
+    if list(kept["employee_no"]) != ["ESL011"] or names != ["Ann", "Cy"]:
+        raise SystemExit((kept, names))
+
+
 def test_a_later_contract_does_not_pay_the_gap_month():
     import os
     from payroll.core.config import scratch_dir
@@ -777,6 +806,7 @@ def main():
     test_breakdown_lists_rest_days_and_statutory_holidays()
     test_editing_an_issued_slip_updates_the_amount_and_does_not_add_another_pay()
     test_a_compiled_slip_stays_on_the_leaver_list()
+    test_salary_sheet_leaves_out_people_paid_early()
     test_a_typed_bonus_is_paid_once_on_the_last_slip()
     test_chosen_last_day_ends_the_pay_window()
     print("early pay checks ok")

@@ -167,6 +167,14 @@ def _salary_editor(info, readonly):
         return
     rows = pay_sheet_rows(staff, table, info)
     rows = rows[rows["problem"].astype(str) != NEW_JOINER].copy()
+    from payroll.pay.early import without_paid_early
+    try:
+        rows, paid_early = without_paid_early(rows, table, info)
+    except SystemExit as error:
+        st.error(str(error))
+        return
+    if paid_early:
+        st.caption(f"已提前出糧，不在薪金表：{'、'.join(paid_early)}")
     scheme_options = ["", *SCHEME.values()]
     def _one_of(value, mapping, options):
         text = _show_choice(mapping, value)
