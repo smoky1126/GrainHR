@@ -23,7 +23,11 @@ if [ -f "$ROOT/deploy/install_ingest.sh" ]; then
 fi
 echo "Stopping GrainHR..."
 sudo timeout 25 systemctl stop grainhr || true
+# A running update holds files open on the mount, and the mount cannot be released under it.
+sudo timeout 60 systemctl stop grainhr-ingest.service || true
 if systemctl cat grainhr-drive.service >/dev/null 2>&1; then
+  mount="${GRAINHR_DRIVE_MOUNT:-/srv/grainhr/hr}"
+  drive_changed=0
   drive_file="$(systemctl show -P FragmentPath grainhr-drive.service || true)"
   if [ -n "$drive_file" ] && [ -f "$drive_file" ] && grep -q 'dir-cache-time 1000h' "$drive_file"; then
     sudo sed -i \
@@ -31,10 +35,28 @@ if systemctl cat grainhr-drive.service >/dev/null 2>&1; then
       -e 's/--poll-interval 30s/--poll-interval 15s/' \
       -e 's/--vfs-cache-max-age 720h/--vfs-cache-max-age 1m/' \
       "$drive_file"
-    sudo systemctl daemon-reload
+    drive_changed=1
   fi
-  echo "Refreshing the Drive mount..."
-  sudo timeout 30 systemctl restart grainhr-drive || echo "Drive mount was left as it is."
+  # rclone refuses to start on a mount left behind by a process that died.
+  stale_conf=/etc/systemd/system/grainhr-drive.service.d/stale.conf
+  if [ ! -f "$stale_conf" ]; then
+    sudo mkdir -p "$(dirname "$stale_conf")"
+    printf '[Service]\nExecStartPre=-/bin/fusermount -uz %s\n' "$mount" | sudo tee "$stale_conf" >/dev/null
+    drive_changed=1
+  fi
+  sudo systemctl daemon-reload
+  if ! timeout 10 ls "$mount" >/dev/null 2>&1; then
+    echo "Drive mount is not answering. Remounting..."
+    sudo fusermount -uz "$mount" 2>/dev/null || sudo umount -l "$mount" 2>/dev/null || true
+    drive_changed=1
+  fi
+  if [ "$drive_changed" = 1 ] || ! systemctl is-active --quiet grainhr-drive; then
+    echo "Restarting the Drive mount..."
+    sudo timeout 30 systemctl restart grainhr-drive || echo "Drive mount was left as it is."
+  fi
+  if ! timeout 20 ls "$mount" >/dev/null 2>&1; then
+    echo "WARNING: the Drive mount at $mount is not readable. Check: sudo journalctl -u grainhr-drive -n 30" >&2
+  fi
 fi
 echo "Starting GrainHR..."
 sudo systemctl start grainhr

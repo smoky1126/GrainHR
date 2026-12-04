@@ -56,6 +56,48 @@ def test_hr_cannot_see_office_pay():
         _fail(shown.to_dict("records"))
 
 
+def test_dropped_drive_mount_does_not_crash_startup():
+    import os
+    from payroll.core import settings
+
+    folder = ROOT / "_tmp" / "mount-down"
+    folder.mkdir(parents=True, exist_ok=True)
+    staff = folder / "Staff Record"
+    company = folder / "company.toml"
+    company.write_text(
+        "[server]\nwindows_root = ''\nlinux_root = ''\n\n[paths]\n"
+        f"staff_record = '{staff.as_posix()}'\nroster_copies = ''\n",
+        encoding="utf-8",
+    )
+    old = os.environ.get("PAYROLL_COMPANY")
+    os.environ["PAYROLL_COMPANY"] = str(company)
+    settings._loaded.update(path=None, stamp=None, data=None)
+    real = Path.exists
+
+    def dropped(self):
+        if self == staff:
+            raise OSError(107, "Transport endpoint is not connected")
+        return real(self)
+
+    Path.exists = dropped
+    try:
+        found = settings.path_for("staff_record")
+        if found != staff:
+            _fail(found)
+        if settings.paths_for("staff_record") != []:
+            _fail(settings.paths_for("staff_record"))
+        flags = dict(settings.configured_paths("staff_record"))
+        if flags.get(staff) is not False:
+            _fail(flags)
+    finally:
+        Path.exists = real
+        if old is None:
+            os.environ.pop("PAYROLL_COMPANY", None)
+        else:
+            os.environ["PAYROLL_COMPANY"] = old
+        settings._loaded.update(path=None, stamp=None, data=None)
+
+
 def test_unknown_role_is_hr_and_viewer_is_not_a_role():
     if role_for("not-a-real-user") not in {"hr", "admin"}:
         _fail(role_for("not-a-real-user"))
@@ -64,5 +106,6 @@ def test_unknown_role_is_hr_and_viewer_is_not_a_role():
 if __name__ == "__main__":
     test_paths_keep_the_folder_boundary()
     test_hr_cannot_see_office_pay()
+    test_dropped_drive_mount_does_not_crash_startup()
     test_unknown_role_is_hr_and_viewer_is_not_a_role()
     print("cloud ok")

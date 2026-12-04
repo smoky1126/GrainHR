@@ -270,14 +270,22 @@ def _stored_path(text):
     return translate_root(raw, server.get("windows_root"), server.get("linux_root"))
 
 
+def reachable(path):
+    """False when the folder is missing. A dropped Drive mount raises instead of saying so."""
+    try:
+        return path.exists()
+    except OSError:
+        return False
+
+
 def _on_this_pc(path):
     """Google Drive may use another drive letter on another PC."""
     if os.name != "nt":
         return path
-    if path.exists() or not path.drive or path.drive.upper() == CODE_ROOT.drive.upper():
+    if reachable(path) or not path.drive or path.drive.upper() == CODE_ROOT.drive.upper():
         return path
     moved = Path(CODE_ROOT.drive + str(path)[len(path.drive):])
-    return moved if moved.exists() else path
+    return moved if reachable(moved) else path
 
 
 def map_server_path(text, windows_root, linux_root):
@@ -321,17 +329,17 @@ def path_for(name):
     paths = _resolved_paths(name)
     if not paths:
         return None
-    return next((found for found in paths if found.exists()), paths[0])
+    return next((found for found in paths if reachable(found)), paths[0])
 
 
 def paths_for(name):
     """Folders that exist. roster_copies and daka_inbox may list more than one."""
-    return [path for path in _resolved_paths(name) if path.exists()]
+    return [path for path in _resolved_paths(name) if reachable(path)]
 
 
 def configured_paths(name):
     """Each configured folder and whether it is on this computer."""
-    return [(path, path.exists()) for path in _resolved_paths(name)]
+    return [(path, reachable(path)) for path in _resolved_paths(name)]
 
 
 def daka():
