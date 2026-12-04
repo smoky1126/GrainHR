@@ -449,6 +449,7 @@ def slip_content(row, info=None):
         ),
         "rest_month": _days(_num(row, "rest_entitlement")),
         "opening_rest": _days(_num(row, "opening_rest")),
+        "unused_rest": "" if _text(row, "book") == "admin" else _days(_num(row, "unused_rest")),
         "holiday_title": "公眾假期 Public holiday" if _text(row, "book") == "admin" else "法定假期 Statutory holiday",
         "holiday_dates": _holiday_dates(row, info),
         "unpaid_days": _num(row, "unpaid_days"),
@@ -772,56 +773,47 @@ def month_zip(info, draft):
     return buffer.getvalue()
 
 
+_GREY = (90, 90, 90)
+_ROW = 14
+_LABEL = 112
+
+
 def _draw(pdf, content):
+    """Every box splits at the same middle line, and money sits in fixed columns, like the old slips."""
     left, right = 36, 559
     width = right - left
-    mid = left + width * 0.56
+    mid = left + width / 2
+    pdf.set_line_width(0.6)
     if content["logo"]:
         pdf.image(str(content["logo"]), x=right - 156, y=18, w=150)
         _text_at(pdf, left, 30, right - left - 160, 18, content["company"], 11, "C")
     else:
         _text_at(pdf, left, 30, width, 18, content["company"], 11, "C")
     y = 72
-    y = _pair(pdf, left, y, width, "Employee 員工:", content["name"], content["nickname"])
+    y = _pair(pdf, left, y, "Employee 員工:", content["name"], content["nickname"])
     if content.get("employee_no"):
-        y = _pair(pdf, left, y, width, "員工編號 Staff No.:", content["employee_no"], "")
-    y = _pair(pdf, left, y, width, "Department 部門:", content["department"], "")
-    y += 6
-    _text_at(pdf, left, y, width, 14, "Salary Slip 薪酬單", 11, "C")
-    y += 16
-    _text_at(pdf, mid, y, right - mid, 13, "Confidential File No.:", 8, "L")
-    _text_at(pdf, mid + 130, y, right - mid - 130, 13, content["file_no"], 8, "R")
-    y += 14
-    y = _pair(pdf, left, y, width, "Position 職位:", content["position"], "")
-    y = _pair(pdf, left, y, width, "Join Date 入職日期:", content["join_date"], "")
-    box_top = y
-    pdf.set_font("slip", size=8)
-    for line in (
-        f"上月剩餘例假 Last month rest day: {content.get('opening_rest') or '0'} Day(s)",
-        f"已放假 Rest day taken: {content.get('rest_taken') or ''}",
-        f"本月例假 Rest day: {content.get('rest_month') or '0'} Day(s)",
-        f"{content.get('holiday_title') or '法定假期 Statutory holiday'}: {content.get('holiday_dates') or '無'}",
-    ):
-        pdf.set_xy(left + 4, y)
-        pdf.multi_cell(right - left - 8, 11, line)
-        y = pdf.get_y() + 1
-    y = _leave_row(pdf, left, y, right, mid, "Payment Period 計薪周期:", content["period"], content["unused_label"], content["unused_days"])
-    y = _leave_row(pdf, left, y, right, mid, "Sick Leave 病假:", _day_text(content["sick_days"]), "Annual Leave 年假:", content["annual_taken"], content["annual_dates"])
-    y = _leave_row(pdf, left, y, right, mid, "NPL 無薪假:", _day_text(content["unpaid_days"]), "Birthday Leave 生日假:", content["birthday_days"])
-    pdf.rect(left, box_top - 2, width, y - box_top + 4)
-    y += 12
-    y = _pay_box(pdf, left, y, right, mid, content)
-    y = _autopay(pdf, left, y + 4, right, content["pay_date"], content["salary_reference"])
-    y += 12
+        y = _pair(pdf, left, y, "員工編號 Staff No.:", content["employee_no"], "")
+    y = _pair(pdf, left, y, "Department 部門:", content["department"], "")
+    y += 4
+    _text_at(pdf, left, y, width, 16, "Salary Slip 薪酬單", 12, "C", bold=True)
+    y += 22
+    y = _info_row(pdf, left, mid, right, y, "Position 職位:", content["position"],
+                  "Confidential File No.:", content["file_no"])
+    y = _info_row(pdf, left, mid, right, y, "Join Date 入職日期:", content["join_date"],
+                  "Payment Period 計薪周期:", content["period"])
+    y = _leave_grid(pdf, left, mid, right, y + 4, content)
+    y = _pay_box(pdf, left, y + 12, right, mid, content)
+    y = _totals(pdf, left, y + 6, right, mid, content)
+    y = _autopay(pdf, left, y + 3, right, content["pay_date"], content["salary_reference"])
     if allowance_rows(content):
-        y = _allowance_box(pdf, left, y, right, content)
+        y = _allowance_box(pdf, left, y + 8, right, mid, content)
         if content["allowance_reference"]:
-            y = _autopay(pdf, left, y + 4, right, content["pay_date"], content["allowance_reference"])
+            y = _autopay(pdf, left, y + 3, right, content["pay_date"], content["allowance_reference"])
     if content.get("bonus_lines"):
-        y = _bonus_box(pdf, left, y + 10, right, content["bonus_lines"])
-    y = _detail_box(pdf, left, y + 14, right, content)
+        y = _bonus_box(pdf, left, y + 8, right, mid, content["bonus_lines"])
+    y = _detail_box(pdf, left, y + 10, right, content)
     pdf.set_text_color(0, 0, 0)
-    _text_at(pdf, left, min(y + 16, 800), width, 12, FOOTER, 7, "C")
+    _text_at(pdf, left, min(y + 14, 806), width, 12, FOOTER, 7, "C")
 
 
 def _day_text(days, dates=""):
@@ -831,84 +823,138 @@ def _day_text(days, dates=""):
     return text
 
 
-def _pair(pdf, left, y, width, label, value, extra):
-    _text_at(pdf, left, y, 118, 13, label, 8, "L")
-    _text_at(pdf, left + 120, y, 220, 13, value, 8, "L")
+def _count(dates):
+    text = str(dates or "").strip()
+    if not text or text in {"無", "nan"}:
+        return 0
+    return len([part for part in re.split(r"[、,，]", text) if part.strip()])
+
+
+def _pair(pdf, left, y, label, value, extra):
+    _text_at(pdf, left, y, _LABEL, 13, label, 8, "L")
+    _text_at(pdf, left + _LABEL, y, 260, 13, value, 8, "L", fit=True)
     if extra:
-        _text_at(pdf, left + 340, y, 80, 13, extra, 8, "L")
+        _text_at(pdf, left + _LABEL + 266, y, 100, 13, extra, 8, "L")
     return y + 14
 
 
-def _leave_row(pdf, left, y, right, mid, left_label, left_value, right_label, right_days, right_dates=""):
-    """Dates go on the next line so they do not run into the day count."""
-    _text_at(pdf, left + 4, y, 130, 13, left_label, 8, "L")
-    _text_at(pdf, left + 136, y, mid - left - 144, 13, left_value, 8, "L", fit=True)
-    _text_at(pdf, mid + 4, y, right - mid - 90, 13, right_label, 8, "L", fit=True)
-    day = _day_text(right_days) if not isinstance(right_days, str) else right_days
-    _text_at(pdf, right - 78, y, 72, 13, day, 8, "R")
-    y += 15
-    dates = "" if right_dates is None else str(right_dates).strip()
-    if dates and dates.lower() != "nan":
-        pdf.set_xy(mid + 4, y)
-        pdf.set_font("slip", size=7)
-        pdf.multi_cell(right - mid - 8, 10, dates)
-        y = pdf.get_y() + 2
+def _info_row(pdf, left, mid, right, y, left_label, left_value, right_label, right_value):
+    _text_at(pdf, left, y, _LABEL, 13, left_label, 8, "L")
+    _text_at(pdf, left + _LABEL, y, mid - left - _LABEL - 6, 13, left_value, 8, "L", fit=True)
+    _text_at(pdf, mid + 5, y, 110, 13, right_label, 8, "L")
+    _text_at(pdf, mid + 115, y, right - mid - 120, 13, right_value, 8, "R", fit=True)
+    return y + 14
+
+
+def _cell(pdf, x, y, width, label, value):
+    """A label on the left of the cell and its day count on the right."""
+    _text_at(pdf, x + 5, y, width - 72, _ROW, label, 8, "L", fit=True)
+    _text_at(pdf, x + width - 68, y, 63, _ROW, value, 8, "R")
+
+
+def _day_numbers(text):
+    """3/11、4/11 becomes 3, 4. The leave table only lists days of this month."""
+    shown = re.sub(r"(\d{1,2})/\d{1,2}", r"\1", str(text or ""))
+    return re.sub(r"\s*[、,，]\s*", ", ", shown)
+
+
+def _leave_grid(pdf, left, mid, right, y, content):
+    taken = _day_numbers(content.get("rest_taken"))
+    holidays = _day_numbers(content.get("holiday_dates")) or "無"
+    annual = _day_numbers(content.get("annual_dates"))
+    title = content.get("holiday_title") or "法定假期 Statutory holiday"
+    unused_rest = content.get("unused_rest", "0")
+    rows_left = [
+        ("上月剩餘例假 Remaining Rest Day:", _day_text(content.get("opening_rest") or 0)),
+        ("本月例假 Rest Day:", _day_text(content.get("rest_month") or 0)),
+        (f"已放 Taken Rest Day: {taken}" if taken else "已放 Taken Rest Day:", _day_text(_count(taken))),
+        ("未使用例假 Unused Rest Day:", _day_text(unused_rest)) if unused_rest != "" else ("", ""),
+        (f"{title}: {holidays}", _day_text(_count(holidays))),
+    ]
+    unused = content["unused_days"]
+    rows_right = [
+        (content["unused_label"], unused if isinstance(unused, str) else _day_text(unused)),
+        (f"Annual Leave 年假: {annual}" if annual else "Annual Leave 年假:", _day_text(content["annual_taken"])),
+        ("Sick Leave 病假:", _day_text(content["sick_days"])),
+        ("NPL 無薪假:", _day_text(content["unpaid_days"])),
+        ("Birthday Leave 生日假:", _day_text(content["birthday_days"])),
+    ]
+    top = y
+    for (label_l, value_l), (label_r, value_r) in zip(rows_left, rows_right):
+        _cell(pdf, left, y, mid - left, label_l, value_l)
+        _cell(pdf, mid, y, right - mid, label_r, value_r)
+        y += _ROW
+    pdf.rect(left, top, right - left, y - top)
+    pdf.line(mid, top, mid, y)
     return y
+
+
+def _money_at(pdf, x_end, y, sign, amount, size=8, bold=False, height=12):
+    """HKD$ and the amount in the same two columns everywhere on the slip."""
+    _text_at(pdf, x_end - 118, y, 40, height, f"{sign}HKD$", size, "R", bold=bold)
+    _text_at(pdf, x_end - 76, y, 72, height, "" if amount is None else _money(amount), size, "R", bold=bold)
+
+
+def _note(pdf, x, y, width, text):
+    pdf.set_text_color(*_GREY)
+    pdf.set_xy(x, y)
+    pdf.set_font("slip", size=7)
+    pdf.multi_cell(width, 9, text)
+    pdf.set_text_color(0, 0, 0)
+    return pdf.get_y() + 2
 
 
 def _pay_box(pdf, left, y, right, mid, content):
+    _text_at(pdf, left, y, mid - left, 14, "Payment 收入", 9, "L", bold=True)
+    _text_at(pdf, mid + 5, y, right - mid, 14, "Deduction 扣除項目", 9, "L", bold=True)
+    y += 15
     top = y
-    _text_at(pdf, left + 6, y, mid - left, 14, "Payment 收入", 8, "C")
-    _text_at(pdf, mid, y, right - mid, 14, "Deduction  扣除項目", 8, "C")
-    y += 16
-    pdf.line(left, y, right, y)
-    split = y
+    pay_y = y + 4
     for label, amount, note in content["payments"]:
-        _text_at(pdf, left + 6, y, mid - left - 90, 12, label, 8, "L")
-        _text_at(pdf, mid - 86, y, 28, 12, "HKD$", 8, "L")
-        _text_at(pdf, mid - 78, y, 70, 12, _money(amount), 8, "R")
-        y += 12
+        _text_at(pdf, left + 5, pay_y, mid - left - 125, 12, label, 8, "L", fit=True)
+        _money_at(pdf, mid, pay_y, "", amount)
+        pay_y += 13
         if note:
-            pdf.set_text_color(70, 70, 70)
-            pdf.set_xy(left + 8, y)
-            pdf.set_font("slip", size=7)
-            pdf.multi_cell(mid - left - 16, 9, note)
-            pdf.set_text_color(0, 0, 0)
-            y = pdf.get_y() + 2
+            pay_y = _note(pdf, left + 10, pay_y, mid - left - 20, note)
+    cut_y = y + 4
     for kind, label, amount, note in deduction_sequence(content["deductions"], content.get("punch_marks")):
         if kind == "mark":
-            _text_at(pdf, mid + 6, split, right - mid - 12, 12, label, 8, "L", fit=True)
-            split += 13
+            _text_at(pdf, mid + 5, cut_y, right - mid - 10, 12, label, 8, "L", fit=True)
+            cut_y += 13
             continue
-        _text_at(pdf, mid + 6, split, right - mid - 90, 12, label, 8, "L")
-        _text_at(pdf, right - 86, split, 28, 12, "-HKD$", 8, "L")
-        _text_at(pdf, right - 78, split, 72, 12, _money(amount), 8, "R")
-        split += 13
+        _text_at(pdf, mid + 5, cut_y, right - mid - 125, 12, label, 8, "L", fit=True)
+        _money_at(pdf, right, cut_y, "-", amount)
+        cut_y += 13
         if note:
-            pdf.set_text_color(70, 70, 70)
-            pdf.set_xy(mid + 8, split)
-            pdf.set_font("slip", size=7)
-            pdf.multi_cell(right - mid - 14, 9, note)
-            pdf.set_text_color(0, 0, 0)
-            split = pdf.get_y() + 1
-    y = max(y, split) + 36
-    pdf.line(mid, top, mid, y)
-    pdf.line(left, y, right, y)
-    y = _total_line(pdf, left, y, right, "Subtotal 小計", "HKD$", content["subtotal"], 8)
+            cut_y = _note(pdf, mid + 10, cut_y, right - mid - 20, note)
+    bottom = max(pay_y, cut_y, top + 110) + 6
+    pdf.rect(left, top, right - left, bottom - top)
+    pdf.line(mid, top, mid, bottom)
+    return bottom
+
+
+def _totals(pdf, left, y, right, mid, content):
+    rate_left = mid - 60
+    rows = [("Subtotal 小計", "", "", content["subtotal"])]
     if content["mpf_employee"] or content["mpf_employer"]:
-        y = _total_line(pdf, left, y, right, "Employee MPF 強積金僱員供款  5%", "-HKD$", content["mpf_employee"], 8)
-        y = _total_line(pdf, left, y, right, "Employer MPF 強積金僱主供款  5%", "-HKD$", content["mpf_employer"], 8)
-    pdf.line(left, y, right, y)
-    y = _total_line(pdf, left, y, right, "Total 總收入", "HKD$", content["total"], 10)
+        rows.append(("Employee MPF 強積金僱員供款", "5%", "-", content["mpf_employee"]))
+        rows.append(("Employer MPF 強積金僱主供款", "5%", "+", content["mpf_employer"]))
+    top = y
+    for label, rate, sign, amount in rows:
+        _text_at(pdf, left + 5, y, rate_left - left - 10, _ROW, label, 8, "L")
+        if rate:
+            _text_at(pdf, rate_left, y, mid - rate_left, _ROW, rate, 8, "C")
+        _money_at(pdf, right, y, sign, amount, height=_ROW)
+        pdf.line(left, y + _ROW, right, y + _ROW)
+        y += _ROW
+    height = 20
+    _text_at(pdf, left + 5, y, rate_left - left - 10, height, "Total 總收入", 11, "L", bold=True)
+    _money_at(pdf, right, y, "", content["total"], size=11, bold=True, height=height)
+    y += height
     pdf.rect(left, top, right - left, y - top)
+    pdf.line(rate_left, top, rate_left, y - height)
+    pdf.line(mid, top, mid, y - height)
     return y
-
-
-def _total_line(pdf, left, y, right, label, currency, amount, size):
-    _text_at(pdf, left + 6, y, 280, 14, label, size, "L")
-    _text_at(pdf, right - 130, y, 46, 14, currency, size, "R")
-    _text_at(pdf, right - 82, y, 76, 14, _money(amount), size, "R")
-    return y + 14
 
 
 def _autopay(pdf, left, y, right, pay_date, reference):
@@ -917,8 +963,8 @@ def _autopay(pdf, left, y, right, pay_date, reference):
     if not when and not number:
         return y
     _text_at(
-        pdf, left + 6, y, right - left - 12, 12,
-        f"By Auto Pay 經自動轉賬 {when}  交易編號：{number}", 8, "L",
+        pdf, left, y, right - left, 12,
+        f"By Auto Pay 經自動轉賬 {when}  交易編號：{number}", 8, "L", bold=True,
     )
     return y + 14
 
@@ -928,14 +974,14 @@ def _detail_box(pdf, left, y, right, content):
     if not lines:
         return y
     top = y
-    _text_at(pdf, left + 6, y, right - left - 12, 12, "Others 其他", 8, "L")
-    y += 13
+    _text_at(pdf, left + 5, y + 2, right - left - 10, 12, "Others 其他", 8, "L", bold=True)
+    y += 15
     pdf.set_font("slip", size=7)
     for line in lines:
-        pdf.set_xy(left + 6, y)
-        pdf.multi_cell(right - left - 12, 10, line)
+        pdf.set_xy(left + 5, y)
+        pdf.multi_cell(right - left - 10, 10, line)
         y = pdf.get_y()
-        if y > 760:
+        if y > 770:
             break
     y += 4
     pdf.rect(left, top, right - left, y - top)
@@ -967,59 +1013,59 @@ def deduction_sequence(deductions, marks):
     return ordered
 
 
-def _allowance_box(pdf, left, y, right, content):
+def _allowance_box(pdf, left, y, right, mid, content):
     rows = allowance_rows(content)
     if not rows:
         return y
     top = y
-    _text_at(pdf, left + 6, y, 200, 13, "Allowance", 8, "L")
-    y += 13
+    _text_at(pdf, left + 5, y, mid - left, _ROW, "Allowance 津貼", 8, "L", bold=True)
+    y += _ROW
+    pdf.line(left, y, right, y)
     total = 0.0
     for label, amount, note in rows:
-        y = _allowance_line(pdf, left, y, label, amount, note)
+        _text_at(pdf, left + 5, y, mid - left - 10, _ROW, label, 8, "L")
+        if note:
+            pdf.set_text_color(*_GREY)
+            _text_at(pdf, mid + 5, y, right - mid - 130, _ROW, note, 7, "L", fit=True)
+            pdf.set_text_color(0, 0, 0)
+        _money_at(pdf, right, y, "", amount, height=_ROW)
         total += amount
-    pdf.line(left, y + 2, right, y + 2)
-    y += 4
-    _text_at(pdf, left + 120, y, 160, 14, "Total 總收入", 10, "R")
-    _text_at(pdf, left + 286, y, 40, 14, "HKD$", 10, "L")
-    _text_at(pdf, left + 320, y, 70, 14, _money(total), 10, "R")
-    y += 16
+        y += _ROW
+    pdf.line(left, y, right, y)
+    _text_at(pdf, left + 5, y, mid - left - 10, 18, "Total 總收入", 10, "L", bold=True)
+    _money_at(pdf, right, y, "", total, size=10, bold=True, height=18)
+    y += 18
     pdf.rect(left, top, right - left, y - top)
     return y
 
 
-def _bonus_box(pdf, left, y, right, lines):
-    top = y
-    _text_at(pdf, left + 6, y, 200, 13, "*Breakdown of Bonus 獎金明細", 8, "L")
+def _bonus_box(pdf, left, y, right, mid, lines):
+    """Old-slip layout: the first two months on the left, the third month and the total on the right."""
+    _text_at(pdf, left, y, right - left, 12, "*Breakdown of Bonus 獎金明細", 8, "L", bold=True)
     y += 13
-    for index, (label, amount) in enumerate(lines):
-        last = index == len(lines) - 1
-        if last:
-            pdf.line(left, y + 1, right, y + 1)
-            y += 2
-        _text_at(pdf, left + 6, y, 240, 12, label, 8, "L")
-        _text_at(pdf, left + 250, y, 36, 12, "HKD$", 8, "L")
-        _text_at(pdf, left + 280, y, 70, 12, "" if amount is None else _money(amount), 8, "R")
-        y += 12
-    y += 3
+    months, overall = lines[:-1], lines[-1]
+    cells = [
+        (months[0] if len(months) > 0 else None, months[2] if len(months) > 2 else None),
+        (months[1] if len(months) > 1 else None, None),
+        (None, overall),
+    ]
+    top = y
+    for left_item, right_item in cells:
+        for x, width, item in ((left, mid - left, left_item), (mid, right - mid, right_item)):
+            if item is None:
+                continue
+            label, amount = item
+            _text_at(pdf, x + 5, y, width - 90, _ROW, label, 8, "L", fit=True)
+            _text_at(pdf, x + width - 85, y, 30, _ROW, "HKD$", 8, "R")
+            _text_at(pdf, x + width - 55, y, 50, _ROW, "" if amount is None else _money(amount), 8, "R")
+        y += _ROW
+        pdf.line(left, y, right, y)
     pdf.rect(left, top, right - left, y - top)
+    pdf.line(mid, top, mid, y)
     return y
 
 
-def _allowance_line(pdf, left, y, label, amount, note):
-    _text_at(pdf, left + 6, y, 180, 12, label, 8, "L")
-    _text_at(pdf, left + 190, y, 36, 12, "HKD$", 8, "L")
-    _text_at(pdf, left + 220, y, 70, 12, _money(amount), 8, "R")
-    y += 12
-    if note:
-        pdf.set_text_color(70, 70, 70)
-        _text_at(pdf, left + 8, y, 180, 11, note, 7, "L")
-        pdf.set_text_color(0, 0, 0)
-        y += 11
-    return y
-
-
-def _text_at(pdf, x, y, width, height, text, size, align, fit=False):
+def _text_at(pdf, x, y, width, height, text, size, align, fit=False, bold=False):
     shown = "" if text is None else str(text)
     if fit and shown:
         pdf.set_font("slip", size=size)
@@ -1028,4 +1074,8 @@ def _text_at(pdf, x, y, width, height, text, size, align, fit=False):
             pdf.set_font("slip", size=size)
     pdf.set_font("slip", size=size)
     pdf.set_xy(x, y)
-    pdf.cell(width, height, shown, align=align)
+    if not bold:
+        pdf.cell(width, height, shown, align=align)
+        return
+    with pdf.local_context(text_mode="FILL_STROKE", line_width=0.25):
+        pdf.cell(width, height, shown, align=align)
