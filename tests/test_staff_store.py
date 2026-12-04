@@ -200,7 +200,7 @@ def test_import_edit_export_and_two_saves():
 
 def test_optional_email_and_mainland_briefing():
     from payroll.staff.staff import briefing_code, clear_staff_cache, load_staff
-    from payroll.staff.staff_write import add_staff
+    from payroll.staff.staff_write import add_staff, edit_staff
     from payroll.staff.store import import_from_excel
 
     if briefing_code(["簡介會", "", "員工編號"], ["", "ELS2024-1", "ESL001"]) != "ELS2024-1":
@@ -242,6 +242,19 @@ def test_optional_email_and_mainland_briefing():
         added = _people(load_staff())["A010"]
         if _text(added.get("email")) != "":
             _fail(added.get("email"))
+        from app.views.staff import _same_name
+        add_staff("BG & MD", "A011", "甲", {"僱傭狀況": "在職", "英文姓名": "Kam"})
+        clear_staff_cache()
+        if _same_name(load_staff(), "A012", "甲") != "A001、A011":
+            _fail(_same_name(load_staff(), "A012", "甲"))
+        edit_staff("BG & MD", "A011", "甲", {"中文姓名": "陳大文", "職位": "店員"})
+        clear_staff_cache()
+        renamed = load_staff()
+        names = renamed.loc[renamed["employee_no"] == "A011", "name_zh"].tolist()
+        if names != ["陳大文"] or _same_name(renamed, "A012", "甲") != "A001":
+            _fail(names)
+        if _text(_people(renamed)["A011"]["position"]) != "店員":
+            _fail("the other change was lost when the name changed")
     finally:
         clear_staff_cache()
         for key, value in saved.items():

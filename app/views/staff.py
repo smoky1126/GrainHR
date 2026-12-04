@@ -19,6 +19,8 @@ from payroll.core.history import is_issued
 from payroll.core.settings import prefixes
 
 _PREFIX = prefixes()
+# Chrome fills "name" and "address" boxes from the signed-in person's profile unless told not to.
+_NO_AUTOFILL = "off"
 _PERSONAL = (
     ("gender", "性別"), ("birth_date", "出生日期"), ("marital", "婚姻狀況"),
     ("hkid", "身份證號碼"), ("phone", "手提電話"), ("email", "個人電郵"), ("address", "住址"),
@@ -249,15 +251,32 @@ def _row_value(row, column):
     return row.get(key) if key else ""
 
 
+def _same_name(staff, number, name):
+    """Numbers of other active staff who already have this Chinese name."""
+    name = _text(name)
+    if not name or staff is None or getattr(staff, "empty", True):
+        return ""
+    taken = staff[
+        staff["name_zh"].map(_text).eq(name)
+        & staff["status"].map(_text).isin({"", "在職"})
+        & staff["employee_no"].map(_text).ne(_text(number))
+    ]
+    return "、".join(taken["employee_no"].map(_text))
+
+
 @st.dialog("新增員工")
 def _add_dialog(group, staff, info=None):
     options = staff_options()
     sheet = _sheet_for(group)
     suggested = next_employee_no(staff, _PREFIX.get(group, "A"))
-    number = st.text_input("員工編號", value=suggested)
-    name = st.text_input("中文姓名")
+    number = st.text_input("員工編號", value=suggested, autocomplete=_NO_AUTOFILL)
+    name = st.text_input("中文姓名", autocomplete=_NO_AUTOFILL)
+    same = _same_name(staff, number, name)
+    if same:
+        st.warning(f"{same} 已經用「{_text(name)}」這個中文姓名。請確認沒有被瀏覽器自動填入。")
+    sure = not same or st.checkbox("確定是同名的另一位同事")
     fields = _collect(options, group, {}, "add", hide_bank=not _office_open(group))
-    if st.button("確定新增", type="primary"):
+    if st.button("確定新增", type="primary", disabled=not sure):
         if _text(number) == "" or _text(name) == "":
             st.error("請填員工編號和中文姓名。")
             return
@@ -270,9 +289,21 @@ def _add_dialog(group, staff, info=None):
 @st.dialog("修改資料")
 def _edit_dialog(row, staff, info=None):
     options = staff_options()
+    name = st.text_input(
+        "中文姓名", value=_text(row["name_zh"]), key=f"staff-edit-name-{row['employee_no']}",
+        autocomplete=_NO_AUTOFILL, help="名字打錯時在這裡改正。",
+    )
+    same = _same_name(staff, row["employee_no"], name) if _text(name) != _text(row["name_zh"]) else ""
+    if same:
+        st.warning(f"{same} 已經用「{_text(name)}」這個中文姓名。")
     fields = _collect(options, row["group"], row, "edit", hide_bank=not _office_open(row.get("group")))
+    fields["中文姓名"] = _text(name)
     original = {_name: _original(row, _name) for _name, _kind in _field_map(row["group"])}
+    original["中文姓名"] = _text(row["name_zh"])
     if st.button("確定修改", type="primary"):
+        if not _text(name):
+            st.error("請填中文姓名。")
+            return
         changed = {key: value for key, value in fields.items() if value != original.get(key, "")}
         if not changed:
             st.rerun()
@@ -311,7 +342,9 @@ def _collect(options, group, row, prefix, hide_bank=False):
         key = f"staff-{prefix}-{column}"
         if kind == "text":
             help_text = "可留空，不是必須填寫。" if column == "個人電郵" else None
-            fields[column] = st.text_input(column, value=current, key=key, help=help_text)
+            fields[column] = st.text_input(
+                column, value=current, key=key, help=help_text, autocomplete=_NO_AUTOFILL,
+            )
         elif kind == "date":
             earliest, latest = _date_bounds(column)
             picked = st.date_input(

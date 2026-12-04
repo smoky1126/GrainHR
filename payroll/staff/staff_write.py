@@ -93,9 +93,10 @@ def _old_text(data, field):
     return _text(raw)
 
 
-def _apply(action, sheet, employee_no, name_zh, fields, path=None):
+def _apply(action, sheet, employee_no, name_zh, fields, path=None, new_name=None):
     # path used to be the workbook. Staff rows now live in the database.
     del path
+    new_name = _text(new_name) or _text(name_zh)
     from payroll.staff.store import (
         bump, ensure_imported, find_person, immediate, snapshot_if_due, write_changes, write_person,
     )
@@ -110,7 +111,7 @@ def _apply(action, sheet, employee_no, name_zh, fields, path=None):
         for key, value in fields.items()
     }
     clean["員工編號"] = employee_no
-    clean["中文姓名"] = name_zh
+    clean["中文姓名"] = new_name
     when = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     user = _actor()
     with immediate() as db:
@@ -120,6 +121,9 @@ def _apply(action, sheet, employee_no, name_zh, fields, path=None):
             raise SystemExit(f"{employee_no} 已有在職紀錄。")
         if action != "add" and before is None:
             raise SystemExit(f"找不到 {employee_no} {name_zh}。")
+        if new_name != name_zh and find_person(db, employee_no, new_name) is not None:
+            raise SystemExit(f"{employee_no} {new_name} 已經存在。")
+        name_zh = new_name
         target = sheet if action == "add" or before is None else before["sheet"]
         write_person(db, action, target, employee_no, name_zh, clean, user, before)
         old_data = before["data"] if before else {}
@@ -173,7 +177,7 @@ def add_staff(sheet, employee_no, name_zh, fields, path=None, info=None):
 
 def edit_staff(sheet, employee_no, name_zh, fields, path=None, info=None):
     changed = {key: value for key, value in fields.items() if key not in {"員工編號", "中文姓名"}}
-    saved = _apply("edit", sheet, employee_no, name_zh, changed, path)
+    saved = _apply("edit", sheet, employee_no, name_zh, changed, path, new_name=fields.get("中文姓名"))
     _touch_drafts(info)
     return saved
 
