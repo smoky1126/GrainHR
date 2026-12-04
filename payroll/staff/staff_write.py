@@ -198,19 +198,26 @@ def _actor():
     return current_user() or os.environ.get("USERNAME") or os.environ.get("USER") or ""
 
 
-def _salary_log(employee_no, old, new, kind, user=None):
-    log_salaries([(employee_no, old, new)], kind, user)
+def _salary_log(employee_no, old, new, kind, user=None, effective=None):
+    log_salaries([(employee_no, old, new)], kind, user, effective)
 
 
-def log_salaries(changes, kind, user=None):
-    """Add (employee_no, old, new) lines to the salary history that 員工總表 shows."""
+def log_salaries(changes, kind, user=None, effective=None):
+    """Add (employee_no, old, new) lines to the salary history that 員工總表 shows.
+
+    effective is the first day paid at the new amount. A line without one counts from the month's first day.
+    """
     if not changes:
         return
     path = salary_history_path()
     when = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     who = user if user is not None else _actor()
+    starts = effective.isoformat() if effective is not None else ""
     row = pd.DataFrame([
-        {"time": when, "user": who, "employee_no": employee_no, "kind": kind, "old": old, "new": new}
+        {
+            "time": when, "user": who, "employee_no": employee_no, "kind": kind,
+            "old": old, "new": new, "effective": starts,
+        }
         for employee_no, old, new in changes
     ])
     if path.exists():
@@ -218,7 +225,41 @@ def log_salaries(changes, kind, user=None):
     save_excel(path, row)
 
 
-def set_monthly_salary(book, employee_no, amount, info=None):
+_DATED = {}
+
+
+def dated_salary_changes():
+    """{employee_no: [(effective date, old salary, new salary)]} for changes saved with a 生效日期."""
+    path = salary_history_path()
+    try:
+        stat = path.stat()
+        stamp = (stat.st_mtime_ns, stat.st_size)
+    except OSError:
+        return {}
+    if _DATED.get("stamp") != stamp:
+        found = {}
+        try:
+            history = pd.read_excel(path, engine="openpyxl")
+        except (OSError, ValueError):
+            history = pd.DataFrame()
+        if "effective" in history.columns:
+            for _, row in history.iterrows():
+                day = _as_date(row.get("effective"))
+                if day is None or _text(row.get("kind")) != "月薪":
+                    continue
+                try:
+                    old, new = float(row.get("old")), float(row.get("new"))
+                except (TypeError, ValueError):
+                    continue
+                if pd.isna(old) or pd.isna(new):
+                    continue
+                found.setdefault(_text(row.get("employee_no")), []).append((day, old, new))
+        _DATED.clear()
+        _DATED.update(stamp=stamp, found=found)
+    return _DATED["found"]
+
+
+def set_monthly_salary(book, employee_no, amount, info=None, effective=None):
     from app.lock import ensure_owner
     ensure_owner(info)
     path = pay_table_path(book)
@@ -239,7 +280,7 @@ def set_monthly_salary(book, employee_no, amount, info=None):
     old = table.at[index, "basic_salary"]
     table.at[index, "basic_salary"] = amount
     save_excel(path, table)
-    _salary_log(employee_no, old, amount, "月薪")
+    _salary_log(employee_no, old, amount, "月薪", effective=effective)
     _touch_drafts(info)
     return amount
 

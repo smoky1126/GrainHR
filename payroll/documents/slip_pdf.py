@@ -351,12 +351,13 @@ def slip_content(row, info=None):
     leave_days = _num(row, "unused_annual_days")
     payments = []
     included = 0.0
-    payments.append(("Basic Salary 基本月薪", full if partial else basic, ""))
+    split = _text(row, "salary_split")
+    payments.append(("Basic Salary 基本月薪", full if partial else basic, "" if partial else split))
     if partial:
         payments.append((
             _text(row, "period") or f"{counted} Day(s)",
             basic,
-            f"(${_whole(full)}/{month_days}*{counted})",
+            split or f"(${_whole(full)}/{month_days}*{counted})",
         ))
         included += basic
     else:

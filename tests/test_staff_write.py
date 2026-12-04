@@ -133,6 +133,48 @@ def test_staff_list_shows_a_salary_saved_after_the_worker_copy():
         os.environ.pop("GRAINHR_DATA", None)
 
 
+def test_a_mid_month_raise_splits_the_basic_salary():
+    from payroll.documents.slip_pdf import slip_content
+    from payroll.pay.payroll import salary_segments, split_basic
+    from payroll.staff.staff_write import dated_salary_changes
+
+    home = scratch_dir("staff-raise")
+    os.environ["PAYROLL_HOME"] = str(home)
+    try:
+        (home / "data").mkdir(parents=True)
+        pd.DataFrame([{
+            "employee_no": "B002", "staff_id": "243-2", "slip_name": "丙",
+            "roster_name": "", "basic_salary": 15000,
+        }]).to_excel(home / "data" / "pay_table.xlsx", index=False)
+        set_monthly_salary("bg", "B002", 16000, effective=date(2026, 11, 16))
+        changes = dated_salary_changes().get("B002")
+        if changes != [(date(2026, 11, 16), 15000.0, 16000.0)]:
+            raise SystemExit(changes)
+        month = (date(2026, 11, 1), date(2026, 11, 30))
+        segments = salary_segments(16000, changes, month[0], *month)
+        basic, split = split_basic(segments, 30)
+        if basic != 15500 or split.splitlines() != [
+            "1/11\u201315/11: ($15,000/30*15) = $7,500.00",
+            "16/11\u201330/11: ($16,000/30*15) = $8,000.00",
+        ]:
+            raise SystemExit((basic, split))
+        december = salary_segments(16000, changes, date(2026, 12, 1), date(2026, 12, 1), date(2026, 12, 31))
+        if december != [(date(2026, 12, 1), date(2026, 12, 31), 16000)]:
+            raise SystemExit(december)
+        later = [(date(2026, 12, 1), 15000.0, 16000.0)]
+        if salary_segments(16000, later, month[0], *month) != [(month[0], month[1], 15000.0)]:
+            raise SystemExit("a raise from 1/12 changed November")
+        row = pd.Series({
+            "basic_salary": basic, "full_salary": 16000, "month_days": 30, "counted_days": 30,
+            "salary_split": split, "net": basic,
+        })
+        lines = [item for item in slip_content(row, {"year": 2026, "month": 11})["payments"] if "Basic" in item[0]]
+        if lines != [("Basic Salary 基本月薪", 15500, split)]:
+            raise SystemExit(lines)
+    finally:
+        os.environ.pop("PAYROLL_HOME", None)
+
+
 def test_version_name_beats_a_newer_old_file():
     home = scratch_dir("staff-version")
     older = home / "Staff_info_202502.xlsx"
@@ -158,5 +200,6 @@ def test_version_name_beats_a_newer_old_file():
 if __name__ == "__main__":
     test_numbers_options_and_salary()
     test_staff_list_shows_a_salary_saved_after_the_worker_copy()
+    test_a_mid_month_raise_splits_the_basic_salary()
     test_version_name_beats_a_newer_old_file()
     print("staff write ok")

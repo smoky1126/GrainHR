@@ -423,7 +423,11 @@ def _breakdown(row, office=False):
     month_days = _amount(row.get("month_days"))
     basic = _amount(row.get("basic_salary"))
     lines = []
-    if full and month_days and counted and counted != month_days:
+    split = str(row.get("salary_split") or "").strip()
+    if split and split.lower() != "nan":
+        lines.append(f"基本薪金 {hk(basic)}，月中調整薪金：")
+        lines.extend(f"　{line}" for line in split.splitlines())
+    elif full and month_days and counted and counted != month_days:
         lines.append(f"全月基本薪金 {hk(full)}")
         lines.append(f"基本薪金 {hk(full)} ÷ {month_days:g} × {counted:g} = {hk(basic)}")
     else:

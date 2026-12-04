@@ -401,6 +401,18 @@ def _salary_dialog(row, info):
     amount = st.number_input(
         label, min_value=0.01, max_value=10000000.0, value=max(current, 0.01), step=1.0, format="%.2f",
     )
+    effective = None
+    if row["pay_basis"] != "時薪":
+        from datetime import date
+        effective = st.date_input(
+            "生效日期", value=date(int(info["year"]), int(info["month"]), 1), format="DD/MM/YYYY",
+            help="由這天起按新月薪計。月中生效的話，那個月的糧單分開兩段計算。",
+        )
+        if effective.day != 1:
+            st.caption(
+                f"{effective.month} 月 {effective.day - 1} 日或之前按舊月薪，"
+                f"{effective.day}/{effective.month} 起按新月薪，按日數分開計算。"
+            )
     st.write(f"由 {current:.2f} 改為 {amount:.2f}")
     if st.button("確定", type="primary"):
         try:
@@ -408,7 +420,7 @@ def _salary_dialog(row, info):
                 if row["pay_basis"] == "時薪":
                     set_hourly_rate(info, row["employee_no"], amount)
                 else:
-                    set_monthly_salary(row["book_key"], row["employee_no"], amount, info=info)
+                    set_monthly_salary(row["book_key"], row["employee_no"], amount, info=info, effective=effective)
             st.session_state.pop("draft", None)
             st.toast("已更新薪金。")
             st.rerun()

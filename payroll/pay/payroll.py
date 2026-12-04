@@ -3,7 +3,7 @@
 import copy
 import math
 import re
-from datetime import date
+from datetime import date, timedelta
 
 import pandas as pd
 
@@ -823,6 +823,46 @@ def _partial(window, info):
     return window is not None and window != _month_bounds(info)
 
 
+def salary_segments(current, changes, month_start, first, last):
+    """[(from, to, monthly salary)] covering first..last.
+
+    The pay table holds the newest salary. A day before a dated change that starts
+    after the month's first day is paid at that change's old salary.
+    """
+    pending = sorted(
+        ((day, old) for day, old, _new in changes or () if day > month_start),
+        key=lambda item: item[0],
+    )
+    segments = []
+    day = first
+    while day <= last:
+        rate = next((old for start, old in pending if start > day), current)
+        if segments and segments[-1][2] == rate and segments[-1][1] == day - timedelta(days=1):
+            segments[-1] = (segments[-1][0], day, rate)
+        else:
+            segments.append((day, day, rate))
+        day += timedelta(days=1)
+    return segments
+
+
+def split_basic(segments, month_days):
+    """Basic pay for the segments, and one formula line each when the salary changed in the month."""
+    if not segments:
+        return 0.0, ""
+    if len(segments) < 2:
+        start, end, rate = segments[0]
+        return round_money(rate / month_days * ((end - start).days + 1)), ""
+    parts = [
+        (start, end, rate, (end - start).days + 1, round_money(rate / month_days * ((end - start).days + 1)))
+        for start, end, rate in segments
+    ]
+    lines = [
+        f"{start.day}/{start.month}\u2013{end.day}/{end.month}: (${rate:,.0f}/{month_days}*{count}) = ${amount:,.2f}"
+        for start, end, rate, count, amount in parts
+    ]
+    return round_money(sum(amount for *_rest, amount in parts)), "\n".join(lines)
+
+
 def _leaves_in(window, record, planned, contract_ends):
     """The last working day falls in this month, the month's last day included."""
     if window is None or record is None:
@@ -1181,6 +1221,17 @@ def price_person(
     full_basic = _num(person.basic_salary)
     partial = (not left) and _partial(window, info)
     basic = 0 if left else (full_basic if not partial else round_money(full_basic / days * ((window[1] - window[0]).days + 1)))
+    salary_split = ""
+    if not left and window is not None:
+        from payroll.staff.staff_write import dated_salary_changes
+        segments = salary_segments(
+            full_basic, dated_salary_changes().get(employee_no, []), _month_bounds(info)[0], *window,
+        )
+        if segments and (len(segments) > 1 or abs(segments[-1][2] - full_basic) > 0.009):
+            full_basic = segments[-1][2]
+            basic, salary_split = split_basic(segments, days)
+            if not salary_split and not partial:
+                basic = full_basic
     scheme = _text(person.scheme) or "mpf"
     punch_missing = _text(detected.get("missing_dates"))
     absence_labels = [part.strip() for part in _text(detected.get("absent_dates")).split("、") if part.strip()]
@@ -1554,6 +1605,7 @@ def price_person(
         "leave_text": detected["leave_text"],
         "basic_salary": 0 if left else basic,
         "full_salary": 0 if left else full_basic,
+        "salary_split": salary_split,
         "counted_days": 0 if window is None else (window[1] - window[0]).days + 1,
         "month_days": days,
         "scheme": scheme,
