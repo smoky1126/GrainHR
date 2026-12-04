@@ -112,10 +112,12 @@ def _pay_cache():
 
 
 def _pay_and_leave(info):
-    from payroll.ingest.store import load_pay
+    """The worker's copy while the pay tables are unchanged since it was taken."""
+    from payroll.ingest.store import load_pay, meta_get
+    from payroll.ingest.worker import _pay_stamp as stored_stamp
 
     stored = load_pay(info["key"])
-    if stored is not None:
+    if stored is not None and meta_get(f"pay_stamp:{info['key']}") == stored_stamp(info):
         return _copy_pay(stored)
     return _copy_pay(_pay_cache()(_pay_stamp(info), info["key"]))
 

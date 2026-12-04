@@ -104,6 +104,35 @@ def test_numbers_options_and_salary():
         os.environ.pop("PAYROLL_HOME", None)
 
 
+def test_staff_list_shows_a_salary_saved_after_the_worker_copy():
+    home = scratch_dir("staff-pay-copy")
+    os.environ["PAYROLL_HOME"] = str(home)
+    os.environ["GRAINHR_DATA"] = str(home / "grainhr.db")
+    try:
+        from payroll.ingest import store
+        from payroll.ingest.worker import _import_pay
+        from payroll.staff.directory import _pay_and_leave
+        (home / "data").mkdir(parents=True)
+        pd.DataFrame([{
+            "employee_no": "B001", "staff_id": "243-1", "slip_name": "甲",
+            "roster_name": "", "basic_salary": 1000,
+        }]).to_excel(home / "data" / "pay_table.xlsx", index=False)
+        info = parse_month("2026-10")
+        _import_pay(info, force=True)
+        if store.load_pay(info["key"]) is None:
+            raise SystemExit("the worker copy was not saved")
+        if _pay_and_leave(info)["B001"]["salary"] != 1000:
+            raise SystemExit(_pay_and_leave(info)["B001"])
+        time.sleep(0.05)
+        set_monthly_salary("bg", "B001", 2500)
+        shown = _pay_and_leave(info)["B001"]["salary"]
+        if shown != 2500:
+            raise SystemExit(f"員工總表 still shows {shown}")
+    finally:
+        os.environ.pop("PAYROLL_HOME", None)
+        os.environ.pop("GRAINHR_DATA", None)
+
+
 def test_version_name_beats_a_newer_old_file():
     home = scratch_dir("staff-version")
     older = home / "Staff_info_202502.xlsx"
@@ -128,5 +157,6 @@ def test_version_name_beats_a_newer_old_file():
 
 if __name__ == "__main__":
     test_numbers_options_and_salary()
+    test_staff_list_shows_a_salary_saved_after_the_worker_copy()
     test_version_name_beats_a_newer_old_file()
     print("staff write ok")
