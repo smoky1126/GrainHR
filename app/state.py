@@ -259,6 +259,21 @@ def chosen_month(options, suggested, remembered):
     return options[-1] if options else suggested
 
 
+def saved_month(who):
+    """The month this person last chose. A browser refresh starts a new visit."""
+    from payroll.ingest.store import meta_get
+    text = meta_get(f"month:{who or 'user'}").strip()
+    return "" if text.lower() == "nan" else text
+
+
+def remember_month(who, key):
+    from payroll.ingest.store import meta_get, meta_set
+    stored = f"month:{who or 'user'}"
+    if not key or meta_get(stored) == key:
+        return
+    meta_set(stored, key)
+
+
 def last_month(today=None):
     today = today or date.today()
     year, month = today.year, today.month - 1

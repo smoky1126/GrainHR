@@ -290,6 +290,12 @@ def test_a_variant_roster_spelling_links_and_a_chosen_month_stays():
         _fail("November was replaced by the latest month")
     if chosen_month(options, "2026-12", None) != "2026-12":
         _fail(chosen_month(options, "2026-12", None))
+    from app.state import remember_month, saved_month
+    remember_month("month-tester", "2026-11")
+    if saved_month("month-tester") != "2026-11":
+        _fail(saved_month("month-tester"))
+    if chosen_month(options, "2026-12", saved_month("month-tester")) != "2026-11":
+        _fail("a refresh forgot November")
     if match_roster_name("測試羨", "", "", ["測試羡"]) != "測試羡":
         _fail("羨 and 羡 were treated as different people")
     table = pd.DataFrame([
