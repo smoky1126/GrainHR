@@ -113,12 +113,22 @@ def test_last_month_balance_is_found_by_staff_number_first():
         raise SystemExit("the October file has no staff numbers")
 
 
+def test_company_line_stops_at_the_company_name():
+    from payroll.documents.slip_pdf import _company_from_text
+
+    if _company_from_text("Shop A Limited 甲有限公司Department 部門：Shop B") != "Shop A Limited 甲有限公司":
+        raise SystemExit(_company_from_text("Shop A Limited 甲有限公司Department 部門：Shop B"))
+    if _company_from_text("Shop A Limited甲有限公司 Employee 員工：陳大文") != "Shop A Limited甲有限公司":
+        raise SystemExit("the employee line was kept")
+
+
 def main():
     test_mainland_or_local_follows_the_staff_file()
     test_salary_sheet_takes_the_name_and_scheme_from_the_staff_file()
     test_mainland_staff_from_both_shops_share_one_table()
     test_slip_lists_each_month_of_the_quarter_bonus()
     test_last_month_balance_is_found_by_staff_number_first()
+    test_company_line_stops_at_the_company_name()
     print("salary sheet ok")
     return 0
 

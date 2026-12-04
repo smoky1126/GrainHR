@@ -9,8 +9,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import pandas as pd
 
-from payroll.documents.slips import _saved_pay_date
-from payroll.documents.slips_admin import _pay_date
+from payroll.documents.slip_pdf import _saved_pay_date
 from payroll.pay.early import (
     early_keys, include_in_month_pay, leaving_this_month, needs_approval, record_early,
 )
@@ -60,8 +59,6 @@ def test_pay_date_override_does_not_read_the_month_file():
     info = {"pay_date_override": "22 Nov 2026"}
     if _saved_pay_date(info) != "22 Nov 2026":
         raise SystemExit(_saved_pay_date(info))
-    if _pay_date(info) != "22 Nov 2026":
-        raise SystemExit(_pay_date(info))
 
 
 def test_part_time_hours_stop_on_the_leave_date():
@@ -499,7 +496,7 @@ def test_breakdown_lists_rest_days_and_statutory_holidays():
     empty = slip_content(pd.Series({"book": "bg", "basic_salary": 1, "net": 1, "taken_rest": 0}), {"year": 2026, "month": 11})
     if empty["rest_taken"] != "":
         raise SystemExit(empty["rest_taken"])
-    from payroll.documents.slips import blank_rest_note, rest_taken_blank
+    from payroll.documents.slip_pdf import blank_rest_note, rest_taken_blank
     if not rest_taken_blank(pd.Series({"taken_rest": 0, "taken_dates": ""})):
         raise SystemExit("a zero rest day was not left blank")
     note = blank_rest_note(pd.DataFrame([

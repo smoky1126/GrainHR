@@ -28,13 +28,6 @@ def _slip_file(info, draft, person, record):
         except (OSError, SystemExit):
             written = None
         if written is not None:
-            if person["book"] == "admin":
-                try:
-                    from payroll.documents.slips_admin import refresh_leave_dates
-                    xlsx = stored if stored.suffix.lower() == ".xlsx" else pdf.with_suffix(".xlsx")
-                    refresh_leave_dates(xlsx, row)
-                except (OSError, SystemExit):
-                    pass
             return written
     if pdf is not None and pdf.is_file():
         return pdf
@@ -161,19 +154,13 @@ def _download_slip(info, person, row, pay_date, key, record=None, pays=False, di
     if row is None or person.get("kind") == "part":
         return
     from payroll.core.config import book_info
-    from payroll.documents.slip_pdf import render_office_pdf
+    from payroll.documents.slip_pdf import render_office_pdf, slip_file_name
     from payroll.pay.early import format_pay_date
-    from payroll.staff.staff import read_batch
     booked = book_info(info, person["book"])
     if hasattr(pay_date, "day"):
         booked["pay_date_override"] = format_pay_date(pay_date)
     elif _text(pay_date):
         booked["pay_date_override"] = _text(pay_date)
-    staff_id = _text(row.get("staff_id")) or person["employee_no"]
-    name = _text(row.get("slip_name")).split()[0] or staff_id
-    safe = "".join(ch for ch in name if ch not in '<>:"/\\|?*\'').strip() or staff_id
-    batch = read_batch(booked) or str(staff_id).split("-")[0]
-    suffix = str(staff_id).split("-")[-1]
     shown = row.copy()
 
     def build():
@@ -182,7 +169,7 @@ def _download_slip(info, person, row, pay_date, key, record=None, pays=False, di
     st.download_button(
         "產生並下載糧單" if pays else "下載這份糧單",
         build,
-        file_name=f"#{batch}_{suffix}_{safe}.pdf",
+        file_name=slip_file_name(shown, booked),
         mime="application/pdf",
         on_click=record or "ignore",
         disabled=disabled,
@@ -749,8 +736,8 @@ def _transfer_reference(info, draft, person, record, readonly, paid_row=None):
     except SystemExit as error:
         st.error(str(error))
         return
-    if person.get("book") != "admin" and row is not None:
-        _rewrite_shop_slip(info, person, record, row, salary_ref.strip(), allowance_ref.strip(), staff_id)
+    if row is not None:
+        _rewrite_slip(info, person, record, row, salary_ref.strip(), allowance_ref.strip())
     st.session_state["dirty"] = True
     st.session_state.pop("drafts", None)
     st.session_state.pop("draft_stamps", None)
@@ -758,17 +745,16 @@ def _transfer_reference(info, draft, person, record, readonly, paid_row=None):
     st.rerun()
 
 
-def _rewrite_shop_slip(info, person, record, row, salary_ref, allowance_ref, staff_id):
+def _rewrite_slip(info, person, record, row, salary_ref, allowance_ref):
     from payroll.core.config import book_info
-    from payroll.documents.slips import write_person_slip
+    from payroll.pay.early import slip_pdf
     updated = row.copy()
     updated["salary_reference"] = salary_ref
     updated["allowance_reference"] = allowance_ref
-    updated["pay_this"] = True
     booked = book_info(info, person["book"])
     booked["pay_date_override"] = _text(record.get("pay_date"))
     try:
-        write_person_slip(booked, updated.to_frame().T, staff_id)
+        slip_pdf(booked, updated)
     except (OSError, SystemExit):
         return
 
@@ -959,7 +945,7 @@ def _plan_editor(info, person, last_day, readonly):
 def _slip_then_issue(info, person, row, reason, readonly, key, last_iso):
     """One action: download the slip, and that records the early pay."""
     st.caption("核對上面的計算和調整，然後按「產生並下載糧單」。下載即提前出糧，月結不會再發一次。")
-    from payroll.documents.slips import rest_taken_blank
+    from payroll.documents.slip_pdf import rest_taken_blank
     if rest_taken_blank(row):
         st.info("沒有放假，糧單上的「已放假」留空。")
     picked = st.date_input(

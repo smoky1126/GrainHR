@@ -128,7 +128,7 @@ def _confirm_person(month_key, book, staff_id, name):
 
 def _rest_blank_notice(info, book=None, staff_id=None):
     """Say so when a slip will leave 已放假 empty because nobody took a rest day."""
-    from payroll.documents.slips import blank_rest_note
+    from payroll.documents.slip_pdf import blank_rest_note
     draft = _drafts(info)
     if draft is None or not len(draft):
         return

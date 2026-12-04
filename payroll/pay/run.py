@@ -14,7 +14,7 @@ from payroll.pay.payroll import build_draft, owner_rows, write_closing
 from payroll.setup.regression import attendance_differences, pay_differences
 from payroll.attendance.rosters import RosterProblem, copy_rosters
 from payroll.setup.seed import seed_october
-from payroll.documents.slips import write_allowance_summary
+from payroll.documents.allowance_summary import write_allowance_summary
 from payroll.staff.staff import pay_table_path
 
 

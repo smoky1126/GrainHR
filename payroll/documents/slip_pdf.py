@@ -589,7 +589,7 @@ def month_file_name(info, label, suffix="pdf"):
 
 
 def _company_from_text(text):
-    head = str(text or "").strip().split("Employee")[0].strip()
+    head = re.split(r"Employee|Department|部門|員工", str(text or "").strip())[0].strip()
     if "Limited" in head or "有限公司" in head:
         return head
     return ""
@@ -628,7 +628,7 @@ def _company_name(info):
             xml = ""
         found = _company_from_text(re.sub(r"<[^>]+>", "", xml))
     if found:
-        return found
+        return re.sub(r"(Limited|Ltd\.?)\s*(?=[^\s])", r"\1 ", found).strip()
     try:
         from payroll.core.settings import daka
         return str(daka().get("company") or "")
@@ -692,6 +692,31 @@ def _saved_pay_date(info):
     if meta.empty or "pay_date" not in meta.columns:
         return ""
     return _plain(meta.iloc[0]["pay_date"])
+
+
+def rest_taken_blank(row):
+    """No rest day was taken, so the slip leaves that number empty."""
+    return _num(row, "taken_rest") == 0 and not _text(row, "taken_dates")
+
+
+def blank_rest_note(draft):
+    """Names to show when a slip is made and the rest-day line is left blank."""
+    if draft is None or not len(getattr(draft, "index", [])):
+        return ""
+    if "taken_rest" not in getattr(draft, "columns", []):
+        return ""
+    rows = draft[draft["pay_this"].astype(bool)] if "pay_this" in draft.columns else draft
+    names = [
+        _text(row, "slip_name") or _text(row, "employee_no")
+        for _, row in rows.iterrows()
+        if rest_taken_blank(row)
+    ]
+    names = [name for name in names if name]
+    if not names:
+        return ""
+    shown = "、".join(names[:12])
+    more = f" 等 {len(names)} 人" if len(names) > 12 else ""
+    return f"沒有放假，糧單上的「已放假」留空：{shown}{more}。"
 
 
 def _slip_order(row):

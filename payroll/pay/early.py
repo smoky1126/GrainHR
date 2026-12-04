@@ -593,7 +593,7 @@ def _safe_name(name, fallback):
 
 
 def _issue_full(info, person, pay_date):
-    booked, draft, row = _full_calculation(info, person)
+    booked, _draft, row = _full_calculation(info, person)
     reason = early_hold(row)
     if reason:
         raise SystemExit(reason)
@@ -601,26 +601,14 @@ def _issue_full(info, person, pay_date):
     if not staff_id:
         raise SystemExit("這個人沒有糧單編號，不能製作糧單。")
     booked["pay_date_override"] = format_pay_date(pay_date)
-    if person["book"] == "admin":
-        from payroll.documents.slips_admin import write_person_slip
-        path = write_person_slip(booked, draft, staff_id)
-    else:
-        path = _shop_pdf(booked, row)
-    return path, row.get("net")
+    return slip_pdf(booked, row), row.get("net")
 
 
-def _shop_pdf(info, row):
-    """Shop and production slips use the same PDF as an office slip."""
-    from payroll.documents.slip_pdf import write_office_pdf
-    from payroll.staff.staff import read_batch
+def slip_pdf(info, row):
+    """The same PDF slip and file name as the month's individual slips, for every book."""
+    from payroll.documents.slip_pdf import slip_file_name, write_office_pdf
 
-    staff_id = _text(row.get("staff_id"))
-    name = _text(row.get("slip_name")).split()[0] or staff_id
-    batch = read_batch(info) or staff_id.split("-")[0]
-    suffix = staff_id.split("-")[-1]
-    folder = Path(info["output"]) / "個別"
-    folder.mkdir(parents=True, exist_ok=True)
-    return write_office_pdf(folder / f"#{batch}_{suffix}_{_safe_name(name, staff_id)}.pdf", row, info)
+    return write_office_pdf(Path(info["output"]) / "個別" / slip_file_name(row, info), row, info)
 
 
 def _issue_part(info, person):

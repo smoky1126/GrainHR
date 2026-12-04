@@ -14,7 +14,6 @@ from streamlit.errors import StreamlitSecretNotFoundError
 from app.auth import classify_secrets
 from app.components.chips import _chip_html
 from payroll.core.excel_io import guard_xlsx, safe_cell, safe_frame
-from payroll.documents.slips import ps_literal
 from payroll.pay.run import allowed_books
 
 
@@ -74,13 +73,10 @@ def test_formula_text_is_not_a_formula():
         _fail((cell.value, cell.data_type, cell.quotePrefix))
 
 
-def test_html_and_powershell_cannot_break_out():
+def test_html_cannot_break_out():
     html = _chip_html('<img onerror="x">', "ok")
     if "<img" in html or "&lt;img" not in html:
         _fail(html)
-    quoted = ps_literal(r"C:\pay\O'Brien.docx")
-    if quoted != r"'C:\pay\O''Brien.docx'":
-        _fail(quoted)
 
 
 def test_a_broken_secrets_file_is_not_treated_as_no_login():
@@ -199,7 +195,7 @@ if __name__ == "__main__":
     test_zip_keeps_out_files_that_were_not_listed()
     test_the_server_will_not_make_office_slips_for_hr()
     test_formula_text_is_not_a_formula()
-    test_html_and_powershell_cannot_break_out()
+    test_html_cannot_break_out()
     test_a_broken_secrets_file_is_not_treated_as_no_login()
     test_server_unknown_user_is_not_an_admin()
     test_a_staff_backup_outside_the_folder_is_refused()
