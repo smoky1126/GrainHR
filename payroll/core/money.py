@@ -224,11 +224,11 @@ def rest_days_given(book, scheme, stored, info):
     return float(LOCAL_REST_DAYS)
 
 
-REST_PAYOUT_FROM = (2026, 12)
+REST_PAYOUT_FROM = (2026, 11)
 
 
 def rest_payout_applies(info):
-    """Leavers are paid unused rest days from December 2026. Earlier leavers were settled by hand."""
+    """Leavers are paid unused rest days from November 2026. Earlier leavers were settled by hand."""
     return bool(info) and (int(info["year"]), int(info["month"])) >= REST_PAYOUT_FROM
 
 

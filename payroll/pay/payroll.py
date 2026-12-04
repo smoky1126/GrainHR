@@ -1532,7 +1532,12 @@ def price_person(
     leave_pay = 0.0 if left or not leaving else annual_leave_pay(full_basic, leave_days)
     if leave_pay:
         other_income = round_money(float(other_income or 0) + leave_pay)
-    rest_pay_days = float(unused) if banked and leaving and unused > 0 and rest_payout_applies(info) else 0.0
+    paid_early = _text(staff_id) in early_ids or bool(employee_no and employee_no in early_numbers)
+    # November 2026 early leavers were paid before this rule and stay as issued.
+    settled = paid_early and (int(info["year"]), int(info["month"])) == (2026, 11)
+    rest_pay_days = (
+        float(unused) if banked and leaving and unused > 0 and rest_payout_applies(info) and not settled else 0.0
+    )
     rest_pay = annual_leave_pay(full_basic, rest_pay_days)
     if rest_pay:
         other_income = round_money(float(other_income or 0) + rest_pay)

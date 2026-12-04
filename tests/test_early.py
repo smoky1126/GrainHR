@@ -789,11 +789,11 @@ def test_leaving_on_the_last_day_of_the_month_is_a_last_payment():
         raise SystemExit("someone staying was treated as leaving")
 
 
-def test_unused_rest_days_are_paid_on_the_last_slip_from_december():
+def test_unused_rest_days_are_paid_on_the_last_slip_from_november():
     from payroll.core.money import annual_leave_pay, rest_payout_applies
     from payroll.documents.slip_pdf import slip_content
-    if rest_payout_applies({"year": 2026, "month": 11}) or not rest_payout_applies({"year": 2026, "month": 12}):
-        raise SystemExit("unused rest days must be paid from December 2026 only")
+    if rest_payout_applies({"year": 2026, "month": 10}) or not rest_payout_applies({"year": 2026, "month": 11}):
+        raise SystemExit("unused rest days must be paid from November 2026 only")
     amount = annual_leave_pay(20000, 3)
     if amount != 1972.6:
         raise SystemExit(amount)
@@ -812,7 +812,7 @@ def test_unused_rest_days_are_paid_on_the_last_slip_from_december():
 
 
 def main():
-    test_unused_rest_days_are_paid_on_the_last_slip_from_december()
+    test_unused_rest_days_are_paid_on_the_last_slip_from_november()
     test_leave_date_must_fall_in_this_month()
     test_approval_blocks_early_pay()
     test_month_end_skips_someone_already_paid()

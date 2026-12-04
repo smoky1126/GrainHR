@@ -584,6 +584,8 @@ def _export_ranges(device, plan, today):
     for start, end in _ranges(today):
         _quiet_location(package)
         _adb("shell", "am", "force-stop", "com.android.intentresolver")
+        # A DAKA app left running for days keeps an old staff list; a cold start reloads it.
+        _adb("shell", "am", "force-stop", package)
         device.app_start(package)
         time.sleep(4)
         _deny_location(device)
