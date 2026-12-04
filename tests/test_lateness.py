@@ -332,7 +332,31 @@ def test_departments_split_retail_and_production():
         raise SystemExit("an empty department should keep every row")
 
 
+def test_attendance_table_lists_every_clock_once():
+    from app.components.tables import style_days
+    from app.views.attendance import _with_hours
+
+    days = _days([
+        {
+            "Name": "陳大文", "Date": "2026-12-02", "Roster cell": "07:30-16:30",
+            "DAKA in": "7:40", "DAKA out": "16:30", "OT": 0, "Early": 0, "Status": "",
+            "DAKA clocks": "上班 7:40、下班 11:12、上班 12:12、下班 16:30、上班 7:40、下班 16:30",
+        },
+        {
+            "Name": "陳大文", "Date": "2026-12-03", "Roster cell": "休假",
+            "DAKA in": "", "DAKA out": "", "OT": 0, "Early": 0, "Status": "", "DAKA clocks": None,
+        },
+    ])
+    shown = style_days(_with_hours(days)).data
+    if list(shown["全部打卡"]) != ["7:40、11:12、12:12、16:30", ""]:
+        raise SystemExit(f"every clock should be listed once: {list(shown['全部打卡'])}")
+    columns = list(shown.columns)
+    if columns.index("全部打卡") != columns.index("工時") + 1:
+        raise SystemExit(f"全部打卡 should follow 工時: {columns}")
+
+
 if __name__ == "__main__":
+    test_attendance_table_lists_every_clock_once()
     test_departments_split_retail_and_production()
     test_grace_rule_and_dates()
     test_two_shifts_and_missing_daka_use_the_scored_row()

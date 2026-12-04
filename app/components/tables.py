@@ -16,6 +16,10 @@ def style_days(days):
         shown.insert(shown.columns.get_loc("下班") + 1, "工時", list(days["工時"]))
     elif "工時" in days.columns:
         shown["工時"] = list(days["工時"])
+    if "全部打卡" in days.columns:
+        after = "工時" if "工時" in shown.columns else "下班"
+        at = shown.columns.get_loc(after) + 1 if after in shown.columns else len(shown.columns)
+        shown.insert(at, "全部打卡", list(days["全部打卡"]))
     if "採用店鋪" in shown.columns:
         shown["採用店鋪"] = shown["採用店鋪"].map(lambda value: shop_label(value) or value)
     shown["遲到"] = list(days["Late"]) if "Late" in days.columns else [0] * len(shown)

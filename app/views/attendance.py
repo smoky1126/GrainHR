@@ -1,6 +1,7 @@
 """Attendance for a chosen range, and who was late in the payroll month."""
 
 import html
+import re
 from datetime import date, timedelta
 from io import BytesIO
 
@@ -287,6 +288,10 @@ def _with_hours(shown):
         ))
     stamped = shown.copy()
     stamped["工時"] = labels
+    if "DAKA clocks" in shown.columns:
+        stamped["全部打卡"] = [
+            "、".join(dict.fromkeys(re.findall(r"\d{1,2}:\d{2}", _text(text)))) for text in shown["DAKA clocks"]
+        ]
     return stamped
 
 
@@ -318,6 +323,9 @@ def _day_table(frame):
             "工時": st.column_config.TextColumn(
                 "工時", width="medium",
                 help="平常是更表時數加加班，減早退。休息日有打卡則按上班到下班計算。",
+            ),
+            "全部打卡": st.column_config.TextColumn(
+                "全部打卡", width="medium", help="DAKA 當日每一次打卡。",
             ),
             "遲到": st.column_config.NumberColumn("遲到", width="small"),
             "早退": st.column_config.NumberColumn("早退", width="small"),
