@@ -134,22 +134,62 @@ def _minute_lines(row, info, late_pay):
     return parts
 
 
-def _overtime_lines(row):
-    """The overtime hours, then each day made up with 補鐘. Printed even when no overtime is paid.
-    An approval without a saved 加班備註 was paid on the system's suggestion, so that is shown."""
-    from payroll.pay.payroll import cover_items, cover_slip_lines, parse_cctv, review_hours
+def _overtime_lines(row, full, month_days):
+    """The overtime hours for the payment column, then the pay formula when overtime is paid.
+    An approval without a saved 加班備註 was paid on the system's suggestion, so that is shown.
+    補鐘 lines belong to the deduction column."""
+    from payroll.core.config import HOUR_STANDARD
+    from payroll.core.money import overtime_pay
+    from payroll.pay.payroll import review_hours
 
     note = _text(row, "ot_text") or _text(row, "ot_suggest")
-    lines = [line for line in review_hours(note).splitlines() if line.strip()]
+    lines = [
+        line for line in review_hours(note).splitlines()
+        if line.strip() and not line.rstrip().endswith("補鐘")
+    ]
+    paid = _num(row, "ot_pay")
+    if paid > 0.009 and full and month_days:
+        hours = round(paid * month_days * float(HOUR_STANDARD) / full * 4) / 4
+        if hours and abs(overtime_pay(full, month_days, hours) - paid) < 0.05:
+            lines.append(f"(${_whole(full)}/{month_days}/{_days(HOUR_STANDARD)}*{_days(hours)})")
+    return lines
+
+
+def _cover_days(row):
+    """(day, 遲到 or 早退, minutes) for each lateness or early leave made up with overtime."""
+    from payroll.pay.payroll import cover_items, parse_cctv
+
     getter = row.get if hasattr(row, "get") else (lambda _key: None)
-    covered = cover_slip_lines(cover_items(
+    items = cover_items(
         getter("late_text"), getter("early_text"),
         parse_cctv(getter("cctv_late")), parse_cctv(getter("cctv_early")),
-    ))
-    for line in covered:
-        if line not in lines:
-            lines.append(line)
-    return lines
+    )
+    return [(label, "遲到" if side == "late" else "早退", int(minutes)) for label, minutes, side in items]
+
+
+def _deduction_marks(marks, covered):
+    """Attendance notes, with each 補鐘 day shown once as made up rather than as lateness."""
+    from payroll.documents.breakdown import _day_key
+
+    sides = {(label, word) for label, word, _minutes in covered}
+    kept = []
+    for mark in marks:
+        label, _space, rest = mark.partition(" ")
+        parts = [
+            part for part in rest.split("，")
+            if part and not any(part.startswith(word) and (label, word) in sides for word in ("遲到", "早退"))
+        ]
+        if parts:
+            kept.append((label, f"{label} {'，'.join(parts)}"))
+    kept.extend((label, f"{label} {word} {minutes} 分鐘　補鐘") for label, word, minutes in covered)
+
+    def order(item):
+        try:
+            return _day_key(item[0])
+        except ValueError:
+            return (99, 99)
+
+    return [text for _label, text in sorted(kept, key=order)]
 
 
 def _rent_formula(basic, deductions):
@@ -266,7 +306,7 @@ def slip_content(row, info=None):
     if other > 0.009:
         payments.append(("其他收入", other, ""))
         included += other
-    overtime = _overtime_lines(row)
+    overtime = _overtime_lines(row, full, month_days)
     if _num(row, "ot_pay") > 0.009 or overtime:
         payments.append(("Overtime 加班費", _num(row, "ot_pay"), "\n".join(overtime)))
         included += _num(row, "ot_pay")
@@ -350,7 +390,7 @@ def slip_content(row, info=None):
         "absent_mins": _num(row, "late_deduct_mins") or _num(row, "salary_deduct_minutes") or _num(row, "absent_mins"),
         "payments": payments,
         "deductions": deductions,
-        "punch_marks": _punch_marks(row, info),
+        "punch_marks": _deduction_marks(_punch_marks(row, info), _cover_days(row)),
         "subtotal": subtotal,
         "mpf_employee": mpf_employee,
         "mpf_employer": _num(row, "mpf_employer"),

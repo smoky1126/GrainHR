@@ -63,7 +63,17 @@ def test_overtime_spent_on_make_up_time_is_still_listed():
     if not overtime or overtime[0][1] != 0:
         raise SystemExit(content["payments"])
     lines = overtime[0][2].splitlines()
-    if lines != ["OT (Hours): 9 – 9 = 0", "12/11 : 4.5", "19/11 : 4.5", "1/11 遲到 89 分鐘　補鐘"]:
+    if lines != ["OT (Hours): 9 – 9 = 0", "12/11 : 4.5", "19/11 : 4.5"]:
+        raise SystemExit(lines)
+    marks = content["punch_marks"]
+    if "1/11 遲到 89 分鐘　補鐘" not in marks or any(mark.startswith("1/11 遲到89") for mark in marks):
+        raise SystemExit(marks)
+
+    paid = pd.Series(_row("243-4", "Dan", True))
+    paid["ot_pay"] = 236.84
+    paid["ot_text"] = "OT (Hours): 4.5\n12/11 : 4.5"
+    lines = [item for item in slip_content(paid, {"year": 2026, "month": 11})["payments"] if "加班" in item[0]][0][2]
+    if lines.splitlines() != ["OT (Hours): 4.5", "12/11 : 4.5", "($15,000/30/9.5*4.5)"]:
         raise SystemExit(lines)
 
 
