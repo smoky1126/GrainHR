@@ -637,6 +637,28 @@ def _link_office(pay_table, facts, book="admin"):
     return pay_table
 
 
+def _roster_spelling(pay_table, facts):
+    """Use the roster's own spelling when the saved roster name differs by one variant character."""
+    from payroll.core.names import chinese
+
+    if facts is None or facts.empty or "name" not in facts.columns or "roster_name" not in pay_table.columns:
+        return pay_table
+    names = {_text(value) for value in facts["name"] if _text(value)}
+    by_form = {}
+    for name in names:
+        if chinese(name):
+            by_form.setdefault(chinese(name), set()).add(name)
+    pay_table = pay_table.copy()
+    for index, person in pay_table.iterrows():
+        saved = _text(person.get("roster_name"))
+        if not saved or saved in names:
+            continue
+        found = by_form.get(chinese(saved), set())
+        if len(found) == 1:
+            pay_table.at[index, "roster_name"] = next(iter(found))
+    return pay_table
+
+
 def _earlier_bonuses(booked, book):
     """{staff_id: bonus} for an earlier month that has no closing balance with the bonus in it.
 
@@ -1866,7 +1888,7 @@ def _build_draft(info, facts, book, only_names=None):
     opening = pd.read_excel(opening_path) if opening_path else pd.DataFrame()
     if facts is None:
         facts = pd.read_excel(info["system"] / "daily_facts.xlsx")
-    pay_table = _link_office(pay_table, facts, book)
+    pay_table = _roster_spelling(_link_office(pay_table, facts, book), facts)
     employed = employed_in(staff, info)
     by_number = _index_staff(staff, employed)
     windows = {}
@@ -1883,6 +1905,9 @@ def _build_draft(info, facts, book, only_names=None):
             assume[roster_name] = planned
     facts = _clip_facts(facts, windows)
     punches = load_daka(info["daka"]) if info["daka"].exists() else {"__names__": set()}
+    if facts is not None and not facts.empty and "name" in facts.columns:
+        from payroll.attendance.today import _alias_punches
+        punches = _alias_punches(punches, sorted({_text(name) for name in facts["name"] if _text(name)}))
     summaries, day_rows = merge_days(facts, punches, assume_until=assume or None)
     line_by_id = {}
     for _, row in lines.iterrows():
@@ -1962,9 +1987,11 @@ def _build_draft(info, facts, book, only_names=None):
                 part_time_names.update(names)
 
     if book == "bg" and facts is not None and not facts.empty:
+        from payroll.core.names import chinese
         known_rosters = _roster_names_on_payroll()
+        known_forms = {chinese(name) for name in known_rosters} - {""}
         for name in sorted(set(facts["name"].astype(str)) - matched_names):
-            if name in part_time_names or name in known_rosters:
+            if name in part_time_names or name in known_rosters or chinese(name) in known_forms:
                 continue
             detected = summaries.get(name, empty_summary())
             row = _blank_row(name, detected["shops"], NOT_LINKED, name)

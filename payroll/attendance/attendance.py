@@ -181,6 +181,32 @@ def _record_fact(facts, name, day1, roster_raw, result, working_hours,
     })
 
 
+def _daka_rows(by_name, name):
+    """DAKA rows for a roster name. A variant character (錫/鍚) or a saved alias still finds the person."""
+    found = by_name.get(name)
+    if found is not None:
+        return found
+    from payroll.core.aliases import LEFT
+    from payroll.core.names import chinese
+    from payroll.core.settings import name_aliases
+
+    aliases = name_aliases()
+    target = aliases.get(name, "")
+    spellings = {name} | {source for source, linked in aliases.items() if linked in {name, target} and linked}
+    if target and target != LEFT:
+        spellings.add(target)
+    wanted = {chinese(text) for text in spellings} - {""}
+    keys = [key for key in by_name if key in spellings or chinese(str(key)) in wanted]
+    return by_name[keys[0]] if len(keys) == 1 else None
+
+
+def _leave_cell(cell):
+    """The roster cell when it is a rest day or leave. Shifts are left out when DAKA has no one."""
+    from payroll.attendance.days import classify
+
+    return cell if classify(cell)[0] == "leave" else ""
+
+
 def time_verify(book, data2, shop_name, col_lists, facts=None, by_name=None):
     '''
     核对打卡时间和排班表的时间
@@ -204,7 +230,9 @@ def time_verify(book, data2, shop_name, col_lists, facts=None, by_name=None):
         num_late, num_leave, time_late, time_leave = 0, 0, 0, 0
         num_annual_leave, num_holiday, work_nums, work_hour, hour_list = 0, 0, 0, 0, []
         # 筛选打卡表里的人员
-        book1 = by_name.get(list1[0], no_punch)
+        book1 = _daka_rows(by_name, list1[0])
+        if book1 is None:
+            book1 = no_punch
         if book1.shape[0] > 0:
             daystr_list3 = []
             # 遍历当周每一天时间
@@ -323,9 +351,13 @@ def time_verify(book, data2, shop_name, col_lists, facts=None, by_name=None):
                             num_annual_leave, work_nums, work_hour, hour_list])
             data3_list.append(list111)
             if facts is not None:
-                for day1 in day_list:
+                for index11, day1 in enumerate(day_list):
                     if '00' in str(day1):
-                        _record_fact(facts, list1[0], day1, '', '缺失打卡', 0, 0, 0, 0, 0, 0, 0, 0)
+                        leave = _leave_cell(list1[index11 + 1])
+                        rest = int('休假' in str(leave))
+                        annual = int(not rest and '年假' in str(leave))
+                        result = '' if leave else '缺失打卡'
+                        _record_fact(facts, list1[0], day1, leave, result, 0, 0, 0, 0, 0, rest, annual, 0)
 
     # 转为數据格式
     data3 = pd.DataFrame(data=data3_list, columns=col_lists)

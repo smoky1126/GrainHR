@@ -122,7 +122,34 @@ def test_company_line_stops_at_the_company_name():
         raise SystemExit("the employee line was kept")
 
 
+def test_a_variant_character_still_links_roster_daka_and_pay():
+    from payroll.attendance.attendance import _daka_rows, _leave_cell
+    from payroll.pay.payroll import _roster_spelling
+
+    punches = pd.DataFrame([{"姓名": "陳大錫", "日期": "2026-11-02"}])
+    if _daka_rows({"陳大錫": punches}, "陳大鍚") is not punches:
+        raise SystemExit("the roster spelling did not find the DAKA spelling")
+    if _daka_rows({"陳大錫": punches}, "陳大文") is not None:
+        raise SystemExit("an unrelated name was linked")
+    if _daka_rows({"陳大錫": punches, "陳大鍚 ": punches}, "陳大鍚") is not None:
+        raise SystemExit("two DAKA spellings were guessed between")
+    if _leave_cell("休假") != "休假" or _leave_cell("6:30-16:00") != "":
+        raise SystemExit("only leave is kept when DAKA has no one")
+    facts = pd.DataFrame([{"name": "陳大鍚"}, {"name": "黃小明"}])
+    table = pd.DataFrame([
+        {"employee_no": "T001", "roster_name": "陳大錫"},
+        {"employee_no": "T002", "roster_name": "黃小明"},
+        {"employee_no": "T003", "roster_name": "李四"},
+    ])
+    linked = list(_roster_spelling(table, facts)["roster_name"])
+    if linked != ["陳大鍚", "黃小明", "李四"]:
+        raise SystemExit(linked)
+    if list(table["roster_name"]) != ["陳大錫", "黃小明", "李四"]:
+        raise SystemExit("the saved pay table was changed")
+
+
 def main():
+    test_a_variant_character_still_links_roster_daka_and_pay()
     test_mainland_or_local_follows_the_staff_file()
     test_salary_sheet_takes_the_name_and_scheme_from_the_staff_file()
     test_mainland_staff_from_both_shops_share_one_table()
