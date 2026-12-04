@@ -49,7 +49,7 @@ def test_early_paid_people_are_left_out_and_late_and_overtime_are_lines():
         raise SystemExit("an empty payroll should not write a slip")
 
 
-def test_overtime_spent_on_make_up_time_is_still_listed():
+def test_unpaid_overtime_is_hidden_and_only_early_leave_is_made_up():
     import payroll.documents.slip_pdf as slip_pdf
     from payroll.documents.slip_pdf import slip_content
 
@@ -70,19 +70,14 @@ def test_overtime_spent_on_make_up_time_is_still_listed():
         content = slip_content(row, {"year": 2026, "month": 11})
     finally:
         slip_pdf._day_clocks = real
-    overtime = [item for item in content["payments"] if "加班" in item[0]]
-    if not overtime or overtime[0][1] != 0:
+    if any("加班" in item[0] for item in content["payments"]):
         raise SystemExit(content["payments"])
-    lines = overtime[0][2].splitlines()
-    if lines != ["OT (Hours): 1.5 – 1.5 = 0", "12/11 : 1.5"]:
-        raise SystemExit(lines)
     marks = content["punch_marks"]
     block = [
-        "Total 補鐘 (hrs): 1.5",
-        "1/11 補鐘 89 分鐘（上班 10:29，更表 09:00）",
-        "2/11 補鐘 1 分鐘（下班 17:30，更表 18:00）；加班不夠，29 分鐘照扣",
+        "Total 補鐘 (hrs): 0.5",
+        "2/11 補鐘 30 分鐘（下班 17:30，更表 18:00）",
     ]
-    if marks[-3:] != block or any(("1/11" in mark or "2/11" in mark) and ("遲到" in mark or "早退" in mark) for mark in marks):
+    if marks[-2:] != block or any("1/11 補鐘" in mark or "2/11 早退" in mark for mark in marks):
         raise SystemExit(marks)
 
     paid = pd.Series(_row("243-4", "Dan", True))
@@ -134,7 +129,7 @@ def test_slips_are_numbered_without_gaps_and_zipped_one_per_person():
 
 def main():
     test_early_paid_people_are_left_out_and_late_and_overtime_are_lines()
-    test_overtime_spent_on_make_up_time_is_still_listed()
+    test_unpaid_overtime_is_hidden_and_only_early_leave_is_made_up()
     test_slips_are_numbered_without_gaps_and_zipped_one_per_person()
     print("month slips ok")
     return 0

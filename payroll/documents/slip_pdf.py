@@ -193,17 +193,13 @@ def _day_clocks(info, roster_name):
 
 def _cover_outcome(row):
     """補鐘 days spent against this slip's overtime, earliest first, the same way pay was worked out."""
-    from payroll.pay.payroll import _minute_parts, cover_outcome, parse_cctv
+    from payroll.pay.payroll import cover_outcome, parse_cctv
 
     if _text(row, "book") == "admin":
         return None
-    late_text, early_text = _text(row, "late_text"), _text(row, "early_text")
     hours = _num(row, "ot_hours_paid") if _text(row, "ot_hours_paid") else _num(row, "ot_hours_detected")
-    extra = _minute_parts(late_text) if _text(row, "time_choice") == "cover" else []
     outcome = cover_outcome(
-        late_text, early_text,
-        parse_cctv(_text(row, "cctv_late")), parse_cctv(_text(row, "cctv_early")),
-        int(round(hours * 60)), extra,
+        _text(row, "early_text"), parse_cctv(_text(row, "cctv_early")), int(round(hours * 60)),
     )
     return outcome if outcome["items"] else None
 
@@ -212,6 +208,7 @@ def _cover_lines(row, info, outcome):
     """Total 補鐘 hours, then each day with the punch and the roster time it is measured from.
     A day the overtime could not fully cover says how many minutes are still deducted."""
     from payroll.attendance.days import SHIFT
+    from payroll.core.money import PAY_DEDUCT_MINUTES
 
     if not outcome:
         return []
@@ -232,7 +229,7 @@ def _cover_lines(row, info, outcome):
             planned = shifts[-1].split("-")[-1].strip() if shifts else ""
         if planned:
             line += f"（{punch}，更表 {planned}）"
-        if still:
+        if still >= PAY_DEDUCT_MINUTES:
             line += f"；加班不夠，{still} 分鐘照扣" if made else f"；{still} 分鐘照扣"
         lines.append(line)
     return lines
@@ -373,7 +370,7 @@ def slip_content(row, info=None):
         included += other
     covered = _cover_outcome(row)
     overtime = _overtime_lines(row, full, month_days)
-    if _num(row, "ot_pay") > 0.009 or overtime:
+    if _num(row, "ot_pay") > 0.009:
         payments.append(("Overtime 加班費", _num(row, "ot_pay"), "\n".join(overtime)))
         included += _num(row, "ot_pay")
     paid_bonus = _num(row, "bonus_paid")

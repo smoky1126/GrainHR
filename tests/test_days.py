@@ -87,18 +87,23 @@ def test_clock_review_flags_a_missed_clock_in_and_overtime_cover():
     normal = clock_review("3/11 8分鐘、5/11 20分鐘", "2/11 31分鐘", 28, 31, 1.5)
     if normal["late_times"] != 2 or normal["late_mins"] != 28 or normal["worst"] != 20:
         raise SystemExit(normal)
-    if normal["early_mins"] != 31 or not normal["can_cover"] or normal["forgot"]:
+    if normal["early_mins"] != 31 or normal["forgot"]:
         raise SystemExit(normal)
     missed = clock_review("28/11 312分鐘", "", 312, 0, 0)
-    if missed["forgot"] != [("28/11", 312)] or missed["can_cover"]:
+    if missed["forgot"] != [("28/11", 312)] or missed["compare"]:
         raise SystemExit(missed)
     compared = clock_review("1/11 883分鐘", "16/11 169分鐘", 883, 169, 9)
-    if compared["need_mins"] != 1052 or compared["need_span"] != "17小時32分鐘（1052分鐘）":
+    if compared["need_mins"] != 169 or compared["need_span"] != "2小時49分鐘（169分鐘）":
+        raise SystemExit(compared)
+    if not compared["compare"].startswith("早退 ") or "遲到" in compared["compare"]:
         raise SystemExit(compared)
     if compared["ot_span"] != "9小時0分鐘（540分鐘）":
         raise SystemExit(compared)
-    if "尚欠 8小時32分鐘（512分鐘）" not in compared["compare"]:
+    if "加班可以補完" not in compared["compare"]:
         raise SystemExit(compared)
+    short = clock_review("", "16/11 169分鐘", 0, 169, 2)
+    if "尚欠 0小時49分鐘（49分鐘）" not in short["compare"]:
+        raise SystemExit(short)
 
 
 def test_a_person_missing_from_daka_keeps_the_shift_and_the_rest_day():

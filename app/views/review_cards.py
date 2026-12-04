@@ -183,62 +183,42 @@ def _has_ot(row):
 
 
 def _cover_blocks(booked, draft, row, book, staff_id, readonly):
-    """補鐘 on each lateness and early-leave day, when this person has overtime."""
+    """補鐘 on each early-leave day, when this person has overtime. Lateness is never covered."""
     if not _has_ot(row):
         return
     from payroll.pay.payroll import CCTV_COVER, _minute_parts, cctv_days, cctv_text, parse_cctv
 
-    late_flagged = {label for label, _shown in cctv_days(row.get("cctv_dates"))}
     early_flagged = {label for label, _shown in cctv_days(row.get("cctv_out_dates"))}
-    late = [
-        (label, minutes) for label, minutes in _minute_parts(row.get("late_text"))
-        if label not in late_flagged
-    ]
     early = [
         (label, minutes) for label, minutes in _minute_parts(row.get("early_text"))
         if label not in early_flagged
     ]
-    if not late and not early:
+    if not early:
         return
-    stored_late = parse_cctv(row.get("cctv_late"))
     stored_early = parse_cctv(row.get("cctv_early"))
     if readonly:
-        chosen = [f"{label} 遲到" for label, _minutes in late if stored_late.get(label) == CCTV_COVER]
-        chosen += [f"{label} 早退" for label, _minutes in early if stored_early.get(label) == CCTV_COVER]
+        chosen = [f"{label} 早退" for label, _minutes in early if stored_early.get(label) == CCTV_COVER]
         if chosen:
             st.caption("補鐘：" + "、".join(chosen))
         return
-    st.caption("有加班。勾了的那天當補鐘：不扣薪、不印糧單。")
+    st.caption("有加班。勾了的早退當補鐘：不扣薪、不印糧單。遲到不可以用加班補。")
     picks = {}
     with st.form(f"cover-days-{book}-{staff_id}", border=False):
-        for label, minutes in late:
-            picks[("cctv_late", label)] = st.checkbox(
-                f"{label} 遲到 {minutes} 分鐘　補鐘",
-                value=stored_late.get(label) == CCTV_COVER,
-                key=f"cover-late-{book}-{staff_id}-{label}",
-            )
         for label, minutes in early:
-            picks[("cctv_early", label)] = st.checkbox(
+            picks[label] = st.checkbox(
                 f"{label} 早退 {minutes} 分鐘　補鐘",
                 value=stored_early.get(label) == CCTV_COVER,
                 key=f"cover-early-{book}-{staff_id}-{label}",
             )
         if not st.form_submit_button("儲存補鐘"):
             return
-    changes = {}
-    for field, stored in (("cctv_late", stored_late), ("cctv_early", stored_early)):
-        merged = dict(stored)
-        touched = False
-        for (key, label), checked in picks.items():
-            if key != field:
-                continue
-            touched = True
-            if checked:
-                merged[label] = CCTV_COVER
-            elif merged.get(label) == CCTV_COVER:
-                merged.pop(label, None)
-        if touched:
-            changes[field] = cctv_text(merged)
+    merged = dict(stored_early)
+    for label, checked in picks.items():
+        if checked:
+            merged[label] = CCTV_COVER
+        elif merged.get(label) == CCTV_COVER:
+            merged.pop(label, None)
+    changes = {"cctv_early": cctv_text(merged)}
     save_one(booked, staff_id, changes)
     _patch(draft, staff_id, book, **changes)
     st.session_state["dirty"] = True
@@ -314,21 +294,14 @@ def _clock_panel(booked, draft, row, book, staff_id, readonly):
             lines.append(_text(row.get("early_text")))
     if facts["compare"]:
         lines.append(facts["compare"])
-    from payroll.pay.payroll import _minute_parts, cover_outcome, cover_sentence, parse_cctv
+    from payroll.pay.payroll import cover_outcome, cover_sentence, parse_cctv
     pool = facts["ot_mins"]
     if _text(row.get("ot_hours_paid")):
         try:
             pool = int(round(float(row.get("ot_hours_paid")) * 60))
         except (TypeError, ValueError):
             pool = facts["ot_mins"]
-    extra = []
-    if _text(row.get("time_choice")) == "cover":
-        extra = _minute_parts(row.get("late_text"))
-    outcome = cover_outcome(
-        row.get("late_text"), row.get("early_text"),
-        parse_cctv(row.get("cctv_late")), parse_cctv(row.get("cctv_early")),
-        pool, extra,
-    )
+    outcome = cover_outcome(row.get("early_text"), parse_cctv(row.get("cctv_early")), pool)
     sentence = cover_sentence(outcome)
     if sentence:
         lines.append(sentence)
@@ -360,16 +333,11 @@ def _clock_panel(booked, draft, row, book, staff_id, readonly):
     if forgot:
         shown = "、".join(f"{day} {minutes}分鐘" for day, minutes in forgot)
         st.warning(f"這些遲到很長，可能是忘記打上班卡：{shown}")
-    if facts["can_cover"]:
-        st.info(f"加班 {facts['ot_span']}。遲到可以用這些時間補鐘。")
-    if not (forgot or facts["can_cover"]):
+    if not forgot:
         return
     stored = _text(row.get("time_choice"))
-    labels = ["未確認", "真的遲到", "用加班補鐘", "忘記打上班卡"]
-    codes = {"未確認": "", "真的遲到": "real", "用加班補鐘": "cover", "忘記打上班卡": "forgot"}
-    if not office:
-        labels = labels[:3]
-        codes.pop("忘記打上班卡")
+    labels = ["未確認", "真的遲到", "忘記打上班卡"]
+    codes = {"未確認": "", "真的遲到": "real", "忘記打上班卡": "forgot"}
     current = next((label for label, code in codes.items() if code == stored), "未確認")
     if readonly:
         st.caption(f"遲到確認：{current}")

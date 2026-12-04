@@ -260,11 +260,11 @@ def clock_review(late_text, early_text, late_mins, early_mins, ot_hours):
         overtime = 0.0
     worst = max((minutes for _day, minutes in late), default=0)
     forgot = [(day, minutes) for day, minutes in late if minutes >= FORGOT_MINUTES]
-    need = late_total + early_total
+    need = early_total
     ot_mins = int(round(overtime * 60))
     gap = need - ot_mins
-    if need:
-        compare = f"遲到及早退 {_same_unit(need)}。加班 {_same_unit(ot_mins)}。"
+    if need and ot_mins:
+        compare = f"早退 {_same_unit(need)}。加班 {_same_unit(ot_mins)}。"
         if gap > 0:
             compare += f"尚欠 {_same_unit(gap)}。"
         else:
@@ -285,7 +285,6 @@ def clock_review(late_text, early_text, late_mins, early_mins, ot_hours):
         "ot_mins": ot_mins,
         "ot_span": _same_unit(ot_mins),
         "forgot": forgot,
-        "can_cover": bool(late_total) and overtime > 0,
         "compare": compare,
     }
 
@@ -479,6 +478,7 @@ def late_charges(late_text, flagged_text, marks):
 
     A flagged day uses the CCTV minutes once they are saved. Until then it is
     not charged, but it still counts against the attendance bonus.
+    Overtime never covers lateness, so an old 補鐘 tick charges the DAKA minutes.
     """
     flagged = dict(cctv_days(flagged_text))
     parts = _minute_parts(late_text)
@@ -486,9 +486,7 @@ def late_charges(late_text, flagged_text, marks):
     pending = []
     worst = 0
     for label, minutes in parts:
-        if marks.get(label) == CCTV_COVER:
-            continue
-        if label in flagged:
+        if label in flagged and marks.get(label) != CCTV_COVER:
             if label not in marks:
                 pending.append(label)
                 worst = max(worst, minutes)
@@ -503,7 +501,7 @@ def late_charges(late_text, flagged_text, marks):
     for label in flagged:
         if label in seen:
             continue
-        if label not in marks:
+        if label not in marks or marks[label] == CCTV_COVER:
             pending.append(label)
             continue
         if _cctv_set_aside(marks[label]):
@@ -529,13 +527,11 @@ def early_charges(flagged_text, marks):
     return days, pending
 
 
-def cover_items(late_text, early_text, late_marks, early_marks):
-    """Days ticked as 補鐘, with the minutes that tick is asking overtime to cover."""
-    late_marks = late_marks or {}
+def cover_items(early_text, early_marks):
+    """Early-leave days ticked as 補鐘, with the minutes overtime has to cover. Lateness is never covered."""
     early_marks = early_marks or {}
-    items = [(label, int(minutes), "late") for label, minutes in _minute_parts(late_text) if late_marks.get(label) == CCTV_COVER]
-    items += [(label, int(minutes), "early") for label, minutes in _minute_parts(early_text) if early_marks.get(label) == CCTV_COVER]
-    items.sort(key=lambda item: (*_day_order(item[0]), 0 if item[2] == "late" else 1))
+    items = [(label, int(minutes), "early") for label, minutes in _minute_parts(early_text) if early_marks.get(label) == CCTV_COVER]
+    items.sort(key=lambda item: _day_order(item[0]))
     return items
 
 
@@ -563,14 +559,9 @@ def spend_overtime(items, ot_minutes):
     return short, left, used
 
 
-def cover_outcome(late_text, early_text, late_marks, early_marks, ot_minutes, extra_late=()):
-    """補鐘 against one overtime balance, plus lateness the old 用加班補鐘 choice adds."""
-    items = cover_items(late_text, early_text, late_marks, early_marks)
-    seen = {label for label, _minutes, side in items if side == "late"}
-    for label, minutes in extra_late:
-        if label not in seen:
-            items.append((label, int(minutes), "late"))
-    items.sort(key=lambda item: (*_day_order(item[0]), 0 if item[2] == "late" else 1))
+def cover_outcome(early_text, early_marks, ot_minutes):
+    """Early-leave 補鐘 against one overtime balance."""
+    items = cover_items(early_text, early_marks)
     short, remaining, used = spend_overtime(items, ot_minutes)
     return {"items": items, "short": short, "remaining": remaining, "used": used, "pool": max(0, int(ot_minutes or 0))}
 
@@ -1406,24 +1397,18 @@ def price_person(
             seen_early.add(label)
     if late_rule:
         pool = 0 if left else int(round(float(_hours_paid(adj, detected.get("ot_hours")) or 0) * 60))
-        extra_late = list(late_days) if time_choice == "cover" else []
-        if extra_late:
-            late_days = []
-        cover_result = cover_outcome(
-            detected.get("late_text"), detected.get("early_text"),
-            cctv_marks, out_marks, pool, extra_late,
-        )
+        cover_result = cover_outcome(detected.get("early_text"), out_marks, pool)
     late_buffer = []
     early_buffer = []
+    still_short = []
     late_days = payable_late(late_days)
     early_days = payable_late(early_days)
     if cover_result:
         from payroll.core.money import PAY_DEDUCT_MINUTES
-        for label, minutes, side, original in cover_result["short"]:
-            if original < PAY_DEDUCT_MINUTES:
-                continue
-            (late_days if side == "late" else early_days).append((label, minutes))
-        late_days.sort(key=lambda item: _day_order(item[0]))
+        for label, minutes, _side, _original in cover_result["short"]:
+            if minutes >= PAY_DEDUCT_MINUTES:
+                early_days.append((label, minutes))
+                still_short.append(f"{label} {minutes}分鐘")
         early_days.sort(key=lambda item: _day_order(item[0]))
     slip_late = "" if left or book != "admin" else _text(adj.get("slip_late"))
     office_marked = [] if book != "admin" or left else office_slip_lates(detected.get("late_text"))
@@ -1591,7 +1576,7 @@ def price_person(
         reason = _bonus_reason(
             bonus_ok, partial, worst_late, detected, unpaid_days, sick_days, pending_absence,
         )
-        if time_choice in {"cover", "forgot"} and str(reason).startswith("遲到"):
+        if time_choice == "forgot" and str(reason).startswith("遲到"):
             reason = _bonus_reason(
                 bonus_ok, partial, 0, detected, unpaid_days, sick_days, pending_absence,
             )
@@ -1638,32 +1623,25 @@ def price_person(
                 [f"{label}上班" for label in flagged if cctv_marks.get(label) == CCTV_UNSURE]
                 + [f"{label}下班" for label in flagged_out if out_marks.get(label) == CCTV_UNSURE]
             )
-            covered = (
-                [f"{label}上班" for label in flagged if cctv_marks.get(label) == CCTV_COVER]
-                + [f"{label}下班" for label in flagged_out if out_marks.get(label) == CCTV_COVER]
+            covered = [f"{label}下班" for label in flagged_out if out_marks.get(label) == CCTV_COVER]
+            late_ticked = sorted(
+                (label for label, mark in cctv_marks.items() if mark == CCTV_COVER), key=_day_order,
             )
             if checked:
                 flags.append("CCTV 已核對：" + "、".join(checked))
             if unsure:
                 flags.append("CCTV 不確定，不印糧單：" + "、".join(unsure))
-            if covered and not (cover_result and cover_result["short"]):
+            if covered and not still_short:
                 flags.append("CCTV 補鐘，不扣薪、不印糧單：" + "、".join(covered))
-            ask = bool(late_found) and _num(detected.get("ot_hours")) > 0
-        else:
-            ask = clock["forgot"] or clock["can_cover"]
-        if cover_result and cover_result["short"]:
-            flags.append("補鐘多過加班，不夠補的照扣：" + "、".join(
-                f"{label} {minutes}分鐘" for label, minutes, _side, _original in cover_result["short"]
-            ))
-        if ask:
+            if late_ticked:
+                flags.append("加班不可以補遲到，照打卡扣薪：" + "、".join(late_ticked))
+        if still_short:
+            flags.append("補鐘多過加班，不夠補的照扣：" + "、".join(still_short))
+        if not late_rule and clock["forgot"]:
             if time_choice == "forgot":
                 flags.append("已確認：過長遲到是忘記打上班卡，不算遲到。")
-            elif time_choice == "cover":
-                flags.append("已確認：遲到用加班補鐘。")
             elif time_choice == "real":
                 flags.append("已確認：這是遲到。")
-            elif late_rule:
-                flags.append("有加班。遲到會按分鐘扣薪；如用加班補鐘，請選擇。")
             else:
                 flags.append("請確認遲到。過長的分鐘可能是忘記打上班卡。")
         if office_marked:
