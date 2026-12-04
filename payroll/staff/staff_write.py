@@ -199,15 +199,20 @@ def _actor():
 
 
 def _salary_log(employee_no, old, new, kind, user=None):
+    log_salaries([(employee_no, old, new)], kind, user)
+
+
+def log_salaries(changes, kind, user=None):
+    """Add (employee_no, old, new) lines to the salary history that 員工總表 shows."""
+    if not changes:
+        return
     path = salary_history_path()
-    row = pd.DataFrame([{
-        "time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-        "user": user if user is not None else _actor(),
-        "employee_no": employee_no,
-        "kind": kind,
-        "old": old,
-        "new": new,
-    }])
+    when = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    who = user if user is not None else _actor()
+    row = pd.DataFrame([
+        {"time": when, "user": who, "employee_no": employee_no, "kind": kind, "old": old, "new": new}
+        for employee_no, old, new in changes
+    ])
     if path.exists():
         row = pd.concat([pd.read_excel(path, engine="openpyxl"), row], ignore_index=True)
     save_excel(path, row)

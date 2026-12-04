@@ -81,6 +81,17 @@ def test_numbers_options_and_salary():
         history = pd.read_excel(salary_history_path())
         if len(history) != 2:
             raise SystemExit(f"salary history {len(history)}")
+        from payroll.pay.review import apply_pay
+        sheet_row = {
+            "employee_no": "B001", "slip_name": "甲", "roster_name": "", "basic_salary": 2800,
+            "scheme": "mpf", "rent_base": "basic", "rent_rate": 0, "bonus_eligible": "是", "rest_days_month": 4,
+        }
+        apply_pay([sheet_row], book="bg")
+        apply_pay([{**sheet_row, "rest_days_month": 5}], book="bg")
+        history = pd.read_excel(salary_history_path())
+        latest = history.iloc[-1]
+        if len(history) != 3 or float(latest["old"]) != 2500 or float(latest["new"]) != 2800:
+            raise SystemExit(f"薪金表 salary history {history.to_dict('records')}")
         staff = pd.DataFrame({"employee_no": ["A001", "A003", "RPT002", "ESL010"]})
         if next_employee_no(staff, "A") != "A004" or next_employee_no(staff, "ESL") != "ESL011":
             raise SystemExit("next employee number")

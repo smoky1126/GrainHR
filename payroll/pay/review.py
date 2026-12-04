@@ -522,6 +522,7 @@ def apply_pay(rows, book="bg", info=None):
     problems = []
     additions = []
     audit = []
+    salary_changes = []
     for row in rows:
         name = row["slip_name"] or row["employee_no"]
         existing = row["employee_no"] in index_by_no
@@ -619,9 +620,14 @@ def apply_pay(rows, book="bg", info=None):
         if existing:
             index = index_by_no[row["employee_no"]]
             staff_id = _cell_text(table.at[index, "staff_id"]) or row["employee_no"]
+            before = _positive(table.at[index, "basic_salary"])
+            if before is None or abs(before - salary) > 0.001:
+                salary_changes.append((row["employee_no"], "" if before is None else before, salary))
             for key, value in updated.items():
                 old = table.at[index, key] if key in table.columns else ""
                 audit.append((staff_id, key, old, value))
+                if isinstance(value, str) and key in table.columns and table[key].dtype != object:
+                    table[key] = table[key].astype(object)
                 table.at[index, key] = value
         else:
             additions.append({
@@ -645,6 +651,8 @@ def apply_pay(rows, book="bg", info=None):
         grouped.setdefault(staff_id, []).append((key, old, new))
     for staff_id, pairs in grouped.items():
         log_changes("", staff_id, pairs)
+    from payroll.staff.staff_write import log_salaries
+    log_salaries(salary_changes, "月薪（薪金表）")
     if isinstance(info, dict):
         try:
             from payroll.ingest.worker import after_edit
