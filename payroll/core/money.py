@@ -199,5 +199,30 @@ def net_pay(basic, other_income, ot_pay, rent, unpaid, water, mpf, manual_delta,
     )
 
 
+LOCAL_REST_DAYS = 6
+LOCAL_REST_FROM = (2026, 11)
+
+
+def local_rest_fixed(info):
+    return bool(info) and (int(info["year"]), int(info["month"])) >= LOCAL_REST_FROM
+
+
+def rest_days_given(book, scheme, stored, info):
+    """Rest days granted this month, before the sick-leave and new-joiner rules.
+
+    Local shop and production staff get 6 from November 2026. Mainland staff keep
+    their own number. October 2026 and earlier keep the number on the issued slips.
+    """
+    try:
+        own = float(stored or 0)
+    except (TypeError, ValueError):
+        own = 0.0
+    if own != own:
+        own = 0.0
+    if book == "admin" or scheme == "rent" or not local_rest_fixed(info):
+        return own
+    return float(LOCAL_REST_DAYS)
+
+
 def unused_rest(opening, entitlement, statutory_days, taken):
     return float(opening or 0) + float(entitlement or 0) + float(statutory_days or 0) - float(taken or 0)

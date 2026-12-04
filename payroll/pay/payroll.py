@@ -29,6 +29,7 @@ from payroll.core.money import (
     overtime_pay,
     pay_detected_overtime,
     mainland_rent,
+    rest_days_given,
     round_money,
     unpaid_amount,
     unused_rest,
@@ -1448,7 +1449,7 @@ def price_person(
     subtotal = round_money(basic + other_income + ot_pay - rent - unpaid - water - electricity) if not left else 0
     # Office staff have no monthly rest-day bank, so days off never carry as a debt.
     opening_rest = _num(bal.opening_rest) if not left and book != "admin" else 0
-    entitlement = _num(person.rest_days_month) if not left else 0
+    entitlement = rest_days_given(book, scheme, person.rest_days_month, info) if not left else 0
     joined = _as_date(record.get("join_date")) if record is not None else None
     month_start, month_end = _month_bounds(info)
     new_joiner = joined is not None and month_start <= joined <= month_end
@@ -1859,8 +1860,7 @@ def reprice_ids(info, draft, staff_ids):
     pay_table = ensure_pay_table(staff, book=book)
     from payroll.pay.lines import load
     lines, _meta = load(info)
-    opening_path = opening_balance_path(info)
-    opening = pd.read_excel(opening_path) if opening_path else pd.DataFrame()
+    opening = _opening_balances(info)
     employed = employed_in(staff, info)
     by_number = _index_staff(staff, employed)
     line_by_id = {}
@@ -1890,6 +1890,31 @@ def reprice_ids(info, draft, staff_ids):
     return updated
 
 
+def _opening_balances(info):
+    """Last month's closing balances, with a sick flag for each slip.
+
+    Closing files copied from paper slips have no sick flag. Last month's saved
+    lines then say who took sick leave.
+    """
+    path = opening_balance_path(info)
+    opening = pd.read_excel(path) if path else pd.DataFrame()
+    if opening.empty or "had_sick" in opening.columns or "staff_id" not in opening.columns:
+        return opening
+    year, month = int(info["year"]), int(info["month"])
+    year, month = (year - 1, 12) if month == 1 else (year, month - 1)
+    from payroll.pay.lines import load
+    try:
+        lines, _meta = load(book_info(parse_month(f"{year:04d}-{month:02d}"), info.get("book", "bg")))
+    except (SystemExit, OSError, ValueError):
+        return opening
+    if lines.empty or "sick_days" not in lines.columns or "staff_id" not in lines.columns:
+        return opening
+    sick = {_text(row.staff_id) for row in lines.itertuples() if _num(row.sick_days) > 0}
+    flagged = opening.copy()
+    flagged["had_sick"] = flagged["staff_id"].map(lambda value: 1 if _text(value) in sick else 0)
+    return flagged
+
+
 def build_draft(info, facts=None, write=True, only_names=None):
     del write
     book = info.get("book", "bg")
@@ -1907,8 +1932,7 @@ def _build_draft(info, facts, book, only_names=None):
     ensure_adjustments(info, pay_table)
     from payroll.pay.lines import load
     lines, meta = load(info)
-    opening_path = opening_balance_path(info)
-    opening = pd.read_excel(opening_path) if opening_path else pd.DataFrame()
+    opening = _opening_balances(info)
     if facts is None:
         facts = pd.read_excel(info["system"] / "daily_facts.xlsx")
     pay_table = _roster_spelling(_link_office(pay_table, facts, book), facts)

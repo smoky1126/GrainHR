@@ -827,10 +827,14 @@ def next_staff_id(table):
     return f"{prefix}-{highest + 1}"
 
 
-def _common_rest_days(table):
+def _common_rest_days(table, scheme=""):
+    """The usual number among staff on the same scheme. Local staff follow the fixed rule from November 2026."""
     if "rest_days_month" not in table.columns or table.empty:
         return 0
-    numbers = pd.to_numeric(table["rest_days_month"], errors="coerce").dropna()
+    same = table
+    if scheme and "scheme" in table.columns:
+        same = table[table["scheme"].astype(str).str.strip().str.lower() == scheme]
+    numbers = pd.to_numeric(same["rest_days_month"], errors="coerce").dropna()
     if numbers.empty:
         return 0
     return float(numbers.mode().iloc[0])
@@ -867,7 +871,7 @@ def add_new_joiner(info, employee_no, name, salary, scheme, roster_name, book="b
         "rent_base": "basic",
         "water": 0,
         "bonus_eligible": 1,
-        "rest_days_month": _common_rest_days(table),
+        "rest_days_month": _common_rest_days(table, scheme),
         "allowance_desc": "",
         "allowance_amount": 0,
         "allowance_note": "",

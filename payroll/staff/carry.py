@@ -250,7 +250,7 @@ def _number(value):
 
 def _apply_month(balances, table, book, info, already, taken=None):
     taken_rest, taken_annual = taken if taken is not None else _attendance(info)
-    entitlement = _entitlements(table)
+    entitlement = _entitlements(table, book, info)
     statutory = 0 if book == "admin" else holiday_count(info, book)
     gone = _left_before(info)
     numbers = {_text(row.get("employee_no")) for _, row in table.iterrows()}
@@ -280,15 +280,25 @@ def _spend_annual(item, taken):
     item["buckets"] = buckets
 
 
-def _entitlements(table):
+def _entitlements(table, book, info):
+    from payroll.core.money import rest_days_given
+    from payroll.pay.payroll import staff_scheme
+    from payroll.staff.staff import load_staff
+
     found = {}
     if "rest_days_month" not in table.columns:
         return found
+    try:
+        staff = load_staff()
+        records = {_text(row.get("employee_no")): row for _, row in staff.iterrows()}
+    except SystemExit:
+        records = {}
     for _, row in table.iterrows():
         number = _text(row.get("employee_no"))
         if not number:
             continue
-        found[number] = _number(row.get("rest_days_month")) or 0
+        scheme = staff_scheme(records.get(number), row.get("scheme"))
+        found[number] = rest_days_given(book, scheme, _number(row.get("rest_days_month")), info)
     return found
 
 

@@ -204,7 +204,8 @@ def test_leave_carries_from_the_last_salary_through_later_months():
         info = parse_month("2026-12")
         leave = carried_leave(info)
         person = leave["B010"]
-        if person["rest"] != 5 or person["annual"] != 6:
+        # 2 left over + 6 given to local staff in November - 1 taken.
+        if person["rest"] != 7 or person["annual"] != 6:
             raise SystemExit(f"carried leave {person}")
         if "2025 3" not in person["annual_detail"] or "2026 3" not in person["annual_detail"]:
             raise SystemExit(f"annual detail {person['annual_detail']}")

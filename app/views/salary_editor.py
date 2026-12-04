@@ -238,6 +238,10 @@ def _salary_editor(info, readonly):
     order = _MAINLAND_COLUMNS if mainland else _LOCAL_COLUMNS
     if not utilities:
         order = [key for key in order if key not in {"water", "electricity"}]
+    from payroll.core.money import LOCAL_REST_DAYS, local_rest_fixed
+    fixed_rest = not mainland and books != ["admin"] and local_rest_fixed(info)
+    if fixed_rest:
+        order = [key for key in order if key != "rest_days_month"]
     config = {}
     for key in order:
         label = headings[key]
@@ -276,6 +280,7 @@ def _salary_editor(info, readonly):
         "員工編號、姓名、基本薪金，以及本地或內地勞工，跟員工總表。要改請到員工總表（調整薪金）。"
         + (("租金、水費和電費請填實額。" if utilities else "租金請填實額。水費和電費由員工自己交，不在糧單扣。") if mainland else "")
         + "交通津貼和健康津貼填每月實額。"
+        + (f"本地員工每月例假 {LOCAL_REST_DAYS} 日，上月有病假則少 1 日。" if fixed_rest else "")
     )
     view_key = "-".join(books) + ("-mainland" if mainland else "")
     with st.form(f"pay-form-{info['key']}-{view_key}"):

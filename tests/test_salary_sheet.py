@@ -159,7 +159,32 @@ def test_water_and_electricity_stop_after_october_2026():
         raise SystemExit("a row without a month should keep the stored charge")
 
 
+def test_local_staff_get_six_rest_days_from_november_2026():
+    from payroll.core.money import rest_days_given, unused_rest
+    from payroll.staff.staff import _common_rest_days
+
+    november, october = {"year": 2026, "month": 11}, {"year": 2026, "month": 10}
+    cases = [
+        (("bg", "mpf", 8, november), 6.0),
+        (("md", "mpf", 7, november), 6.0),
+        (("bg", "mpf", 8, october), 8.0),
+        (("bg", "rent", 4, november), 4.0),
+        (("admin", "mpf", 0, november), 0.0),
+        (("bg", "mpf", None, {"year": 2027, "month": 1}), 6.0),
+    ]
+    for args, expected in cases:
+        if rest_days_given(*args) != expected:
+            raise SystemExit((args, rest_days_given(*args)))
+    # Statutory holidays plus the rest days given, plus or minus last month's balance.
+    if unused_rest(-1, rest_days_given("bg", "mpf", 8, november), 2, 5) != 2:
+        raise SystemExit("total rest days")
+    table = pd.DataFrame({"scheme": ["mpf"] * 3 + ["rent"] * 2, "rest_days_month": [8, 8, 8, 4, 4]})
+    if _common_rest_days(table, "rent") != 4 or _common_rest_days(table, "mpf") != 8:
+        raise SystemExit("a new mainland joiner took the local number")
+
+
 def main():
+    test_local_staff_get_six_rest_days_from_november_2026()
     test_water_and_electricity_stop_after_october_2026()
     test_a_variant_character_still_links_roster_daka_and_pay()
     test_mainland_or_local_follows_the_staff_file()
