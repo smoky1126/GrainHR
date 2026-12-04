@@ -324,6 +324,13 @@ def parse_absence_choices(text):
     return found
 
 
+def _unpaid_dates(roster_dates, absence_labels, absence):
+    """Roster NPL days, then no-punch days confirmed as unpaid, in date order."""
+    labels = [part.strip() for part in _text(roster_dates).split("、") if part.strip()]
+    labels += [label for label in absence_labels if absence.get(label) == "unpaid" and label not in labels]
+    return "、".join(sorted(labels, key=lambda label: _day_order(label.split("(")[0])))
+
+
 def absence_text(choices):
     return "、".join(f"{label}:{kind}" for label, kind in choices.items())
 
@@ -360,15 +367,9 @@ def update_worked_time(text, updates):
 
 
 def payable_late(days):
-    """Minutes of 10 or more are deducted from salary. Shorter days are only listed."""
+    """Minutes of 10 or more are deducted from salary. Shorter days are not printed on the slip."""
     from payroll.core.money import PAY_DEDUCT_MINUTES
     return [(label, int(minutes)) for label, minutes in days if int(minutes) >= PAY_DEDUCT_MINUTES]
-
-
-def noted_minutes(days):
-    """The shorter days. They are printed on the slip and are not deducted."""
-    from payroll.core.money import PAY_DEDUCT_MINUTES
-    return [(label, int(minutes)) for label, minutes in days if 0 < int(minutes) < PAY_DEDUCT_MINUTES]
 
 
 def worked_charges(absence, text):
@@ -1348,6 +1349,10 @@ def price_person(
     punch_missing = _text(detected.get("missing_dates"))
     absence_labels = [part.strip() for part in _text(detected.get("absent_dates")).split("、") if part.strip()]
     absence = parse_absence_choices(adj.get("absence_choices"))
+    punch_missing = "、".join(
+        part.strip() for part in punch_missing.split("、")
+        if part.strip() and absence.get(part.strip()) not in {"unpaid", "sick"}
+    )
     pending_absence = [label for label in absence_labels if label not in absence]
     confirmed_unpaid = sum(1 for label in absence_labels if absence.get(label) == "unpaid")
     confirmed_sick = sum(1 for label in absence_labels if absence.get(label) == "sick")
@@ -1408,21 +1413,18 @@ def price_person(
             detected.get("late_text"), detected.get("early_text"),
             cctv_marks, out_marks, pool, extra_late,
         )
-    late_buffer = noted_minutes(late_days)
-    early_buffer = noted_minutes(early_days)
+    late_buffer = []
+    early_buffer = []
     late_days = payable_late(late_days)
     early_days = payable_late(early_days)
     if cover_result:
         from payroll.core.money import PAY_DEDUCT_MINUTES
         for label, minutes, side, original in cover_result["short"]:
-            if side == "late":
-                (late_days if original >= PAY_DEDUCT_MINUTES else late_buffer).append((label, minutes))
-            else:
-                (early_days if original >= PAY_DEDUCT_MINUTES else early_buffer).append((label, minutes))
+            if original < PAY_DEDUCT_MINUTES:
+                continue
+            (late_days if side == "late" else early_days).append((label, minutes))
         late_days.sort(key=lambda item: _day_order(item[0]))
         early_days.sort(key=lambda item: _day_order(item[0]))
-        late_buffer.sort(key=lambda item: _day_order(item[0]))
-        early_buffer.sort(key=lambda item: _day_order(item[0]))
     slip_late = "" if left or book != "admin" else _text(adj.get("slip_late"))
     office_marked = [] if book != "admin" or left else office_slip_lates(detected.get("late_text"))
     if slip_late == "yes":
@@ -1799,7 +1801,7 @@ def price_person(
         "annual_taken": annual_taken,
         "annual_dates": "" if left else _text(detected.get("annual_dates")),
         "sick_dates": "" if left else _text(detected.get("sick_dates")),
-        "unpaid_dates": "" if left else _text(detected.get("unpaid_dates")),
+        "unpaid_dates": "" if left else _unpaid_dates(detected.get("unpaid_dates"), absence_labels, absence),
         "birthday_days": birthday_days,
         "al_1_label": labels[0] if len(labels) > 0 else "",
         "al_1_days": closings[0] if len(closings) > 0 else "",

@@ -104,7 +104,7 @@ def test_the_form_saves_normal_minutes_or_leave_and_skips_a_blank_day():
         raise SystemExit(blank.session_state["saved"])
 
 
-def test_one_or_two_minutes_are_listed_but_not_deducted():
+def test_under_ten_minutes_is_neither_listed_nor_deducted():
     from payroll.documents.breakdown import day_marks
     from payroll.pay.payroll import payable_late
     kept = payable_late([("2/11", 2), ("3/11", 9), ("4/11", 10), ("5/11", 15)])
@@ -114,23 +114,35 @@ def test_one_or_two_minutes_are_listed_but_not_deducted():
         "book": "bg",
         "missing_text": "",
         "late_deduct_text": "4/11 15分鐘",
-        "late_buffer_text": "2/11 2分鐘",
         "early_deduct_text": "9/11 29分鐘",
-        "early_buffer_text": "3/11 2分鐘",
         "early_text": "3/11 2分鐘、9/11 29分鐘",
         "salary_deduct_minutes": 0,
         "hours_only": "",
         "worked_hours": "",
     })
     marks = day_marks(row, 11)
-    if marks != ["2/11 遲到2分鐘", "3/11 早退2分鐘", "4/11 遲到15分鐘", "9/11 早退29分鐘"]:
-        raise SystemExit(marks)
-    if any("扣加班" in line for line in marks):
+    if marks != ["4/11 遲到15分鐘", "9/11 早退29分鐘"]:
         raise SystemExit(marks)
 
 
-def test_one_or_two_minutes_late_is_not_deducted():
-    test_one_or_two_minutes_are_listed_but_not_deducted()
+def test_an_unpaid_day_is_dated_and_not_a_missing_punch():
+    from payroll.pay.payroll import _unpaid_dates
+    absence = {"1/11": "unpaid", "6/11": "worked"}
+    found = _unpaid_dates("12/11(AM)", ["1/11", "6/11"], absence)
+    if found != "1/11、12/11(AM)":
+        raise SystemExit(found)
+    from payroll.documents.slip_pdf import slip_content
+    row = pd.Series({
+        "book": "bg", "slip_name": "陳大文", "staff_id": "243-90", "basic_salary": 15000, "full_salary": 15000,
+        "month_days": 30, "unpaid_days": 1, "unpaid_amount": 500, "unpaid_dates": "1/11",
+        "punch_missing": "6/11", "net": 14500, "mpf_employee": 0, "scheme": "none",
+    })
+    content = slip_content(row, {"key": "2026-11", "year": 2026, "month": 11, "book": "bg"})
+    npl = [item for item in content["deductions"] if item[0].startswith("NPL")]
+    if not npl or "1/11" not in npl[0][2]:
+        raise SystemExit(content["deductions"])
+    if content["punch_marks"] != ["6/11 全天缺卡"]:
+        raise SystemExit(content["punch_marks"])
 
 
 def test_the_overtime_note_includes_the_clock_times():
@@ -157,7 +169,8 @@ def test_the_overtime_note_includes_the_clock_times():
 def main():
     test_minutes_are_charged_and_a_normal_day_is_not()
     test_a_partial_save_keeps_earlier_days()
-    test_one_or_two_minutes_late_is_not_deducted()
+    test_under_ten_minutes_is_neither_listed_nor_deducted()
+    test_an_unpaid_day_is_dated_and_not_a_missing_punch()
     test_the_overtime_note_includes_the_clock_times()
     test_the_form_saves_normal_minutes_or_leave_and_skips_a_blank_day()
     print("worked time ok")

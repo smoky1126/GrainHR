@@ -138,7 +138,7 @@ OFFICE_SLIP_MINUTES = 15
 OFFICE_HALF_DAY_MINUTES = 240
 BONUS_MONTHS = (3, 6, 9, 12)
 LATE_GRACE_MINUTES = 5
-# Under 10 minutes is listed on the slip and is not taken off the salary.
+# Under 10 minutes is not taken off the salary and not printed on the slip.
 # 10 minutes or more, late or early, is deducted in full.
 PAY_DEDUCT_MINUTES = 10
 # A first clock-in this late is usually the punch after lunch. HR checks CCTV for the real arrival.

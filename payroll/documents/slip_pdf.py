@@ -394,7 +394,10 @@ def slip_content(row, info=None):
     late_pay = min(_num(row, "minute_deduct_amount"), unpaid)
     leave_unpaid = round(unpaid - late_pay, 2)
     if leave_unpaid > 0.009:
-        deductions.append(("NPL 無薪假", leave_unpaid, _npl_formula(row, full, month_days, leave_unpaid)))
+        npl_when = _dates_for_month(_text(row, "unpaid_dates"), info.get("month") if isinstance(info, dict) else None)
+        deductions.append((
+            "NPL 無薪假", leave_unpaid, _minute_note(npl_when, _npl_formula(row, full, month_days, leave_unpaid)),
+        ))
         included -= leave_unpaid
     for label, amount, note in _minute_lines(row, info, late_pay):
         deductions.append((label, amount, note))

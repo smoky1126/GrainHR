@@ -6,6 +6,8 @@ are not repeated here.
 
 import re
 
+from payroll.core.money import PAY_DEDUCT_MINUTES
+
 
 def _text(row, key):
     try:
@@ -98,7 +100,7 @@ def day_marks(row, month=None, deducted=True):
             days.setdefault(label, []).append(f"早退{minutes}分鐘")
     if _text(row, "book") != "admin" and not _number(row, "salary_deduct_minutes"):
         for label, minutes in _day_minutes(_text(row, "early_text"), month).items():
-            if any(part.startswith("早退") for part in days.get(label, [])):
+            if minutes < PAY_DEDUCT_MINUTES or any(part.startswith("早退") for part in days.get(label, [])):
                 continue
             days.setdefault(label, []).append(f"早退{minutes}分鐘")
     if _text(row, "hours_only").upper() == "Y":
