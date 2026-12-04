@@ -34,7 +34,7 @@ from payroll.staff.staff import (
 
 from app.views.attendance import _days_for
 from app.context import (
-    DEMO, _absence_pending, _cctv_pending, _number, _ot_pending, _patch, _pull_daka, _remember, _text,
+    DEMO, _absence_pending, _cctv_pending, _number, _office_late_pending, _ot_pending, _patch, _pull_daka, _remember, _text,
 )
 from app.views.overview import _mark
 
@@ -83,11 +83,13 @@ def step_problems(info, status, draft, readonly):
     from app.views.cctv import review_alert
     review_alert(people)
     pending = waiting[waiting.apply(
-        lambda row: _ot_pending(row) or _absence_pending(row) or _cctv_pending(row), axis=1,
+        lambda row: (
+            _ot_pending(row) or _absence_pending(row) or _cctv_pending(row) or _office_late_pending(row)
+        ), axis=1,
     )] if len(waiting) else waiting
     ready = waiting.drop(index=pending.index) if len(waiting) else waiting
     if len(pending):
-        st.warning(f"有 {len(pending)} 人的加班備註、缺勤或 CCTV 未確認，全部批准會跳過他們。")
+        st.warning(f"有 {len(pending)} 人的加班備註、缺勤、CCTV 或寫字樓遲到未確認，全部批准會跳過他們。")
     if not readonly and len(ready) and st.button("全部批准"):
         pairs = []
         from app.access import books as visible_books
@@ -314,6 +316,8 @@ def _clock_panel(booked, draft, row, book, staff_id, readonly):
     st.markdown("  \n".join(lines))
     if not office:
         _cover_blocks(booked, draft, row, book, staff_id, readonly)
+    if office:
+        _office_slip_late(booked, draft, row, book, staff_id, readonly)
     forgot = facts["forgot"] if office else []
     if forgot:
         shown = "、".join(f"{day} {minutes}分鐘" for day, minutes in forgot)
@@ -345,6 +349,40 @@ def _clock_panel(booked, draft, row, book, staff_id, readonly):
     st.rerun(scope="fragment")
 
 
+def _office_slip_late(booked, draft, row, book, staff_id, readonly):
+    """15 minutes or more: the reviewer chooses whether that lateness is printed."""
+    from payroll.core.money import OFFICE_SLIP_MINUTES
+    days = _text(row.get("office_late_days"))
+    if not days:
+        return
+    stored = _text(row.get("slip_late"))
+    labels = ["未決定", "印在糧單", "不印糧單"]
+    codes = {"未決定": "", "印在糧單": "yes", "不印糧單": "no"}
+    current = next((label for label, code in codes.items() if code == stored), "未決定")
+    st.caption(
+        f"遲到 {OFFICE_SLIP_MINUTES} 分鐘或以上：{days}。"
+        "印在糧單只作記錄，不扣薪。少過這個數的遲到有記錄，不印糧單。"
+    )
+    if readonly:
+        st.caption(f"糧單：{current}")
+        return
+    choice = st.radio(
+        "是否印在糧單", labels, index=labels.index(current),
+        horizontal=True, key=f"slip-late-{book}-{staff_id}",
+    )
+    if codes[choice] == stored or not st.button("儲存遲到決定", key=f"slip-late-save-{book}-{staff_id}"):
+        return
+    save_one(booked, staff_id, {"slip_late": codes[choice]})
+    _patch(
+        draft, staff_id, book,
+        slip_late=codes[choice],
+        office_late_pending="" if codes[choice] else days,
+    )
+    st.session_state["dirty"] = True
+    st.toast("已儲存遲到決定")
+    st.rerun(scope="fragment")
+
+
 @st.fragment
 def _problem_card(info, book, staff_id, readonly):
     from app.context import _draft
@@ -370,6 +408,8 @@ def _problem_card(info, book, staff_id, readonly):
             badges.append(("缺勤未確認", "block"))
         if _cctv_pending(row):
             badges.append(("要看 CCTV", "block"))
+        if _office_late_pending(row):
+            badges.append(("遲到未決定", "todo"))
         if approved_now:
             badges.append(("已批准", "ok"))
         if badges:
@@ -483,13 +523,16 @@ def _problem_card(info, book, staff_id, readonly):
         if readonly:
             foot[1].write("已批准" if approved else "未批准")
         else:
+            held = _absence_pending(row) or _cctv_pending(row) or _office_late_pending(row)
             if _absence_pending(row):
                 foot[0].caption("缺勤未確認，暫時不能批准。")
             elif _cctv_pending(row):
                 foot[0].caption("CCTV 未核對，暫時不能批准。")
+            elif _office_late_pending(row):
+                foot[0].caption("寫字樓遲到未決定是否印在糧單，暫時不能批准。")
             toggled = foot[1].toggle(
                 "批准", value=approved, key=f"yes-{book}-{staff_id}",
-                disabled=_absence_pending(row) or _cctv_pending(row),
+                disabled=held,
             )
             edited = memo != st.session_state.get(f"otbase-{book}-{staff_id}", memo)
             if toggled != approved or (toggled and edited):

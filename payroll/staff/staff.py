@@ -800,6 +800,7 @@ def blank_adjustment(person):
         "sick_hours": "",
         "bonus_leaver": "",
         "time_choice": "",
+        "slip_late": "",
         "cctv_late": "",
         "cctv_early": "",
         "worked_time": "",

@@ -18,6 +18,7 @@ from payroll.core.labels import (
 from payroll.core.money import (
     BONUS_MONTHS,
     LATE_GRACE_MINUTES,
+    OFFICE_SLIP_MINUTES,
     attendance_bonus,
     annual_leave_pay,
     employee_mpf,
@@ -192,6 +193,11 @@ def no_overtime(detected):
     detected["ot_dates"] = []
     detected["ot_hours"] = 0.0
     return detected
+
+
+def office_slip_lates(text, limit=OFFICE_SLIP_MINUTES):
+    """Office days late by `limit` minutes or more. Shorter days stay on the record only."""
+    return [(label, int(minutes)) for label, minutes in _minute_parts(text) if int(minutes) >= limit]
 
 
 def suggest_ot(detected):
@@ -1244,6 +1250,10 @@ def price_person(
         early_days.sort(key=lambda item: _day_order(item[0]))
         late_buffer.sort(key=lambda item: _day_order(item[0]))
         early_buffer.sort(key=lambda item: _day_order(item[0]))
+    slip_late = "" if left or book != "admin" else _text(adj.get("slip_late"))
+    office_marked = [] if book != "admin" or left else office_slip_lates(detected.get("late_text"))
+    if slip_late == "yes":
+        late_buffer = list(office_marked)
     late_found = sum(minutes for _label, minutes in late_days)
     late_charged = late_found
     early_charged = sum(minutes for _label, minutes in early_days)
@@ -1467,7 +1477,15 @@ def price_person(
             elif late_rule:
                 flags.append("有加班。遲到會按分鐘扣薪；如用加班補鐘，請選擇。")
             else:
-                flags.append("請確認遲到。過長的分鐘可能是忘記打卡；有加班可以補鐘。")
+                flags.append("請確認遲到。過長的分鐘可能是忘記打上班卡。")
+        if office_marked:
+            shown = "、".join(f"{label} {minutes}分鐘" for label, minutes in office_marked)
+            if slip_late == "yes":
+                flags.append(f"已選擇：{shown} 印在糧單，不扣薪。")
+            elif slip_late == "no":
+                flags.append(f"已選擇：{shown} 不印糧單。")
+            else:
+                flags.append(f"寫字樓遲到 {OFFICE_SLIP_MINUTES} 分鐘或以上：{shown}。請決定是否印在糧單。")
         if leaving and prior_total and leaver_choice not in {"pay", "skip"}:
             detail = "、".join(f"{month}月 ${amount:g}" for month, amount in history if amount)
             flags.append(f"{detail} 已累積，未發放。請選擇發放或不發放。")
@@ -1612,6 +1630,13 @@ def price_person(
         "allowance_reference": "" if left else _text(adj.get("allowance_reference")),
         "ot_choice": "" if left else _text(adj.get("ot_choice")),
         "time_choice": "" if left else _text(adj.get("time_choice")),
+        "slip_late": slip_late,
+        "office_late_days": "" if not office_marked else "、".join(
+            f"{label} {minutes}分鐘" for label, minutes in office_marked
+        ),
+        "office_late_pending": "" if not office_marked or slip_late in {"yes", "no"} else "、".join(
+            f"{label} {minutes}分鐘" for label, minutes in office_marked
+        ),
         "ot_hours_paid": "" if left or _is_blank(adj.get("ot_hours_paid")) else _num(adj.get("ot_hours_paid")),
         "bonus_override": "" if left or _is_blank(adj.bonus_override) else _num(adj.bonus_override),
         "note": "" if left else _text(adj.note),

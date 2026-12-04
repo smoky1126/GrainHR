@@ -122,6 +122,51 @@ def test_office_staff_have_no_overtime_to_review():
         raise SystemExit(("office overtime listed for 審核", row["review"]))
 
 
+def test_office_short_late_is_recorded_and_not_a_slip_decision():
+    info = _month("reprice-office-short", (
+        (4, "09:00-18:00", "09:14", "18:00"),
+    ), book_name="admin")
+    from app.state import problem_people
+    from payroll.pay.payroll import build_draft
+    row = build_draft(info, write=False).iloc[0]
+    if float(row["late_mins_detected"]) != 14 or str(row["office_late_pending"]) or str(row["office_late_days"]):
+        raise SystemExit(row[["late_mins_detected", "office_late_days", "office_late_pending", "review"]].to_dict())
+    if "243-1" in set(problem_people(build_draft(info, write=False))["staff_id"].astype(str)):
+        raise SystemExit(("14 分鐘的寫字樓遲到不應進審核", row["review"]))
+
+
+def test_office_late_of_15_minutes_waits_for_a_slip_decision():
+    info = _month("reprice-office-late", (
+        (4, "09:00-18:00", "09:14", "18:00"),
+        (5, "09:00-18:00", "09:15", "18:00"),
+    ), book_name="admin")
+    from app.state import problem_people
+    from payroll.documents.slip_pdf import slip_content
+    from payroll.pay.payroll import build_draft
+    from payroll.pay.review import save_one
+    draft = build_draft(info, write=False)
+    row = draft.iloc[0]
+    if str(row["office_late_pending"]) != "5/11 15分鐘" or float(row["ot_pay"]) or float(row["minute_deduct_amount"]):
+        raise SystemExit(row[["office_late_pending", "ot_pay", "minute_deduct_amount", "late_text"]].to_dict())
+    if "4/11" in str(row["office_late_days"]) or "243-1" not in set(problem_people(draft)["staff_id"].astype(str)):
+        raise SystemExit((row["office_late_days"], row["review"]))
+    save_one(info, "243-1", {"slip_late": "yes"})
+    printed = build_draft(info, write=False).iloc[0]
+    if str(printed["late_buffer_text"]) != "5/11 15分鐘" or str(printed["office_late_pending"]):
+        raise SystemExit(printed[["late_buffer_text", "office_late_pending", "review"]].to_dict())
+    if float(printed["minute_deduct_amount"]):
+        raise SystemExit(printed["minute_deduct_amount"])
+    marks = " ".join(slip_content(printed, info)["punch_marks"])
+    if "5/11" not in marks or "遲到15分鐘" not in marks:
+        raise SystemExit(marks)
+    save_one(info, "243-1", {"slip_late": "no"})
+    skipped = build_draft(info, write=False).iloc[0]
+    if str(skipped["late_buffer_text"]) or str(skipped["office_late_pending"]) or "不印糧單" not in str(skipped["review"]):
+        raise SystemExit(skipped[["late_buffer_text", "office_late_pending", "review"]].to_dict())
+    if any("遲到" in mark for mark in slip_content(skipped, info)["punch_marks"]):
+        raise SystemExit(slip_content(skipped, info)["punch_marks"])
+
+
 def test_one_person_matches_a_full_draft():
     info = _month("reprice", (
         (2, "07:00-16:30", "12:34", "16:30"),
@@ -174,6 +219,8 @@ def main():
     test_one_person_matches_a_full_draft()
     test_a_refused_overtime_day_is_not_paid_or_printed()
     test_office_staff_have_no_overtime_to_review()
+    test_office_short_late_is_recorded_and_not_a_slip_decision()
+    test_office_late_of_15_minutes_waits_for_a_slip_decision()
     print("reprice ok")
     return 0
 

@@ -132,6 +132,9 @@ def minutes_for_pay(book, minutes):
 
 
 LATE_DEDUCT_MINUTES = 15
+# Office staff are not paid overtime and are not deducted for lateness.
+# A day late by this many minutes or more is shown for a yes or no: print it on the slip, or leave it off.
+OFFICE_SLIP_MINUTES = 15
 OFFICE_HALF_DAY_MINUTES = 240
 BONUS_MONTHS = (3, 6, 9, 12)
 LATE_GRACE_MINUTES = 5

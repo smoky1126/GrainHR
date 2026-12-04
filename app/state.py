@@ -296,7 +296,10 @@ def problem_people(draft):
     from payroll.core.money import LATE_GRACE_MINUTES
     if "late_mins_detected" in draft.columns:
         late = pd.to_numeric(draft["late_mins_detected"], errors="coerce").fillna(0)
-        mask = mask | (late > LATE_GRACE_MINUTES)
+        noted = late > LATE_GRACE_MINUTES
+        if "book" in draft.columns:
+            noted = noted & ~draft["book"].astype(str).eq("admin")
+        mask = mask | noted
     if "early_mins_detected" in draft.columns:
         early = pd.to_numeric(draft["early_mins_detected"], errors="coerce").fillna(0)
         mask = mask | (early > 0)

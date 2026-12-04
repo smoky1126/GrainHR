@@ -287,6 +287,10 @@ def _cctv_pending(row):
     return bool(_text(row.get("cctv_pending")))
 
 
+def _office_late_pending(row):
+    return bool(_text(row.get("office_late_pending")))
+
+
 def _blocked(draft, book):
     if draft is None or "book" not in getattr(draft, "columns", []):
         return draft.iloc[0:0] if draft is not None else draft
