@@ -101,9 +101,41 @@ def test_overtime_spent_on_make_up_time_is_still_listed():
         raise SystemExit(shown)
 
 
+def test_slips_are_numbered_without_gaps_and_zipped_one_per_person():
+    import io
+    import zipfile
+
+    from payroll.documents.slip_pdf import month_file_name, month_rows, month_zip, slip_content, write_person_pdf
+
+    home = scratch_dir("month-slip-numbers")
+    info = {
+        "key": "2026-11", "year": 2026, "month": 11, "days": 30,
+        "output": home, "adjustments": home / "adjustments.xlsx",
+    }
+    rows = [_row(f"243-{number}", f"Person {number}", number != 2) for number in (1, 2, 3, 10)]
+    rows[0].update(name_en="CHAN TAI MAN", name_zh="陳大文")
+    draft = pd.DataFrame(rows)
+    booked, shown = month_rows(info, draft)
+    numbers = [slip_content(row, booked)["file_no"] for row in shown]
+    if numbers != ["#243- 1", "#243- 2", "#243- 3"]:
+        raise SystemExit(numbers)
+    bundle = zipfile.ZipFile(io.BytesIO(month_zip(info, draft)))
+    names = bundle.namelist()
+    if names != ["#243_1_Chan Tai Man_陳大文.pdf", "#243_2_Person 3.pdf", "#243_3_Person 10.pdf"]:
+        raise SystemExit(names)
+    if not bundle.read(names[0]).startswith(b"%PDF"):
+        raise SystemExit("a zipped slip is not a PDF")
+    one = write_person_pdf(info, draft, "243-10")
+    if one.name != "#243_3_Person 10.pdf":
+        raise SystemExit(one.name)
+    if month_file_name(info, "Shop A") != "Shop Apayslip_November2026.pdf":
+        raise SystemExit(month_file_name(info, "Shop A"))
+
+
 def main():
     test_early_paid_people_are_left_out_and_late_and_overtime_are_lines()
     test_overtime_spent_on_make_up_time_is_still_listed()
+    test_slips_are_numbered_without_gaps_and_zipped_one_per_person()
     print("month slips ok")
     return 0
 

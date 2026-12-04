@@ -545,19 +545,45 @@ def _nickname(row):
     return extra[-1] if extra else ""
 
 
-def _file_no(row, info):
+def _file_parts(row, info):
+    """(batch, number) for the slip. A month's slips are numbered 1, 2, 3 in slip order."""
     shown = _text(row, "staff_id")
     try:
         from payroll.staff.staff import read_batch
         batch = read_batch(info) if info else None
     except (OSError, KeyError, TypeError, ValueError):
         batch = None
-    if batch and "-" in shown:
-        shown = f"{batch}-{shown.split('-', 1)[1]}"
     if "-" not in shown:
-        return shown
+        return "", shown
     prefix, suffix = shown.split("-", 1)
-    return f"#{prefix}- {suffix}"
+    if batch:
+        prefix = str(batch)
+    if _text(row, "slip_seq"):
+        suffix = str(int(_num(row, "slip_seq")))
+    return prefix, suffix
+
+
+def _file_no(row, info):
+    prefix, suffix = _file_parts(row, info)
+    return f"#{prefix}- {suffix}" if prefix else suffix
+
+
+def slip_file_name(row, info):
+    """#243_1_Cheung Tin Lok_張天樂.pdf"""
+    prefix, suffix = _file_parts(row, info)
+    english = _text(row, "name_en").title()
+    chinese = _text(row, "name_zh")
+    if not english and not chinese:
+        english = _text(row, "slip_name") or _text(row, "staff_id")
+    parts = [f"#{prefix}" if prefix else "#", suffix, english, chinese]
+    name = "_".join(part for part in parts if part)
+    return re.sub(r"[<>:\"/\\|?*']", "", name).strip() + ".pdf"
+
+
+def month_file_name(info, label, suffix="pdf"):
+    """品穀payslip_November2026.pdf"""
+    from calendar import month_name
+    return f"{label}payslip_{month_name[int(info['month'])]}{int(info['year'])}.{suffix}"
 
 
 def _company_from_text(text):
@@ -689,6 +715,8 @@ def month_rows(info, draft):
         row["allowance_reference"] = _text(row, "allowance_reference") or allowance_ref
         shown.append(row)
     shown.sort(key=_slip_order)
+    for number, row in enumerate(shown, start=1):
+        row["slip_seq"] = number
     return booked, shown
 
 
@@ -712,18 +740,36 @@ def write_month_pdf(path, draft, info):
 
 
 def write_person_pdf(info, draft, staff_id):
-    """One person's slip from this month's payroll, saved in 個別."""
-    from payroll.staff.staff import read_batch
+    """One person's slip from this month's payroll, saved in 個別.
 
-    booked, rows = month_rows(info, draft[draft["staff_id"].astype(str) == str(staff_id)])
+    draft is the whole payroll, so the slip number matches the month's slips.
+    """
+    booked, rows = month_rows(info, draft)
+    rows = [row for row in rows if _text(row, "staff_id") == str(staff_id)]
     if not rows:
         raise SystemExit(f"找不到 {staff_id}，或已提前出糧。")
     row = rows[0]
-    name = _text(row, "slip_name").split()[0] if _text(row, "slip_name") else str(staff_id)
-    safe = re.sub(r"[<>:\"/\\|?*']", "", name).strip() or str(staff_id)
-    batch = read_batch(info) or str(staff_id).split("-")[0]
-    target = info["output"] / "個別" / f"#{batch}_{str(staff_id).split('-')[-1]}_{safe}.pdf"
-    return write_office_pdf(target, row, booked)
+    return write_office_pdf(info["output"] / "個別" / slip_file_name(row, booked), row, booked)
+
+
+def month_zip(info, draft):
+    """Every slip in this payroll as its own PDF, in one zip file."""
+    import io
+    import zipfile
+
+    booked, rows = month_rows(info, draft)
+    if not rows:
+        raise SystemExit("這份糧單沒有要出糧的同事。")
+    buffer = io.BytesIO()
+    used = set()
+    with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as bundle:
+        for row in rows:
+            name = slip_file_name(row, booked)
+            if name in used:
+                name = name[:-4] + f"_{_text(row, 'staff_id')}.pdf"
+            used.add(name)
+            bundle.writestr(name, bytes(_document(row, booked).output()))
+    return buffer.getvalue()
 
 
 def _draw(pdf, content):

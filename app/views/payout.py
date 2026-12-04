@@ -112,11 +112,11 @@ def _confirm_person(month_key, book, staff_id, name):
     info = parse_month(month_key)
     draft = _drafts(info)
     booked = book_info(info, book or "bg")
-    one = draft[(draft["staff_id"].astype(str) == staff_id) & (draft["book"].astype(str) == book)] if draft is not None and "book" in draft.columns else draft
+    mine = draft[draft["book"].astype(str) == book] if draft is not None and "book" in draft.columns else draft
     try:
         from payroll.documents.slip_pdf import write_person_pdf
         with st.spinner("正在製作個人糧單，請稍候"):
-            path = write_person_pdf(booked, one if one is not None and len(one) else draft, staff_id)
+            path = write_person_pdf(booked, mine if mine is not None and len(mine) else draft, staff_id)
     except SystemExit as error:
         st.error(str(error))
         return
@@ -239,16 +239,30 @@ def step_pay(info, status, draft, readonly):
                     st.caption(f"已提前出糧，不在這份糧單：{'、'.join(paid_early)}")
                 slips = made_slips(booked)
                 if slips is not None:
+                    from payroll.documents.slip_pdf import month_file_name, month_zip
                     slip_path = slips
+                    pdf = slips.suffix.lower() == ".pdf"
 
                     def _slip_bytes(target=slip_path):
                         return target.read_bytes()
 
                     st.download_button(
-                        f"下載{label}糧單", data=_slip_bytes, file_name=slips.name,
-                        mime="application/pdf" if slips.suffix.lower() == ".pdf" else None,
+                        f"下載{label}糧單", data=_slip_bytes,
+                        file_name=month_file_name(info, label) if pdf else slips.name,
+                        mime="application/pdf" if pdf else None,
                         key=f"down-{book}", on_click="ignore",
                     )
+                    if pdf and draft is not None and "book" in getattr(draft, "columns", []):
+                        mine = draft[draft["book"].astype(str).eq(book)]
+
+                        def _zip_bytes(rows=mine, target=booked):
+                            return month_zip(target, rows)
+
+                        st.download_button(
+                            f"下載{label}個人糧單（zip）", data=_zip_bytes,
+                            file_name=month_file_name(info, label, "zip"), mime="application/zip",
+                            key=f"zip-{book}", on_click="ignore",
+                        )
                 if book == "bg":
                     summary = info["output"] / "allowance_summary.xlsx"
                     if summary.exists():
