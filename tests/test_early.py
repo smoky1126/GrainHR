@@ -777,6 +777,21 @@ def test_chosen_last_day_ends_the_pay_window():
         raise SystemExit(window)
 
 
+def test_leaving_on_the_last_day_of_the_month_is_a_last_payment():
+    from payroll.pay.payroll import _leaves_in
+    month = (date(2026, 11, 1), date(2026, 11, 30))
+    on_last_day = {"join_date": date(2020, 1, 1), "leave_date": date(2026, 11, 30), "status": "已離職"}
+    if not _leaves_in(month, on_last_day, None, False):
+        raise SystemExit("a 30/11 last day was not treated as leaving")
+    if not _leaves_in(month, {"leave_date": None}, date(2026, 11, 30), False):
+        raise SystemExit("a chosen 30/11 last day was not treated as leaving")
+    next_month = {"join_date": date(2026, 11, 10), "leave_date": date(2026, 12, 15), "status": "在職"}
+    if _leaves_in((date(2026, 11, 10), date(2026, 11, 30)), next_month, None, False):
+        raise SystemExit("a joiner leaving next month was paid out this month")
+    if _leaves_in(month, {"leave_date": None}, None, False):
+        raise SystemExit("someone staying was treated as leaving")
+
+
 def main():
     test_leave_date_must_fall_in_this_month()
     test_approval_blocks_early_pay()
@@ -809,6 +824,7 @@ def main():
     test_salary_sheet_leaves_out_people_paid_early()
     test_a_typed_bonus_is_paid_once_on_the_last_slip()
     test_chosen_last_day_ends_the_pay_window()
+    test_leaving_on_the_last_day_of_the_month_is_a_last_payment()
     print("early pay checks ok")
     return 0
 

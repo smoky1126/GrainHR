@@ -823,6 +823,16 @@ def _partial(window, info):
     return window is not None and window != _month_bounds(info)
 
 
+def _leaves_in(window, record, planned, contract_ends):
+    """The last working day falls in this month, the month's last day included."""
+    if window is None or record is None:
+        return False
+    from payroll.staff.staff import _as_date
+    left = _as_date(record.get("leave_date"))
+    inside = [day for day in (left, planned) if day is not None and window[0] <= day <= window[1]]
+    return bool(inside) or contract_ends
+
+
 def _partial_note(record, window, planned=False):
     first, last = window
     counted = (last - first).days + 1
@@ -1285,9 +1295,7 @@ def price_person(
     from payroll.staff.contracts import term_cutoff
     contract = term_cutoff(record, window[1]) if record is not None and window is not None else None
     contract_ends = contract is not None and window is not None and window[0] <= contract <= window[1]
-    leaving = partial and record is not None and (
-        _as_date(record.get("leave_date")) is not None or planned is not None or contract_ends
-    )
+    leaving = not left and _leaves_in(window, record, planned, contract_ends)
     if left or not pay_detected_overtime(adj.get("ot_choice"), leaving, office=book == "admin"):
         ot_pay = 0
     else:
@@ -1388,6 +1396,11 @@ def price_person(
         flags.append(NO_ROSTER_NAME)
     if partial:
         flags.append(_partial_note(record, window, planned=planned is not None))
+    elif leaving:
+        flags.append(
+            f"本月離職：最後工作日 {window[1].day}/{window[1].month}，全月基本薪金。"
+            "未用年假按日薪計入薪金。獎金請在「獎金」輸入。"
+        )
     if planned is not None and planned >= date.today() and not left:
         flags.append("未到最後工作日的更表，先按更表計算，不當作缺卡。")
     if fewer_rest:
@@ -1504,7 +1517,8 @@ def price_person(
         )
     final_transport = 0 if left else _num(adj.get("final_transport"))
     final_health = 0 if left else _num(adj.get("final_health"))
-    if not left and leaving:
+    typed_final = not (_is_blank(adj.get("final_transport")) and _is_blank(adj.get("final_health")))
+    if not left and leaving and (partial or typed_final):
         from payroll.pay.review import _allowance_desc
         allowance_amount = final_transport + final_health
         allowance_desc = _allowance_desc("", final_transport, final_health)
