@@ -28,6 +28,18 @@ def active_months(today=None):
 
 # A Drive read that is still holding the update after this long is stuck.
 STUCK_SECONDS = 600
+# New punches alone rebuild the month at most this often. The home page reads punches directly.
+DAKA_REBUILD_SECONDS = 600
+
+
+def _recent(text, seconds):
+    if not text:
+        return False
+    try:
+        when = datetime.strptime(text, "%Y-%m-%d %H:%M:%S")
+    except ValueError:
+        return False
+    return (datetime.now() - when).total_seconds() < seconds
 
 
 def roster_is_newer(newest_ns, saved_ns):
@@ -40,40 +52,14 @@ def roster_is_newer(newest_ns, saved_ns):
     return newest > saved
 
 
-def _newest_roster_ns(month_key):
-    """Save time, in nanoseconds, of the newest roster Excel for one month."""
-    from payroll.attendance.today import roster_files
-    from payroll.core.config import parse_month
-
-    info = parse_month(month_key)
-    try:
-        _info, found, _missing = roster_files(date(info["year"], info["month"], 1))
-    except (Exception, SystemExit):
-        return 0
-    newest = 0
-    for _shop, path, _sheet in found:
-        stamp = store.file_stamp(path)
-        if stamp:
-            newest = max(newest, int(stamp[0]))
-    return newest
-
-
 def roster_waiting(month_key):
-    """A roster file was newer than the last rebuild, the last time the worker looked.
+    """The update has read a changed roster and is still rebuilding the month.
 
     A page reads this flag. It does not list the Drive folders itself.
     """
     if not month_key:
         return False
     return store.meta_get(f"roster_wait:{month_key}") == "1"
-
-
-def _mark_roster_wait(month_key):
-    """Look at the roster files once, and record whether a newer one is waiting."""
-    with step("roster_waiting"):
-        waiting = roster_is_newer(_newest_roster_ns(month_key), store.meta_get(f"roster_built:{month_key}"))
-    store.meta_set(f"roster_wait:{month_key}", "1" if waiting else "0")
-    return waiting
 
 
 def _month_has_draft(month):
@@ -255,8 +241,6 @@ def _run_body(months, books, force, excel):
         cached = False
         for key in chosen:
             try:
-                if key not in (months or []):
-                    _mark_roster_wait(key)
                 month_changed = bool(_one_month(key, books, force, excel))
             except Exception as error:
                 failed.append(f"{key}：{error or type(error).__name__}")
@@ -265,7 +249,7 @@ def _run_body(months, books, force, excel):
                 month_changed = False
             if month_changed:
                 changed = True
-            if _store_page_cache(key, month_changed):
+            if _store_page_cache(key, False):
                 cached = True
             store.meta_delete(f"nudge:{key}")
         if failed:
@@ -447,6 +431,8 @@ def _one_month(key, books, force, excel):
         store.meta_set(f"checked:{key}", _now())
         return changed
     daka_changed = _import_daka(info, force)
+    if daka_changed:
+        store.meta_set(f"daka_pending:{key}", "1")
     roster_changed, changed_names = _import_rosters(info, force)
     pay_changed = _import_pay(info, force)
     leave_changed = _import_leave(info, force)
@@ -457,12 +443,20 @@ def _one_month(key, books, force, excel):
     roster_changed = roster_changed and changed_names != set()
     changed = daka_changed or roster_changed or pay_changed or leave_changed
     has_facts = store.has_frame("facts", key)
-    need_attendance = new_code or daka_changed or roster_changed or not has_facts
+    daka_due = inputs and store.meta_get(f"daka_pending:{key}") == "1" and (
+        force or not _recent(store.meta_get(f"attendance_at:{key}"), DAKA_REBUILD_SECONDS)
+    )
+    need_attendance = new_code or daka_due or roster_changed or not has_facts
     need_drafts = need_attendance or pay_changed or not _drafts_ready(key)
     if need_attendance and inputs:
-        partial = roster_changed and changed_names is not None and has_facts and not (daka_changed or new_code)
+        punches_too = daka_due or store.meta_get(f"daka_pending:{key}") == "1"
+        partial = roster_changed and changed_names is not None and has_facts and not (punches_too or new_code)
         _rebuild_attendance(info, books, excel, only_names=changed_names if partial else None)
         store.meta_set(f"built_with:{key}", version)
+        store.meta_set(f"attendance_at:{key}", _now())
+        if not partial:
+            store.meta_set(f"daka_pending:{key}", "0")
+        store.meta_set(f"roster_wait:{key}", "0")
         changed = True
     elif need_drafts and store.has_frame("facts", key):
         _rebuild_drafts(info, books, excel=False)
@@ -570,6 +564,7 @@ def _import_rosters(info, force):
     _note_roster_built(info, found)
     if not to_read:
         return False, set()
+    store.meta_set(f"roster_wait:{info['key']}", "1")
     old = store.load_roster(info["key"]) or []
     new_rows = []
     read_shops = set()

@@ -397,6 +397,45 @@ def test_one_failing_month_does_not_stop_the_others():
     store.meta_set("last_error", "")
 
 
+def test_new_punches_alone_rebuild_the_month_at_most_every_ten_minutes():
+    import pandas as pd
+
+    from payroll.core.settings import app_version
+    from payroll.ingest import worker
+
+    info = parse_month("2026-04")
+    info["daka"].parent.mkdir(parents=True, exist_ok=True)
+    info["daka"].write_text(HEADER, encoding="utf-8")
+    info["rosters"].mkdir(parents=True, exist_ok=True)
+    store.put_frame("facts", "2026-04", pd.DataFrame([{"name": "甲"}]))
+    store.meta_set("built_with:2026-04", app_version())
+    rebuilt = []
+    stubs = {
+        "_import_daka": lambda *_args: True,
+        "_import_rosters": lambda *_args: (False, set()),
+        "_import_pay": lambda *_args: False,
+        "_import_leave": lambda *_args: False,
+        "_drafts_ready": lambda *_args: True,
+        "_rebuild_attendance": lambda info, *_args, **_kwargs: rebuilt.append(info["key"]),
+    }
+    saved = {name: getattr(worker, name) for name in stubs}
+    for name, stub in stubs.items():
+        setattr(worker, name, stub)
+    try:
+        store.meta_set("attendance_at:2026-04", worker._now())
+        worker._one_month("2026-04", None, False, False)
+        if rebuilt or store.meta_get("daka_pending:2026-04") != "1":
+            _fail(f"a punch rebuilt the month again within ten minutes {rebuilt}")
+        worker._import_daka = lambda *_args: False
+        store.meta_set("attendance_at:2026-04", "2000-01-01 00:00:00")
+        worker._one_month("2026-04", None, False, False)
+        if rebuilt != ["2026-04"] or store.meta_get("daka_pending:2026-04") != "0":
+            _fail(f"waiting punches were not built after ten minutes {rebuilt}")
+    finally:
+        for name, value in saved.items():
+            setattr(worker, name, value)
+
+
 if __name__ == "__main__":
     test_only_a_changed_roster_name_is_recalculated()
     test_every_shop_saved_again_recalculates_only_the_edited_person()
@@ -413,4 +452,5 @@ if __name__ == "__main__":
     test_stored_carry_is_rebuilt_when_a_balance_file_changes()
     test_an_empty_roster_export_is_not_read()
     test_one_failing_month_does_not_stop_the_others()
+    test_new_punches_alone_rebuild_the_month_at_most_every_ten_minutes()
     print("ingest ok")

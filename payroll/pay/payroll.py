@@ -692,6 +692,27 @@ def _earlier_bonuses(booked, book):
         return None
 
 
+_CLOSING = {}
+
+
+def _closing_frame(path):
+    """A closing balance file, read once until it is saved again."""
+    try:
+        stat = path.stat()
+    except OSError:
+        return None
+    key = (str(path), stat.st_mtime_ns, stat.st_size)
+    if key not in _CLOSING:
+        frame = pd.read_excel(path)
+        for column in ("staff_id", "employee_no"):
+            if column in frame.columns:
+                frame[column] = frame[column].map(_text)
+        for old in [old for old in _CLOSING if old[0] == key[0]]:
+            del _CLOSING[old]
+        _CLOSING[key] = frame
+    return _CLOSING[key]
+
+
 def _month_earned(info, month, staff_id, employee_no):
     """Bonus earned in an earlier month of this quarter. Missing history counts as 0."""
     book = info.get("book", "bg")
@@ -702,13 +723,11 @@ def _month_earned(info, month, staff_id, employee_no):
     suffix = booked.get("balance_suffix", "")
     path = home() / "data" / "balances" / f"{info['year']}_{int(month):02d}_close{suffix}.xlsx"
     amount = None
-    if path.exists():
-        frame = pd.read_excel(path)
+    frame = _closing_frame(path)
+    if frame is not None:
         if "staff_id" in frame.columns and "bonus_earned" in frame.columns:
-            frame["staff_id"] = frame["staff_id"].map(_text)
             rows = frame[frame["staff_id"] == _text(staff_id)]
             if rows.empty and "employee_no" in frame.columns:
-                frame["employee_no"] = frame["employee_no"].map(_text)
                 rows = frame[frame["employee_no"] == _text(employee_no)]
             if not rows.empty:
                 amount = _num(rows.iloc[0]["bonus_earned"])

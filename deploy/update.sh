@@ -24,6 +24,8 @@ fi
 echo "Stopping GrainHR..."
 sudo timeout 25 systemctl stop grainhr || true
 # A running update holds files open on the mount, and the mount cannot be released under it.
+# The timer would start the update again while the code is being replaced.
+sudo systemctl stop grainhr-ingest.timer 2>/dev/null || true
 sudo timeout 60 systemctl stop grainhr-ingest.service || true
 if systemctl cat grainhr-drive.service >/dev/null 2>&1; then
   mount="${GRAINHR_DRIVE_MOUNT:-/srv/grainhr/hr}"
@@ -62,4 +64,5 @@ echo "Starting GrainHR..."
 sudo systemctl start grainhr
 # The ingest job prints nothing and can take several minutes. Do not wait for it.
 sudo systemctl start --no-block grainhr-ingest.service || true
+sudo systemctl start grainhr-ingest.timer 2>/dev/null || true
 echo "GrainHR restarted."
