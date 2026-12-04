@@ -127,6 +127,28 @@ def test_a_person_missing_from_daka_keeps_the_shift_and_the_rest_day():
         raise SystemExit(problem_lines(summary))
 
 
+def test_a_shift_for_someone_not_in_daka_is_shown_but_not_counted():
+    facts = _facts([
+        {"shop": "11F", "name": "陳大文", "date": "2026-12-01", "roster": "", "roster_shown": "09:00-18:00",
+         "late_mins": 0, "early_mins": 0, "ot_hours": 0, "wrong_site": 0},
+        {"shop": "11F", "name": "陳大文", "date": "2026-12-05", "roster": "休假", "roster_shown": "休假",
+         "late_mins": 0, "early_mins": 0, "ot_hours": 0, "wrong_site": 0},
+    ])
+    summaries, days = merge_days(facts, {"__names__": set()})
+    summary = summaries["陳大文"]
+    if summary["missing_dates"] or summary["absent_dates"] or summary["rest_days"] != 1:
+        raise SystemExit(summary)
+    first = days[days["Date"].astype(str) == "2026-12-01"].iloc[0]
+    if first["Status"] != "DAKA 沒有此人" or first["Roster cell"] != "09:00-18:00" or first["Rosters"] != "11F: 09:00-18:00":
+        raise SystemExit(first.to_dict())
+    from payroll.attendance.attendance import _record_fact
+    recorded = []
+    _record_fact(recorded, "陳大文", "2026-12-01", "", "缺失打卡", 0, 0, 0, 0, 0, 0, 0, 0, shown="09:00-18:00")
+    _record_fact(recorded, "陳大文", "2026-12-02", "08:00-17:00", "", 0, 0, 0, 0, 0, 0, 0, 1)
+    if [item["roster_shown"] for item in recorded] != ["09:00-18:00", "08:00-17:00"] or recorded[0]["roster"]:
+        raise SystemExit(recorded)
+
+
 def test_two_shops_are_not_flagged_when_each_day_was_clocked():
     from payroll.attendance.days import problem_lines
     facts = _facts([
@@ -414,6 +436,7 @@ def main():
     test_rest_with_punch_is_day_off()
     test_shift_without_punch_is_missing()
     test_a_person_missing_from_daka_keeps_the_shift_and_the_rest_day()
+    test_a_shift_for_someone_not_in_daka_is_shown_but_not_counted()
     test_two_shops_are_not_flagged_when_each_day_was_clocked()
     test_a_future_shift_is_not_an_absence()
     test_clock_review_flags_a_missed_clock_in_and_overtime_cover()

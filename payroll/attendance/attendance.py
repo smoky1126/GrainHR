@@ -153,15 +153,19 @@ def _as_date(day1):
 
 
 def _record_fact(facts, name, day1, roster_raw, result, working_hours,
-                 d_late, d_lm, d_early, d_em, d_hol, d_al, matched):
+                 d_late, d_lm, d_early, d_em, d_hol, d_al, matched, shown=None):
+    """shown is the roster cell for display only, when roster_raw is kept blank for pay."""
     if facts is None:
         return
     result_s = "" if result is None else str(result)
     roster_s = "" if roster_raw is None else str(roster_raw)
+    shown_s = roster_s if shown is None else str(shown)
     if result_s == "nan":
         result_s = ""
     if roster_s == "nan":
         roster_s = ""
+    if shown_s == "nan":
+        shown_s = ""
     facts.append({
         "shop": location,
         "name": name,
@@ -178,6 +182,7 @@ def _record_fact(facts, name, day1, roster_raw, result, working_hours,
         "missing_punch": int(("缺卡" in result_s) or ("缺失" in result_s)),
         "wrong_site": int("異地打卡" in result_s),
         "in_daka": int(matched),
+        "roster_shown": shown_s,
     })
 
 
@@ -353,11 +358,15 @@ def time_verify(book, data2, shop_name, col_lists, facts=None, by_name=None):
             if facts is not None:
                 for index11, day1 in enumerate(day_list):
                     if '00' in str(day1):
-                        leave = _leave_cell(list1[index11 + 1])
+                        cell = list1[index11 + 1]
+                        leave = _leave_cell(cell)
                         rest = int('休假' in str(leave))
                         annual = int(not rest and '年假' in str(leave))
                         result = '' if leave else '缺失打卡'
-                        _record_fact(facts, list1[0], day1, leave, result, 0, 0, 0, 0, 0, rest, annual, 0)
+                        _record_fact(
+                            facts, list1[0], day1, leave, result, 0, 0, 0, 0, 0, rest, annual, 0,
+                            shown="" if cell is None else cell,
+                        )
 
     # 转为數据格式
     data3 = pd.DataFrame(data=data3_list, columns=col_lists)

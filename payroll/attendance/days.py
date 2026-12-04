@@ -580,6 +580,14 @@ def merge_days(facts, punches, assume_until=None):
             person["no_shift"].append(label)
         else:
             status = STATUS["off"]
+            planned = [
+                (row, _text(row.get("roster_shown"))) for row in rows
+                if name not in names_in_daka and classify(row.get("roster_shown"))[0] == "shift"
+            ]
+            if planned:
+                status = STATUS["not in DAKA"]
+                roster_cell = planned[0][1]
+                described = [f"{_text(row.get('shop'))}: {cell}" for row, cell in planned]
         if jumped:
             transfer = f"轉店（{_text(morning.get('shop'))}、{_text(afternoon.get('shop'))}）"
             status = f"{status}、{transfer}" if status else transfer
