@@ -467,7 +467,7 @@ def slip_content(row, info=None):
         "health_note": health_note,
         "transport": transport,
         "transport_note": transport_note,
-        "logo": _logo_path(),
+        "logo": _logo_path(info),
         "details": _detail_lines(row, info),
         "pay_date": _text(info, "pay_date_override"),
         "salary_reference": _text(row, "salary_reference"),
@@ -595,7 +595,23 @@ def _company_from_text(text):
     return ""
 
 
+def _book_header(info):
+    """(settings, folder of company.toml) for [slip_headers.<book>], when this book has its own company."""
+    try:
+        from payroll.core.settings import load
+        settings = load()
+    except (OSError, TypeError):
+        return {}, None
+    book = _text(info, "book") if isinstance(info, dict) else ""
+    header = (settings.get("slip_headers") or {}).get(book or "bg") or {}
+    root = Path(str(settings.get("_path") or "")).resolve().parent if settings.get("_path") else None
+    return header, root
+
+
 def _company_name(info):
+    company = _plain(_book_header(info)[0].get("company"))
+    if company:
+        return company
     template = info.get("slip_template") if isinstance(info, dict) else None
     if not template:
         try:
@@ -636,8 +652,14 @@ def _company_name(info):
         return ""
 
 
-def _logo_path():
+def _logo_path(info=None):
     from payroll.core.config import CODE_ROOT, home
+    header, root = _book_header(info)
+    own = _plain(header.get("logo"))
+    if own:
+        for path in ([root / own] if root else []) + [CODE_ROOT / own, home() / own]:
+            if path.is_file():
+                return path
     candidates = [
         CODE_ROOT / "app" / "assets" / "logo.jpg",
         home() / "assets" / "logo.jpg",
