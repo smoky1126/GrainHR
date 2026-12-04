@@ -632,10 +632,11 @@ def export_workbook(role, group_of):
 
     from openpyxl import Workbook
 
-    from payroll.core.access import can_see_pay
+    from payroll.core.access import can_see_person_pay, office_numbers
     from payroll.staff.staff import STAFF_SHEETS, _OPTION_COLUMNS
 
     people = records()
+    office = office_numbers()
     with connect() as db:
         headers = {sheet: _headers(db, sheet) for sheet in STAFF_SHEETS}
         option_rows = db.execute(
@@ -661,7 +662,8 @@ def export_workbook(role, group_of):
                     data.get("職位", ""),
                     sheet,
                 ) or ""
-            if not can_see_pay(group, role):
+            number = str(person.get("employee_no") or data.get("員工編號") or "").strip()
+            if not can_see_person_pay({"group": group, "employee_no": number}, role, office):
                 data["銀行賬號"] = ""
                 data["銀行名稱"] = ""
             grid.append([data.get(name, "") for name in names])

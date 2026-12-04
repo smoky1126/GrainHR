@@ -265,6 +265,8 @@ def dated_salary_changes():
 
 def set_monthly_salary(book, employee_no, amount, info=None, effective=None):
     from app.lock import ensure_owner
+    from payroll.core.access import ensure_office_pay
+    ensure_office_pay(book)
     ensure_owner(info)
     path = pay_table_path(book)
     if not path.exists():

@@ -39,8 +39,8 @@ def test_the_server_will_not_make_office_slips_for_hr():
     saved = os.environ.get("GRAINHR_SERVER")
     try:
         os.environ.pop("GRAINHR_SERVER", None)
-        if allowed_books(("bg", "admin"), role="hr") != ("bg", "admin"):
-            _fail("a PC copy should still make every book it was asked for")
+        if allowed_books(("bg", "admin"), role="hr") != ("bg",):
+            _fail("a PC copy made office slips for hr")
         os.environ["GRAINHR_SERVER"] = "1"
         if allowed_books(("bg", "md", "admin"), role="hr") != ("bg", "md"):
             _fail(allowed_books(("bg", "md", "admin"), role="hr"))
@@ -191,7 +191,68 @@ def test_hr_cannot_see_an_office_early_payment():
         _fail("an admin lost the office payment")
 
 
+def test_office_pay_follows_the_pay_table_as_well_as_the_department():
+    from payroll.core.access import scrub_office_row
+    on_office_table = {"group": "", "book": "寫字樓", "employee_no": "A9", "salary": 18000, "bank_account": "1"}
+    hidden = scrub_office_row(on_office_table, "hr", {"A9"})
+    if hidden["salary"] is not None or hidden["bank_account"] is not None:
+        _fail(f"office pay table person showed pay: {hidden}")
+    by_book = scrub_office_row({"group": "bg_retail", "book_key": "admin", "salary": 18000}, "hr", set())
+    if by_book["salary"] is not None:
+        _fail(f"office book person showed pay: {by_book}")
+    shop = scrub_office_row({"group": "bg_retail", "employee_no": "B9", "salary": 15000}, "hr", {"A9"})
+    if shop["salary"] != 15000:
+        _fail(shop)
+    if scrub_office_row(on_office_table, "admin", {"A9"})["salary"] != 18000:
+        _fail("an admin lost office pay")
+
+
+def test_audit_hides_office_lines_logged_by_employee_number():
+    import pandas as pd
+
+    from payroll.core.access import visible_audit
+    audit = pd.DataFrame([
+        {"staff_id": "A9", "field": "early_pay", "new": "2026-12-04"},
+        {"staff_id": "197-9", "field": "basic_salary", "new": "18000"},
+        {"staff_id": "243-9", "field": "basic_salary", "new": "15000"},
+    ])
+    shown = visible_audit(audit, "hr", {"197-9", "A9", "nan"})
+    if list(shown["staff_id"]) != ["243-9"]:
+        _fail(shown.to_dict("records"))
+
+
+def test_hr_cannot_change_office_pay():
+    from payroll.core import access
+    from payroll.pay.review import apply_pay, apply_review, set_allowances
+    from payroll.staff.staff import add_new_joiner
+    from payroll.staff.staff_write import set_monthly_salary
+
+    saved = access.viewer_role
+    access.viewer_role = lambda: "hr"
+    try:
+        attempts = [
+            lambda: set_monthly_salary("admin", "A9", 20000),
+            lambda: apply_pay([], book="admin"),
+            lambda: apply_review({"book": "admin"}, []),
+            lambda: set_allowances(None, "admin", "A9", 100, 100),
+            lambda: add_new_joiner(None, "A9", "陳大文", 20000, "mpf", "", book="admin"),
+        ]
+        for attempt in attempts:
+            try:
+                attempt()
+            except SystemExit as error:
+                if "管理員" not in str(error):
+                    _fail(f"wrong refusal: {error}")
+            else:
+                _fail("hr changed office pay")
+    finally:
+        access.viewer_role = saved
+
+
 if __name__ == "__main__":
+    test_office_pay_follows_the_pay_table_as_well_as_the_department()
+    test_audit_hides_office_lines_logged_by_employee_number()
+    test_hr_cannot_change_office_pay()
     test_zip_keeps_out_files_that_were_not_listed()
     test_the_server_will_not_make_office_slips_for_hr()
     test_formula_text_is_not_a_formula()

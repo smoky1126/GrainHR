@@ -216,6 +216,8 @@ def test_one_person_matches_a_full_draft():
 
 
 def main():
+    from payroll.core import access
+    access.viewer_role = lambda: "admin"
     test_one_person_matches_a_full_draft()
     test_a_refused_overtime_day_is_not_paid_or_printed()
     test_office_staff_have_no_overtime_to_review()

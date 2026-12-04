@@ -190,14 +190,11 @@ def _one_slip(booked, draft):
 
 
 def allowed_books(books, role=None):
-    """On the website, office slips are made only for someone who may see them."""
+    """Office slips are made only for someone who may see them."""
+    from payroll.core.access import can_see_pay, viewer_role
     chosen = ("bg", "md", "admin") if not books else tuple(books)
-    if os.environ.get("GRAINHR_SERVER") != "1":
-        return chosen
-    from payroll.core.access import can_see_pay
     if role is None:
-        from payroll.core.settings import actor, role_for
-        role = role_for(actor())
+        role = viewer_role()
     return tuple(book for book in chosen if can_see_pay(book, role))
 
 

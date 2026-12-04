@@ -130,8 +130,9 @@ def _audit(role):
         table = pay_table_path("admin")
         if table.exists():
             office = read_excel(table, engine="openpyxl")
-            if "staff_id" in office.columns:
-                office_ids = {str(value).strip() for value in office["staff_id"]}
+            for column in ("staff_id", "employee_no"):
+                if column in office.columns:
+                    office_ids.update(str(value).strip() for value in office[column])
         shown = visible_audit(frame, role, office_ids)
         if shown is None or not len(shown):
             st.caption("沒有可以顯示的調整。")

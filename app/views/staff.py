@@ -95,9 +95,12 @@ def _see_private():
     return _role() in {"admin", "hr"}
 
 
-def _office_open(group):
-    from app.access import see_pay
-    return see_pay(group)
+def _office_open(person):
+    """A person row, or a staff group for someone not added yet."""
+    from app.access import current_role
+    from payroll.core.access import can_see_person_pay
+    row = person if hasattr(person, "get") else {"group": person}
+    return can_see_person_pay(row, current_role())
 
 
 def _without_bank(frame, see_private):
@@ -180,7 +183,7 @@ def _profile(row, info, locked, salary_locked=None):
             action = "resign"
     with pay:
         left, right = st.columns(2)
-        office_open = _office_open(row.get("group"))
+        office_open = _office_open(row)
         if office_open:
             if row["pay_basis"] == "時薪":
                 left.metric("時薪", "—" if row["salary"] is None else hk(row["salary"]))
@@ -202,7 +205,7 @@ def _profile(row, info, locked, salary_locked=None):
             st.caption("這個月已經出糧，不能改這個月的薪金。員工資料和離職仍可修改。")
     with personal:
         for key, label in _PERSONAL:
-            if not _office_open(row.get("group")) and key in {"bank_name", "bank_account"}:
+            if not _office_open(row) and key in {"bank_name", "bank_account"}:
                 continue
             value = row.get(key)
             shown = _iso(value) if key == "birth_date" else _text(value)
@@ -215,7 +218,7 @@ def _profile(row, info, locked, salary_locked=None):
             code = _text(row.get("briefing"))
             st.write(f"簡介會：{'已出席（' + code + '）' if code else '未出席'}")
     with history:
-        _history(row["employee_no"], see_private=_office_open(row.get("group")))
+        _history(row["employee_no"], see_private=_office_open(row))
     return action
 
 
@@ -296,7 +299,7 @@ def _edit_dialog(row, staff, info=None):
     same = _same_name(staff, row["employee_no"], name) if _text(name) != _text(row["name_zh"]) else ""
     if same:
         st.warning(f"{same} 已經用「{_text(name)}」這個中文姓名。")
-    fields = _collect(options, row["group"], row, "edit", hide_bank=not _office_open(row.get("group")))
+    fields = _collect(options, row["group"], row, "edit", hide_bank=not _office_open(row))
     fields["中文姓名"] = _text(name)
     original = {_name: _original(row, _name) for _name, _kind in _field_map(row["group"])}
     original["中文姓名"] = _text(row["name_zh"])
@@ -522,12 +525,13 @@ def _export_sheet(row):
 
 
 def _export_frame(rows, role):
-    from payroll.core.access import scrub_office_row
+    from payroll.core.access import office_numbers, scrub_office_row
 
     headers = [header for _key, header in _EXPORT_COLUMNS]
     prepared = []
+    office = office_numbers()
     for row in sorted(rows, key=lambda item: (str(item.get("group_label") or ""), str(item.get("employee_no") or ""))):
-        hidden = dict(scrub_office_row(row, role))
+        hidden = dict(scrub_office_row(row, role, office))
         hidden["status"] = _status_text(hidden)
         prepared.append([hidden.get(key, "") for key, _header in _EXPORT_COLUMNS])
     return pd.DataFrame(prepared, columns=headers)
@@ -659,8 +663,9 @@ def render(info, readonly, staff, demo, month_label, salary_locked=None):
     if table.empty:
         st.info("這個組別沒有符合的員工。")
     else:
-        from payroll.core.access import scrub_office_row
-        view = pd.DataFrame([scrub_office_row(row, _role()) for row in shown]).rename(columns={
+        from payroll.core.access import office_numbers, scrub_office_row
+        office = office_numbers()
+        view = pd.DataFrame([scrub_office_row(row, _role(), office) for row in shown]).rename(columns={
             "employee_no": "員工編號", "name_zh": "中文姓名", "name_en": "英文姓名",
             "position": "職位", "department": "部門", "status": "狀況",
             "service_days": "在職", "salary": "薪金", "pay_basis": "計薪",

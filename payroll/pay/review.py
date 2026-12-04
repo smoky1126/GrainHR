@@ -483,6 +483,8 @@ def _allowance_desc(desc, transport, health):
 def set_allowances(info, book, employee_no, transport, health):
     """Change one person's transport and health allowances without rewriting the rest of the pay table."""
     from app.lock import ensure_owner
+    from payroll.core.access import ensure_office_pay
+    ensure_office_pay(book)
     ensure_owner(info)
     from payroll.core.excel_io import save_excel
     from payroll.staff.staff import _text, ensure_pay_table, pay_table_path
@@ -513,6 +515,8 @@ def set_allowances(info, book, employee_no, transport, health):
 
 def apply_pay(rows, book="bg", info=None):
     from app.lock import ensure_owner
+    from payroll.core.access import ensure_office_pay
+    ensure_office_pay(book)
     ensure_owner(info)
     from payroll.staff.staff import PAY_COLUMNS, ensure_pay_table, pay_table_path
     table = ensure_pay_table(book=book)
@@ -745,6 +749,8 @@ def _record_audit(info, rows):
 def apply_review(info, edits):
     """Save review edits. A staff id with no line yet gets one, so a new joiner can be approved."""
     from app.lock import ensure_owner
+    from payroll.core.access import ensure_office_pay
+    ensure_office_pay(info.get("book"))
     ensure_owner(info)
     from datetime import datetime
 
