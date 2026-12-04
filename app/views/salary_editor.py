@@ -124,8 +124,8 @@ def _pt_editor(info, readonly):
     st.rerun()
 
 _PAY_HELP = {
-    "basic_salary": "本月基本薪金。",
-    "rent_amount": "只扣內地勞工。本地員工儲存時會變成 0。",
+    "basic_salary": "跟員工總表。要改請到員工總表按「調整薪金」。",
+    "rent_amount": "本月租金實額。",
     "water": "只扣內地勞工。請填實額。",
     "electricity": "只扣內地勞工。請填實額。",
     "transport_amount": "填實額。和健康津貼相加就是糧單上的津貼。",
@@ -149,46 +149,84 @@ def _grid_dirty(original, edited):
             return True
     return False
 
+MAINLAND_VIEW = "內地勞工"
+_FROM_STAFF_FILE = {"employee_no", "slip_name", "problem", "basic_salary", "book_label"}
+_LOCAL_COLUMNS = [
+    "employee_no", "slip_name", "problem", "basic_salary", "scheme", "roster_name", "bonus_eligible",
+    "rest_days_month", "transport_amount", "health_amount", "allowance_section", "allowance_note",
+]
+_MAINLAND_COLUMNS = [
+    "employee_no", "slip_name", "book_label", "problem", "basic_salary", "rent_amount", "water", "electricity",
+    "roster_name", "rest_days_month", "transport_amount", "health_amount", "allowance_section", "allowance_note",
+]
+
+
+def salary_views(shown):
+    """{view label: (books, mainland)}. Mainland staff from every shop payroll share one table."""
+    views = {}
+    for book, label in shown.items():
+        views[label if book == "admin" else f"{label} 本地員工"] = ([book], False)
+    shops = [book for book in shown if book != "admin"]
+    if shops:
+        names = " + ".join(shown[book] for book in shops)
+        views[f"{MAINLAND_VIEW}（{names}）"] = (shops, True)
+    return views
+
+
+def _book_rows(info, staff, book, label):
+    table = ensure_pay_table(book=book)
+    rows = pay_sheet_rows(staff, table, info)
+    rows = rows[rows["problem"].astype(str) != NEW_JOINER].copy()
+    from payroll.pay.early import without_paid_early
+    rows, paid_early = without_paid_early(rows, table, info)
+    rows["book"] = book
+    rows["book_label"] = label
+    return rows, paid_early
+
+
 def _salary_editor(info, readonly):
     st.markdown("**薪金資料**")
     from app.access import books as visible_books
     shown = visible_books()
-    labels = list(shown.values())
-    if not labels:
+    if not shown:
         st.info("沒有可以查看的糧單。")
         return
-    chosen = st.selectbox("糧單", labels, key="salary-book")
-    book = next(key for key, label in shown.items() if label == chosen)
+    views = salary_views(shown)
+    chosen = st.selectbox("糧單", list(views), key="salary-book")
+    books, mainland = views[chosen]
     try:
         staff = load_staff()
-        table = ensure_pay_table(book=book)
+        parts = [_book_rows(info, staff, book, shown[book]) for book in books]
     except SystemExit as error:
         st.error(str(error))
         return
-    rows = pay_sheet_rows(staff, table, info)
-    rows = rows[rows["problem"].astype(str) != NEW_JOINER].copy()
-    from payroll.pay.early import without_paid_early
-    try:
-        rows, paid_early = without_paid_early(rows, table, info)
-    except SystemExit as error:
-        st.error(str(error))
-        return
+    rows = pd.concat([part for part, _early in parts], ignore_index=True)
+    rows = rows[(rows["scheme"].astype(str) == "rent") == mainland].reset_index(drop=True)
+    paid_early = [name for _part, early in parts for name in early]
     if paid_early:
         st.caption(f"已提前出糧，不在薪金表：{'、'.join(paid_early)}")
-    scheme_options = ["", *SCHEME.values()]
+    if rows.empty:
+        st.caption("這個表沒有人。")
+        return
+    scheme_options = [SCHEME["mpf"], SCHEME["none"]]
     def _one_of(value, mapping, options):
         text = _show_choice(mapping, value)
         return text if text in options else ""
 
-    rows["scheme"] = rows["scheme"].map(lambda value: _one_of(value, SCHEME, set(scheme_options)))
+    rows["scheme"] = rows["scheme"].map(lambda value: _show_choice(SCHEME, value))
     rows["bonus_eligible"] = rows["bonus_eligible"].map(lambda value: _one_of(value, YES, {"", "是", "否"}))
+    if mainland:
+        rows.loc[rows["bonus_eligible"] == "", "bonus_eligible"] = "否"
     rows["allowance_section"] = rows["allowance_section"].map(lambda value: _one_of(value, SECTION, {"", "店舖", "寫字樓"}))
     numbers = {"basic_salary", "rent_amount", "water", "electricity", "rest_days_month", "transport_amount", "health_amount"}
+    headings = {**PAY_HEADINGS, "book_label": "糧單"}
+    order = _MAINLAND_COLUMNS if mainland else _LOCAL_COLUMNS
     config = {}
-    for key, label in PAY_HEADINGS.items():
+    for key in order:
+        label = headings[key]
         if key not in rows.columns:
             continue
-        locked = readonly or key in {"employee_no", "slip_name", "problem"}
+        locked = readonly or key in _FROM_STAFF_FILE
         pinned = key in {"employee_no", "slip_name"}
         help_text = _PAY_HELP.get(key)
         if key in {"scheme"}:
@@ -217,21 +255,30 @@ def _salary_editor(info, readonly):
                 label, disabled=locked, pinned=pinned, help=help_text,
                 **({"width": "medium"} if pinned else {}),
             )
-    st.caption("租金、水費和電費只扣內地勞工，請填實額。本地員工這三格會存成 0。交通津貼和健康津貼也填實額。")
-    with st.form(f"pay-form-{info['key']}-{book}"):
+    st.caption(
+        "員工編號、姓名、基本薪金，以及本地或內地勞工，跟員工總表。要改請到員工總表（調整薪金）。"
+        + ("租金、水費和電費請填實額。" if mainland else "")
+        + "交通津貼和健康津貼填每月實額。"
+    )
+    view_key = "-".join(books) + ("-mainland" if mainland else "")
+    with st.form(f"pay-form-{info['key']}-{view_key}"):
         edited = st.data_editor(
             rows,
             column_config=config,
-            column_order=[key for key in PAY_HEADINGS if key in rows.columns],
-            disabled=["employee_no", "slip_name", "problem"],
+            column_order=[key for key in order if key in rows.columns],
+            disabled=sorted(_FROM_STAFF_FILE & set(rows.columns)),
             hide_index=True,
-            key=f"pay-grid-{info['key']}-{book}",
+            key=f"pay-grid-{info['key']}-{view_key}",
         )
         submitted = st.form_submit_button("儲存薪金", type="primary", disabled=readonly)
     if readonly or not submitted:
         return
+    records = edited.to_dict("records")
     try:
-        apply_pay(edited.to_dict("records"), book=book, info=info)
+        for book in books:
+            mine = [row for row in records if row.get("book") == book]
+            if mine:
+                apply_pay(mine, book=book, info=info)
     except SystemExit as error:
         st.error(str(error))
         return

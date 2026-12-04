@@ -795,6 +795,20 @@ def _empty_balance():
     })
 
 
+MAINLAND_SHEET = "內地勞工"
+
+
+def staff_scheme(record, stored):
+    """Mainland or local comes from the staff file's sheet; the pay table only decides MPF or no MPF."""
+    stored = _text(stored) or "mpf"
+    sheet = _text(record.get("sheet")) if record is not None else ""
+    if sheet == MAINLAND_SHEET:
+        return "rent"
+    if sheet and stored == "rent":
+        return "mpf"
+    return stored
+
+
 def _display_name(record, fallback):
     if record is None:
         return fallback
@@ -1039,6 +1053,7 @@ def _blank_row(name, shops, problem, roster_name=""):
         "mpf_employer": 0,
         "net": 0,
         "bonus": 0,
+        "bonus_ok": False,
         "allowance_desc": "",
         "allowance_amount": 0,
         "allowance_section": "",
@@ -1145,16 +1160,17 @@ def pay_sheet_rows(staff, pay_table, info=None):
             record is None or not bool(record["active"])
         )
         transport, health = _shown_allowances(person)
+        scheme = staff_scheme(record, person.scheme)
         rows.append({
             "employee_no": employee_no,
-            "slip_name": _text(person.slip_name),
+            "slip_name": _display_name(record, _text(person.slip_name)),
             "problem": LEFT if left else "",
             "roster_name": _text(person.roster_name),
             "basic_salary": person.basic_salary,
-            "scheme": _text(person.scheme),
-            "rent_amount": _shown_rent(person),
-            "water": 0 if _text(person.scheme) != "rent" else person.water,
-            "electricity": 0 if _text(person.scheme) != "rent" else person.get("electricity"),
+            "scheme": scheme,
+            "rent_amount": _shown_rent({**person.to_dict(), "scheme": scheme}),
+            "water": 0 if scheme != "rent" else person.water,
+            "electricity": 0 if scheme != "rent" else person.get("electricity"),
             "bonus_eligible": person.bonus_eligible,
             "rest_days_month": person.rest_days_month,
             "allowance_desc": _text(person.allowance_desc),
@@ -1174,7 +1190,7 @@ def pay_sheet_rows(staff, pay_table, info=None):
             "problem": NEW_JOINER,
             "roster_name": "",
             "basic_salary": None,
-            "scheme": "",
+            "scheme": staff_scheme(record, "") if _text(record.get("sheet")) == MAINLAND_SHEET else "",
             "rent_amount": 0,
             "water": 0,
             "electricity": 0,
@@ -1264,7 +1280,7 @@ def price_person(
             basic, salary_split = split_basic(segments, days)
             if not salary_split and not partial:
                 basic = full_basic
-    scheme = _text(person.scheme) or "mpf"
+    scheme = staff_scheme(record, person.scheme)
     punch_missing = _text(detected.get("missing_dates"))
     absence_labels = [part.strip() for part in _text(detected.get("absent_dates")).split("、") if part.strip()]
     absence = parse_absence_choices(adj.get("absence_choices"))
@@ -1429,6 +1445,9 @@ def price_person(
     if not left and book != "admin" and (payout_month or leaving):
         history = quarter_history(info, staff_id, employee_no)
     prior_total = sum(amount for _month, amount in history)
+    shown_history = history
+    if not history and not left and bonus_ok:
+        shown_history = quarter_history(info, staff_id, employee_no)
     leaver_choice = _text(adj.get("bonus_leaver"))
     bonus_unanswered = bool(
         leaving and not manual_case and prior_total and leaver_choice not in {"pay", "skip"}
@@ -1688,7 +1707,8 @@ def price_person(
         "net": net,
         "bonus": bonus,
         "bonus_paid": bonus_paid,
-        "bonus_history": "、".join(f"{month}月 ${amount:g}" for month, amount in history),
+        "bonus_history": "、".join(f"{month}月 ${amount:g}" for month, amount in shown_history),
+        "bonus_ok": bool(bonus_ok),
         "absence_pending": "、".join(pending_absence),
         "sick_hours": sick_hours,
         "allowance_desc": allowance_desc,

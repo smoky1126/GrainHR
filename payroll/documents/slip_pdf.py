@@ -470,7 +470,50 @@ def slip_content(row, info=None):
         "pay_date": _text(info, "pay_date_override"),
         "salary_reference": _text(row, "salary_reference"),
         "allowance_reference": _text(row, "allowance_reference"),
+        "bonus_lines": bonus_breakdown(row, info),
     }
+
+
+_MONTH_CODES = ("JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC")
+
+
+def _bonus_eligible(row):
+    flag = _text(row, "bonus_ok").lower()
+    if flag:
+        return flag in {"true", "1", "1.0", "yes"}
+    return _text(row, "book") != "admin" and _text(row, "scheme") != "rent" and (
+        _num(row, "bonus") > 0.009 or bool(_text(row, "bonus_history"))
+    )
+
+
+def bonus_breakdown(row, info):
+    """[(label, amount or None)] for each month of the quarter, then the total earned so far.
+
+    Months still to come have no amount. Empty when the person cannot get the attendance bonus.
+    """
+    month = int(info.get("month") or 0) if isinstance(info, dict) else 0
+    if not month or not _bonus_eligible(row):
+        return []
+    start = ((month - 1) // 3) * 3 + 1
+    earlier = {}
+    for part in _text(row, "bonus_history").split("、"):
+        found = re.search(r"(\d+)月\s*\$?([\d.]+)", part)
+        if found:
+            earlier[int(found.group(1))] = float(found.group(2))
+    lines = []
+    total = 0.0
+    for shown in range(start, start + 3):
+        if shown < month:
+            amount = earlier.get(shown, 0.0)
+        elif shown == month:
+            amount = _num(row, "bonus")
+        else:
+            amount = None
+        if amount is not None:
+            total += amount
+        lines.append((f"Attendance Bonus in {_MONTH_CODES[shown - 1]} {shown}月份勤工獎金", amount))
+    lines.append(("Overall Bonus 本季累積總獎金", round(total, 2)))
+    return lines
 
 
 def _allowances(row):
@@ -728,6 +771,8 @@ def _draw(pdf, content):
         y = _allowance_box(pdf, left, y, right, content)
         if content["allowance_reference"]:
             y = _autopay(pdf, left, y + 4, right, content["pay_date"], content["allowance_reference"])
+    if content.get("bonus_lines"):
+        y = _bonus_box(pdf, left, y + 10, right, content["bonus_lines"])
     y = _detail_box(pdf, left, y + 14, right, content)
     pdf.set_text_color(0, 0, 0)
     _text_at(pdf, left, min(y + 16, 800), width, 12, FOOTER, 7, "C")
@@ -893,6 +938,24 @@ def _allowance_box(pdf, left, y, right, content):
     _text_at(pdf, left + 286, y, 40, 14, "HKD$", 10, "L")
     _text_at(pdf, left + 320, y, 70, 14, _money(total), 10, "R")
     y += 16
+    pdf.rect(left, top, right - left, y - top)
+    return y
+
+
+def _bonus_box(pdf, left, y, right, lines):
+    top = y
+    _text_at(pdf, left + 6, y, 200, 13, "*Breakdown of Bonus 獎金明細", 8, "L")
+    y += 13
+    for index, (label, amount) in enumerate(lines):
+        last = index == len(lines) - 1
+        if last:
+            pdf.line(left, y + 1, right, y + 1)
+            y += 2
+        _text_at(pdf, left + 6, y, 240, 12, label, 8, "L")
+        _text_at(pdf, left + 250, y, 36, 12, "HKD$", 8, "L")
+        _text_at(pdf, left + 280, y, 70, 12, "" if amount is None else _money(amount), 8, "R")
+        y += 12
+    y += 3
     pdf.rect(left, top, right - left, y - top)
     return y
 

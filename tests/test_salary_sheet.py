@@ -1,0 +1,110 @@
+"""薪金表 follows the staff file, keeps mainland staff apart, and slips show the quarter's bonus."""
+
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+import pandas as pd
+
+from payroll.documents.slip_pdf import bonus_breakdown, render_office_pdf
+from payroll.pay.payroll import pay_sheet_rows, staff_scheme
+
+
+def test_mainland_or_local_follows_the_staff_file():
+    cases = [
+        ({"sheet": "內地勞工"}, "mpf", "rent"),
+        ({"sheet": "BG & MD"}, "rent", "mpf"),
+        ({"sheet": "BG & MD"}, "none", "none"),
+        ({"sheet": ""}, "rent", "rent"),
+        (None, "", "mpf"),
+    ]
+    for record, stored, expected in cases:
+        if staff_scheme(record, stored) != expected:
+            raise SystemExit((record, stored, staff_scheme(record, stored)))
+
+
+def test_salary_sheet_takes_the_name_and_scheme_from_the_staff_file():
+    staff = pd.DataFrame([
+        {"employee_no": "T001", "name_zh": "陳大文", "name_en": "Chan Tai Man", "sheet": "BG & MD",
+         "active": True, "part_time": False},
+        {"employee_no": "T002", "name_zh": "黃小明", "name_en": "Wong Siu Ming", "sheet": "內地勞工",
+         "active": True, "part_time": False},
+    ])
+    table = pd.DataFrame([
+        {"employee_no": "T001", "staff_id": "9-1", "slip_name": "old name", "roster_name": "",
+         "basic_salary": 18000, "scheme": "rent", "water": 5, "electricity": 7, "bonus_eligible": 1,
+         "rest_days_month": 4, "allowance_desc": "", "allowance_amount": 0, "allowance_section": "",
+         "allowance_note": ""},
+        {"employee_no": "T002", "staff_id": "9-2", "slip_name": "Wong", "roster_name": "",
+         "basic_salary": 16000, "scheme": "mpf", "water": 5, "electricity": 7, "bonus_eligible": 0,
+         "rest_days_month": 4, "allowance_desc": "", "allowance_amount": 0, "allowance_section": "",
+         "allowance_note": ""},
+    ])
+    rows = pay_sheet_rows(staff, table).set_index("employee_no")
+    local, mainland = rows.loc["T001"], rows.loc["T002"]
+    if local["slip_name"] != "Chan Tai Man 陳大文" or local["scheme"] != "mpf":
+        raise SystemExit(local.to_dict())
+    if local["water"] or local["electricity"] or local["rent_amount"]:
+        raise SystemExit(f"a local person kept mainland charges: {local.to_dict()}")
+    if mainland["scheme"] != "rent" or float(mainland["rent_amount"]) != 1600:
+        raise SystemExit(mainland.to_dict())
+
+
+def test_mainland_staff_from_both_shops_share_one_table():
+    from app.views.salary_editor import salary_views
+
+    views = salary_views({"bg": "Shop A", "md": "Shop B", "admin": "寫字樓"})
+    expected = {
+        "Shop A 本地員工": (["bg"], False),
+        "Shop B 本地員工": (["md"], False),
+        "寫字樓": (["admin"], False),
+        "內地勞工（Shop A + Shop B）": (["bg", "md"], True),
+    }
+    if views != expected:
+        raise SystemExit(views)
+    if salary_views({"admin": "寫字樓"}) != {"寫字樓": (["admin"], False)}:
+        raise SystemExit("an office-only view offered a mainland table")
+
+
+def test_slip_lists_each_month_of_the_quarter_bonus():
+    row = pd.Series({"bonus_ok": True, "bonus": 1000, "bonus_history": "10月 $1000", "book": "bg"})
+    lines = bonus_breakdown(row, {"year": 2026, "month": 11})
+    expected = [
+        ("Attendance Bonus in OCT 10月份勤工獎金", 1000.0),
+        ("Attendance Bonus in NOV 11月份勤工獎金", 1000.0),
+        ("Attendance Bonus in DEC 12月份勤工獎金", None),
+        ("Overall Bonus 本季累積總獎金", 2000.0),
+    ]
+    if lines != expected:
+        raise SystemExit(lines)
+    missed = bonus_breakdown(pd.Series({"bonus_ok": True, "bonus": 0, "bonus_history": "10月 $1000"}), {"month": 11})
+    if missed[-1] != ("Overall Bonus 本季累積總獎金", 1000.0):
+        raise SystemExit(missed)
+    for other in (
+        pd.Series({"bonus_ok": False, "bonus": 0, "book": "bg"}),
+        pd.Series({"book": "admin", "bonus": 0}),
+        pd.Series({"book": "bg", "scheme": "rent", "bonus": 0}),
+    ):
+        if bonus_breakdown(other, {"month": 11}):
+            raise SystemExit(f"a slip without the attendance bonus got the box: {other.to_dict()}")
+    pdf = render_office_pdf(
+        pd.Series({"slip_name": "Test Person", "staff_id": "9-1", "basic_salary": 18000, "net": 18000,
+                   "bonus_ok": True, "bonus": 1000, "bonus_history": "10月 $1000", "book": "bg"}),
+        {"year": 2026, "month": 11},
+    )
+    if not pdf.startswith(b"%PDF"):
+        raise SystemExit("the slip did not render")
+
+
+def main():
+    test_mainland_or_local_follows_the_staff_file()
+    test_salary_sheet_takes_the_name_and_scheme_from_the_staff_file()
+    test_mainland_staff_from_both_shops_share_one_table()
+    test_slip_lists_each_month_of_the_quarter_bonus()
+    print("salary sheet ok")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
