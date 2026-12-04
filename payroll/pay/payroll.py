@@ -637,6 +637,38 @@ def _link_office(pay_table, facts, book="admin"):
     return pay_table
 
 
+def _earlier_bonuses(booked, book):
+    """{staff_id: bonus} for an earlier month that has no closing balance with the bonus in it.
+
+    The stored draft is used when there is one. Otherwise the month is built once and its
+    bonuses kept in the database until its daily facts change, so a save does not rebuild it.
+    """
+    import sqlite3
+
+    from payroll.ingest import store
+
+    def amounts(frame):
+        return {_text(staff_id): _num(bonus) for staff_id, bonus in zip(frame["staff_id"], frame["bonus"])}
+
+    try:
+        stored = store.get_frame("draft", booked["key"], book)
+        if stored is not None and {"staff_id", "bonus"} <= set(stored.columns):
+            return amounts(stored)
+        facts = booked["system"] / "daily_facts.xlsx"
+        stamp = store.file_stamp(facts)
+        if stamp is None:
+            return None
+        saved_key = f"earned:{booked['key']}:{book}"
+        saved = store.load_json(saved_key)
+        if saved and saved.get("stamp") == list(stamp):
+            return saved.get("amounts") or {}
+        found = amounts(build_draft(booked))
+        store.save_json(saved_key, {"stamp": list(stamp), "amounts": found})
+        return found
+    except (OSError, sqlite3.Error):
+        return None
+
+
 def _month_earned(info, month, staff_id, employee_no):
     """Bonus earned in an earlier month of this quarter. Missing history counts as 0."""
     book = info.get("book", "bg")
@@ -658,12 +690,12 @@ def _month_earned(info, month, staff_id, employee_no):
             if not rows.empty:
                 amount = _num(rows.iloc[0]["bonus_earned"])
     draft_key = (book, int(info["year"]), int(month))
-    if amount is None and draft_key not in _BUILDING and (booked["system"] / "daily_facts.xlsx").exists():
+    if amount is None and draft_key not in _BUILDING:
         if draft_key not in _EARLIER_DRAFTS:
-            _EARLIER_DRAFTS[draft_key] = build_draft(booked)
+            _EARLIER_DRAFTS[draft_key] = _earlier_bonuses(booked, book)
         earlier = _EARLIER_DRAFTS[draft_key]
-        rows = earlier[earlier["staff_id"].astype(str) == _text(staff_id)]
-        amount = _num(rows.iloc[0]["bonus"]) if not rows.empty else 0
+        if earlier is not None:
+            amount = earlier.get(_text(staff_id), 0)
     amount = 0 if amount is None else amount
     _EARNED[key] = amount
     return amount

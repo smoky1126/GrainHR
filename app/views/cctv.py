@@ -358,11 +358,13 @@ def _open_months(today):
     return [] if is_issued(key) else [key]
 
 
+@st.fragment
 def home_panel():
     """This calendar month's unchecked punches, oldest first, with the boxes to answer them.
 
     CCTV footage is overwritten after a while, so these are checked daily from
-    the first page. Earlier months are finished from 審核.
+    the first page. Earlier months are finished from 審核. A save redraws only
+    this panel, not the attendance board below it.
     """
     from datetime import date
 
@@ -430,4 +432,4 @@ def home_panel():
                 if days is not None and roster_name and "Name" in days.columns:
                     own = days[days["Name"].astype(str) == roster_name]
                 if editor(book_info(info, book), row, prefix, False, own):
-                    st.rerun()
+                    st.rerun(scope="fragment")
