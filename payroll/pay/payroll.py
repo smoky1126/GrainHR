@@ -1014,12 +1014,12 @@ def _clip_facts(facts, windows):
 def _lookup_balance(opening, staff_id, employee_no):
     if opening is None or opening.empty:
         return None
-    if staff_id and "staff_id" in opening.columns:
-        hits = opening[opening["staff_id"].map(_text) == staff_id]
-        if not hits.empty:
-            return hits.iloc[0]
     if employee_no and "employee_no" in opening.columns:
         hits = opening[opening["employee_no"].map(_text) == employee_no]
+        if not hits.empty:
+            return hits.iloc[0]
+    if staff_id and "staff_id" in opening.columns:
+        hits = opening[opening["staff_id"].map(_text) == staff_id]
         if not hits.empty:
             return hits.iloc[0]
     return None
@@ -1401,7 +1401,8 @@ def price_person(
         ot_pay = overtime_pay(full_basic, days, paid_hours)
     manual = 0 if left else _num(adj.manual_delta)
     subtotal = round_money(basic + other_income + ot_pay - rent - unpaid - water - electricity) if not left else 0
-    opening_rest = _num(bal.opening_rest) if not left else 0
+    # Office staff have no monthly rest-day bank, so days off never carry as a debt.
+    opening_rest = _num(bal.opening_rest) if not left and book != "admin" else 0
     entitlement = _num(person.rest_days_month) if not left else 0
     joined = _as_date(record.get("join_date")) if record is not None else None
     month_start, month_end = _month_bounds(info)
@@ -1415,7 +1416,7 @@ def price_person(
     statutory = 0 if left else _picked_number(adj.statutory_days, holiday_count(info, book))
     taken = 0 if left else _picked_number(adj.taken_rest, detected["rest_days"])
     rest_extra = 0 if book == "admin" else statutory
-    unused_calc = unused_rest(opening_rest, entitlement, rest_extra, taken) if not left else 0
+    unused_calc = unused_rest(opening_rest, entitlement, rest_extra, taken) if not left and book != "admin" else 0
     unused = unused_calc if left or _override(adj.rest_override) is None else _override(adj.rest_override)
     part_time = record is not None and bool(record.get("part_time"))
     bonus_ok = (
