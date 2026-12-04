@@ -449,7 +449,8 @@ def slip_content(row, info=None):
         ),
         "rest_month": _days(_num(row, "rest_entitlement")),
         "opening_rest": _days(_num(row, "opening_rest")),
-        "unused_rest": "" if _text(row, "book") == "admin" else _days(_num(row, "unused_rest")),
+        "unused_rest": _days(_num(row, "unused_rest")),
+        "office": _text(row, "book") == "admin",
         "holiday_title": "公眾假期 Public holiday" if _text(row, "book") == "admin" else "法定假期 Statutory holiday",
         "holiday_dates": _holiday_dates(row, info),
         "unpaid_days": _num(row, "unpaid_days"),
@@ -863,14 +864,16 @@ def _leave_grid(pdf, left, mid, right, y, content):
     holidays = _day_numbers(content.get("holiday_dates")) or "無"
     annual = _day_numbers(content.get("annual_dates"))
     title = content.get("holiday_title") or "法定假期 Statutory holiday"
-    unused_rest = content.get("unused_rest", "0")
+    unused_rest = content.get("unused_rest") or 0
     rows_left = [
         ("上月剩餘例假 Remaining Rest Day:", _day_text(content.get("opening_rest") or 0)),
         ("本月例假 Rest Day:", _day_text(content.get("rest_month") or 0)),
         (f"已放 Taken Rest Day: {taken}" if taken else "已放 Taken Rest Day:", _day_text(_count(taken))),
-        ("未使用例假 Unused Rest Day:", _day_text(unused_rest)) if unused_rest != "" else ("", ""),
+        ("未使用例假 Unused Rest Day:", _day_text(unused_rest)),
         (f"{title}: {holidays}", _day_text(_count(holidays))),
     ]
+    if content.get("office"):
+        rows_left = [rows_left[-1]] + [("", "")] * 4
     unused = content["unused_days"]
     rows_right = [
         (content["unused_label"], unused if isinstance(unused, str) else _day_text(unused)),
