@@ -376,7 +376,7 @@ def slip_content(row, info=None):
         included += other
     covered = _cover_outcome(row)
     overtime = _overtime_lines(row, full, month_days)
-    if _num(row, "ot_pay") > 0.009:
+    if _num(row, "ot_pay") > 0.009 or (covered and covered["used"]):
         payments.append(("Overtime 加班費", _num(row, "ot_pay"), "\n".join(overtime)))
         included += _num(row, "ot_pay")
     paid_bonus = _num(row, "bonus_paid")

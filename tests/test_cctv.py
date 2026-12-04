@@ -54,7 +54,7 @@ def test_overtime_covers_early_leave_only_and_a_short_remainder_is_waived():
         "late_text": "9/11 40分鐘", "cctv_late": "9/11:c",
     })
     content = slip_content(row, {"key": "2026-11", "year": 2026, "month": 11, "book": "bg"})
-    if any(label.startswith("Overtime") for label, _amount, _note in content["payments"]):
+    if not any(label.startswith("Overtime") for label, _amount, _note in content["payments"]):
         raise SystemExit(content["payments"])
     joined = "\n".join(content["punch_marks"])
     if "21/11 補鐘 30 分鐘" not in joined or "照扣" in joined or "9/11 補鐘" in joined:

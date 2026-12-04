@@ -66,11 +66,11 @@ def _text(value):
 
 
 def _hour_text(hours):
+    """Two decimals at most, the same as the slip's Total 補鐘 line."""
     value = round(float(hours), 2)
     if abs(value - round(value)) < 0.001:
         return str(int(round(value)))
-    text = f"{value:.1f}"
-    return text[:-2] if text.endswith(".0") else text
+    return f"{value:.2f}".rstrip("0").rstrip(".")
 
 
 def review_hours(text):
