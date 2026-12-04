@@ -251,10 +251,16 @@ def needs_approval(row, prior=False):
     return ""
 
 
-def _current_record(staff, employee_no, info):
+def _by_number(staff):
+    grouped = {}
+    for _, record in staff.iterrows():
+        grouped.setdefault(_text(record.get("employee_no")), []).append(record)
+    return grouped
+
+
+def _current_record(by_number, employee_no, info):
     from payroll.staff.staff import employed_window
-    rows = staff[staff["employee_no"].map(_text) == employee_no]
-    for _, record in rows.iterrows():
+    for record in by_number.get(employee_no, []):
         if _text(record.get("status")) == "已離職":
             continue
         if employed_window(record, info) is not None:
@@ -280,6 +286,7 @@ def open_people(info):
 
     from payroll.core.settings import no_monthly_pay
     staff = load_staff()
+    by_number = _by_number(staff)
     outside_monthly = no_monthly_pay()
     role = _viewer_role()
     resigned = {person["employee_no"] for person in month_leavers(info)}
@@ -297,7 +304,7 @@ def open_people(info):
             number = _text(person.get("employee_no"))
             if not number or number in seen or number in resigned or number in paid or number in outside_monthly:
                 continue
-            record = _current_record(staff, number, info)
+            record = _current_record(by_number, number, info)
             if record is None:
                 continue
             seen.add(number)
@@ -322,7 +329,7 @@ def open_people(info):
             number = _text(record.get("employee_no"))
             if not number or number in seen or number in resigned or number in paid or number in outside_monthly:
                 continue
-            if _current_record(staff, number, info) is None:
+            if _current_record(by_number, number, info) is None:
                 continue
             seen.add(number)
             group, group_label = _group(record)
@@ -456,10 +463,9 @@ def quote_early(info, employee_no, last_day, book=None, kind=None):
     }
 
 
-def _match_leaver(staff, employee_no, info):
-    rows = staff[staff["employee_no"].map(_text) == employee_no]
+def _match_leaver(by_number, employee_no, info):
     chosen = None
-    for _, record in rows.iterrows():
+    for record in by_number.get(employee_no, []):
         if leaving_this_month(record, info):
             chosen = record
     return chosen
@@ -472,6 +478,7 @@ def month_leavers(info):
     from payroll.staff.staff import load_staff, pay_table_path
 
     staff = load_staff()
+    by_number = _by_number(staff)
     found = []
     seen = set()
     from payroll.core.access import can_see_pay
@@ -486,7 +493,7 @@ def month_leavers(info):
             number = _text(person.get("employee_no"))
             if not number or number in seen:
                 continue
-            record = _match_leaver(staff, number, info)
+            record = _match_leaver(by_number, number, info)
             if record is None:
                 continue
             seen.add(number)
