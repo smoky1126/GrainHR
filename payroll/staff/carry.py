@@ -262,8 +262,8 @@ def _apply_month(balances, table, book, info, already, taken=None):
         if item is None:
             continue
         granted = entitlement.get(number, 0)
-        # Office staff have no monthly rest-day bank. Roster days off are not a debt.
-        if granted or statutory:
+        # Office staff and owners have no monthly rest-day bank. Roster days off are not a debt.
+        if granted is not None and (granted or statutory):
             opening = item.get("rest") or 0
             item["rest"] = unused_rest(opening, granted, statutory, taken_rest.get(number, 0))
         _spend_annual(item, taken_annual.get(number, 0))
@@ -282,7 +282,7 @@ def _spend_annual(item, taken):
 
 def _entitlements(table, book, info):
     from payroll.core.money import rest_days_given
-    from payroll.pay.payroll import staff_scheme
+    from payroll.pay.payroll import _varying_pay, staff_scheme
     from payroll.staff.staff import load_staff
 
     found = {}
@@ -297,7 +297,11 @@ def _entitlements(table, book, info):
         number = _text(row.get("employee_no"))
         if not number:
             continue
-        scheme = staff_scheme(records.get(number), row.get("scheme"))
+        record = records.get(number)
+        if _varying_pay(record, row.get("slip_name")):
+            found[number] = None
+            continue
+        scheme = staff_scheme(record, row.get("scheme"))
         found[number] = rest_days_given(book, scheme, _number(row.get("rest_days_month")), info)
     return found
 

@@ -183,7 +183,21 @@ def test_local_staff_get_six_rest_days_from_november_2026():
         raise SystemExit("a new mainland joiner took the local number")
 
 
+def test_an_owner_slip_lists_no_rest_days_or_holidays():
+    from payroll.documents.slip_pdf import slip_content
+
+    row = pd.Series({"slip_name": "Owner", "staff_id": "9-9", "book": "md", "basic_salary": 30000, "net": 30000,
+                     "owner_pay": True, "rest_entitlement": 0, "statutory_days": 0})
+    content = slip_content(row, {"year": 2026, "month": 12})
+    if not content["owner"] or slip_content(row.drop("owner_pay"), {"year": 2026, "month": 12})["owner"]:
+        raise SystemExit("the owner flag did not reach the slip")
+    pdf = render_office_pdf(row, {"year": 2026, "month": 12})
+    if not pdf.startswith(b"%PDF"):
+        raise SystemExit("the owner slip did not render")
+
+
 def main():
+    test_an_owner_slip_lists_no_rest_days_or_holidays()
     test_local_staff_get_six_rest_days_from_november_2026()
     test_water_and_electricity_stop_after_october_2026()
     test_a_variant_character_still_links_roster_daka_and_pay()

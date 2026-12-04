@@ -1447,22 +1447,24 @@ def price_person(
         ot_pay = overtime_pay(full_basic, days, paid_hours)
     manual = 0 if left else _num(adj.manual_delta)
     subtotal = round_money(basic + other_income + ot_pay - rent - unpaid - water - electricity) if not left else 0
-    # Office staff have no monthly rest-day bank, so days off never carry as a debt.
-    opening_rest = _num(bal.opening_rest) if not left and book != "admin" else 0
-    entitlement = rest_days_given(book, scheme, person.rest_days_month, info) if not left else 0
+    # Office staff and owners have no monthly rest-day bank, so days off never carry as a debt.
+    owner = _varying_pay(record, person.slip_name)
+    banked = not left and book != "admin" and not owner
+    opening_rest = _num(bal.opening_rest) if banked else 0
+    entitlement = 0 if left or owner else rest_days_given(book, scheme, person.rest_days_month, info)
     joined = _as_date(record.get("join_date")) if record is not None else None
     month_start, month_end = _month_bounds(info)
     new_joiner = joined is not None and month_start <= joined <= month_end
-    if not left and book != "admin" and new_joiner:
+    if banked and new_joiner:
         entitlement = float(math.floor(_num(detected.get("days_worked")) / 5))
     fewer_rest = False
-    if not left and book != "admin" and _num(bal.get("had_sick") if hasattr(bal, "get") else 0):
+    if banked and _num(bal.get("had_sick") if hasattr(bal, "get") else 0):
         entitlement = max(0, entitlement - 1)
         fewer_rest = True
-    statutory = 0 if left else _picked_number(adj.statutory_days, holiday_count(info, book))
+    statutory = 0 if left or owner else _picked_number(adj.statutory_days, holiday_count(info, book))
     taken = 0 if left else _picked_number(adj.taken_rest, detected["rest_days"])
     rest_extra = 0 if book == "admin" else statutory
-    unused_calc = unused_rest(opening_rest, entitlement, rest_extra, taken) if not left and book != "admin" else 0
+    unused_calc = unused_rest(opening_rest, entitlement, rest_extra, taken) if banked else 0
     unused = unused_calc if left or _override(adj.rest_override) is None else _override(adj.rest_override)
     part_time = record is not None and bool(record.get("part_time"))
     bonus_ok = (
@@ -1537,7 +1539,7 @@ def price_person(
     birthday_days = 0 if left else _picked_number(adj.birthday_days, detected["birthday_days"])
     taken_dates = "" if left else _picked_text(adj.taken_dates, detected["rest_dates"])
     flags = []
-    varying = _varying_pay(record, person.slip_name)
+    varying = owner
     if varying:
         pass
     elif missing_record:
