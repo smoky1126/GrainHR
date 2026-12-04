@@ -134,6 +134,24 @@ def _minute_lines(row, info, late_pay):
     return parts
 
 
+def _overtime_lines(row):
+    """The overtime hours, then each day made up with 補鐘. Printed even when no overtime is paid.
+    An approval without a saved 加班備註 was paid on the system's suggestion, so that is shown."""
+    from payroll.pay.payroll import cover_items, cover_slip_lines, parse_cctv, review_hours
+
+    note = _text(row, "ot_text") or _text(row, "ot_suggest")
+    lines = [line for line in review_hours(note).splitlines() if line.strip()]
+    getter = row.get if hasattr(row, "get") else (lambda _key: None)
+    covered = cover_slip_lines(cover_items(
+        getter("late_text"), getter("early_text"),
+        parse_cctv(getter("cctv_late")), parse_cctv(getter("cctv_early")),
+    ))
+    for line in covered:
+        if line not in lines:
+            lines.append(line)
+    return lines
+
+
 def _rent_formula(basic, deductions):
     """(($16,680-$556)*10%). Water and electricity are outside this."""
     if not basic:
@@ -248,8 +266,9 @@ def slip_content(row, info=None):
     if other > 0.009:
         payments.append(("其他收入", other, ""))
         included += other
-    if _num(row, "ot_pay") > 0.009:
-        payments.append(("Overtime 加班費", _num(row, "ot_pay"), ""))
+    overtime = _overtime_lines(row)
+    if _num(row, "ot_pay") > 0.009 or overtime:
+        payments.append(("Overtime 加班費", _num(row, "ot_pay"), "\n".join(overtime)))
         included += _num(row, "ot_pay")
     paid_bonus = _num(row, "bonus_paid")
     typed_bonus = min(_num(row, "bonus_override"), paid_bonus) if _num(row, "bonus_override") > 0.009 else 0.0
@@ -654,9 +673,11 @@ def _pay_box(pdf, left, y, right, mid, content):
         y += 12
         if note:
             pdf.set_text_color(70, 70, 70)
-            _text_at(pdf, left + 8, y, mid - left - 16, 11, note, 7, "L")
+            pdf.set_xy(left + 8, y)
+            pdf.set_font("slip", size=7)
+            pdf.multi_cell(mid - left - 16, 9, note)
             pdf.set_text_color(0, 0, 0)
-            y += 11
+            y = pdf.get_y() + 2
     for kind, label, amount, note in deduction_sequence(content["deductions"], content.get("punch_marks")):
         if kind == "mark":
             _text_at(pdf, mid + 6, split, right - mid - 12, 12, label, 8, "L", fit=True)

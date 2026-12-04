@@ -49,8 +49,27 @@ def test_early_paid_people_are_left_out_and_late_and_overtime_are_lines():
         raise SystemExit("an empty payroll should not write a slip")
 
 
+def test_overtime_spent_on_make_up_time_is_still_listed():
+    from payroll.documents.slip_pdf import slip_content
+
+    row = pd.Series(_row("243-3", "Cat", True))
+    row["ot_pay"] = 0.0
+    row["ot_text"] = ""
+    row["ot_suggest"] = "OT (Hours): 9 – 9 = 0\n12/11 : 4.5\n19/11 : 4.5"
+    row["late_text"] = "1/11 89分鐘、3/11 20分鐘"
+    row["cctv_late"] = "1/11:c"
+    content = slip_content(row, {"year": 2026, "month": 11})
+    overtime = [item for item in content["payments"] if "加班" in item[0]]
+    if not overtime or overtime[0][1] != 0:
+        raise SystemExit(content["payments"])
+    lines = overtime[0][2].splitlines()
+    if lines != ["OT (Hours): 9 – 9 = 0", "12/11 : 4.5", "19/11 : 4.5", "1/11 遲到 89 分鐘　補鐘"]:
+        raise SystemExit(lines)
+
+
 def main():
     test_early_paid_people_are_left_out_and_late_and_overtime_are_lines()
+    test_overtime_spent_on_make_up_time_is_still_listed()
     print("month slips ok")
     return 0
 
