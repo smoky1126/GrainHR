@@ -487,6 +487,77 @@ def write_office_pdf(path, row, info=None):
     return target
 
 
+def _saved_pay_date(info):
+    override = _text(info, "pay_date_override")
+    if override:
+        return override
+    from payroll.pay.lines import load
+    _lines, meta = load(info)
+    if meta.empty or "pay_date" not in meta.columns:
+        return ""
+    return _plain(meta.iloc[0]["pay_date"])
+
+
+def _slip_order(row):
+    suffix = _text(row, "staff_id").split("-")[-1]
+    return (0, int(suffix), "") if suffix.isdigit() else (1, 0, suffix)
+
+
+def month_rows(info, draft):
+    """People on this month's slips, each with the transaction numbers and pay date to print.
+    Anyone already paid early (pay_this False) has had their slip and is left out."""
+    from payroll.staff.staff import read_refs
+
+    rows = draft[draft["pay_this"].astype(bool)] if "pay_this" in draft.columns else draft
+    salary_ref, allowance_ref = read_refs(info)
+    booked = dict(info)
+    booked["pay_date_override"] = _saved_pay_date(info)
+    shown = []
+    for _, row in rows.iterrows():
+        if not _text(row, "staff_id"):
+            continue
+        row = row.copy()
+        row["salary_reference"] = _text(row, "salary_reference") or salary_ref
+        row["allowance_reference"] = _text(row, "allowance_reference") or allowance_ref
+        shown.append(row)
+    shown.sort(key=_slip_order)
+    return booked, shown
+
+
+def write_month_pdf(path, draft, info):
+    """Every slip in this payroll, one page each, in the same layout as an early payment."""
+    from fpdf import FPDF
+
+    booked, rows = month_rows(info, draft)
+    if not rows:
+        raise SystemExit("這份糧單沒有要出糧的同事。")
+    pdf = FPDF(format="A4", unit="pt")
+    pdf.set_auto_page_break(False)
+    pdf.add_font("slip", "", str(FONT))
+    for row in rows:
+        pdf.add_page()
+        _draw(pdf, slip_content(row, booked))
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    pdf.output(str(target))
+    return target
+
+
+def write_person_pdf(info, draft, staff_id):
+    """One person's slip from this month's payroll, saved in 個別."""
+    from payroll.staff.staff import read_batch
+
+    booked, rows = month_rows(info, draft[draft["staff_id"].astype(str) == str(staff_id)])
+    if not rows:
+        raise SystemExit(f"找不到 {staff_id}，或已提前出糧。")
+    row = rows[0]
+    name = _text(row, "slip_name").split()[0] if _text(row, "slip_name") else str(staff_id)
+    safe = re.sub(r"[<>:\"/\\|?*']", "", name).strip() or str(staff_id)
+    batch = read_batch(info) or str(staff_id).split("-")[0]
+    target = info["output"] / "個別" / f"#{batch}_{str(staff_id).split('-')[-1]}_{safe}.pdf"
+    return write_office_pdf(target, row, booked)
+
+
 def _draw(pdf, content):
     left, right = 36, 559
     width = right - left

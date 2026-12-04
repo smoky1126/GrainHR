@@ -1,0 +1,59 @@
+"""Month-end slips use the early-payment layout and leave out anyone already paid early."""
+
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+import pandas as pd
+
+from payroll.core.config import scratch_dir
+
+
+def _row(staff_id, name, pay_this):
+    return {
+        "book": "bg", "staff_id": staff_id, "employee_no": staff_id.split("-")[-1], "slip_name": name,
+        "pay_this": pay_this, "basic_salary": 15000, "full_salary": 15000, "month_days": 30,
+        "counted_days": 30, "ot_pay": 120.0, "unpaid_amount": 26.32, "minute_deduct_amount": 26.32,
+        "late_deduct_mins": 20, "late_deduct_text": "3/11 20分鐘", "late_text": "3/11 20分鐘",
+        "mpf_employee": 750, "mpf_employer": 750, "net": 14343.68, "allowance_amount": 0,
+    }
+
+
+def test_early_paid_people_are_left_out_and_late_and_overtime_are_lines():
+    from payroll.documents.slip_pdf import month_rows, slip_content, write_month_pdf
+
+    home = scratch_dir("month-slips")
+    info = {
+        "key": "2026-11", "year": 2026, "month": 11, "days": 30,
+        "output": home, "adjustments": home / "adjustments.xlsx", "pay_date_override": "30 Nov 2026",
+    }
+    draft = pd.DataFrame([_row("243-2", "Ada", True), _row("243-1", "Bea", False)])
+    _booked, rows = month_rows(info, draft)
+    if [row["staff_id"] for row in rows] != ["243-2"]:
+        raise SystemExit([row["staff_id"] for row in rows])
+    content = slip_content(rows[0], info)
+    if not any("加班" in label for label, *_rest in content["payments"]):
+        raise SystemExit(content["payments"])
+    if not any("遲到" in label for label, *_rest in content["deductions"]):
+        raise SystemExit(content["deductions"])
+    target = write_month_pdf(home / "payslips.pdf", draft, info)
+    if not target.read_bytes().startswith(b"%PDF"):
+        raise SystemExit("not a PDF")
+    everyone_early = draft.assign(pay_this=False)
+    try:
+        write_month_pdf(home / "empty.pdf", everyone_early, info)
+    except SystemExit:
+        pass
+    else:
+        raise SystemExit("an empty payroll should not write a slip")
+
+
+def main():
+    test_early_paid_people_are_left_out_and_late_and_overtime_are_lines()
+    print("month slips ok")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

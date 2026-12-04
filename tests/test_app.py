@@ -23,7 +23,6 @@ import pandas as pd
 from payroll.core.config import parse_month
 from payroll.core.money import overtime_pay
 from payroll.pay.payroll import build_draft
-from payroll.documents.parse_slips import parse_slips
 from payroll.pay.review import approve_all, save_one
 from payroll.pay.run import run_slips
 from payroll.staff.staff import add_new_joiner, ensure_pay_table, load_staff
@@ -220,7 +219,7 @@ def _page(info, problem_ids, md_id, pending_ids):
     if app.exception:
         raise SystemExit(app.exception)
     if not outputs["md"].exists() or outputs["md"].stat().st_mtime == before["md"]:
-        raise SystemExit("製作第二份糧單沒有更新 payslips_md.docx")
+        raise SystemExit("製作第二份糧單沒有更新 payslips_md.pdf")
     for key in ("bg", "admin"):
         after = outputs[key].stat().st_mtime if outputs[key].exists() else None
         if after != before[key]:
@@ -274,9 +273,13 @@ def _overtime(info, staff_id, net_before):
 
 
 def _slip(info, draft, staff_id):
+    from payroll.documents.slip_pdf import month_rows
     run_slips(info, draft)
-    slips = parse_slips(info["output"] / "payslips.docx")
-    found = [slip for slip in slips if slip["staff_id"] == staff_id]
+    output = info["output"] / "payslips.pdf"
+    if not output.exists() or not output.read_bytes().startswith(b"%PDF"):
+        raise SystemExit("製作糧單沒有寫出 payslips.pdf")
+    _booked, rows = month_rows(info, draft)
+    found = [row for row in rows if _text(row.get("staff_id")) == staff_id]
     if not found:
         raise SystemExit(f"糧單沒有新同事 {staff_id}")
     row = draft[draft["staff_id"].astype(str) == staff_id].iloc[0]

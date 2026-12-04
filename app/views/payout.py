@@ -15,7 +15,7 @@ from app.state import (
     default_scheme, format_pay_date, last_month, new_joiners, parse_pay_date, problem_people,
     roster_report, step_status, unlinked_roster_names,
 )
-from payroll.core.config import book_info, home, parse_month
+from payroll.core.config import book_info, home, made_slips, parse_month
 from payroll.core.holidays import holiday_count, holiday_known
 from payroll.core.labels import (
     BOOKS, MANUAL_PAY, NEW_JOINER, PAY_HEADINGS, SCHEME, SCHEME_STORED, SECTION, YES, chinese_note, show,
@@ -114,12 +114,9 @@ def _confirm_person(month_key, book, staff_id, name):
     booked = book_info(info, book or "bg")
     one = draft[(draft["staff_id"].astype(str) == staff_id) & (draft["book"].astype(str) == book)] if draft is not None and "book" in draft.columns else draft
     try:
-        if book == "admin":
-            from payroll.documents.slips_admin import write_person_slip
-        else:
-            from payroll.documents.slips import write_person_slip
+        from payroll.documents.slip_pdf import write_person_pdf
         with st.spinner("正在製作個人糧單，請稍候"):
-            path = write_person_slip(booked, one if one is not None and len(one) else draft, staff_id)
+            path = write_person_pdf(booked, one if one is not None and len(one) else draft, staff_id)
     except SystemExit as error:
         st.error(str(error))
         return
@@ -145,6 +142,19 @@ def _rest_blank_notice(info, book=None, staff_id=None):
         st.info(note)
 
 
+def _paid_early(draft, book, early_ids, early_numbers):
+    if draft is None or not len(draft) or "staff_id" not in draft.columns:
+        return []
+    rows = draft[draft["book"].astype(str) == book] if "book" in draft.columns else draft
+    names = []
+    for _, row in rows.iterrows():
+        staff_id = _text(row.get("staff_id"))
+        number = _text(row.get("employee_no"))
+        if (staff_id and staff_id in early_ids) or (number and number in early_numbers):
+            names.append(_text(row.get("slip_name")) or staff_id)
+    return names
+
+
 def offer_autopay(payments, reference, file_name, key, label):
     """One Hang Seng upload. People without a usable account are named and left out."""
     from payroll.documents.autopay_csv import autopay_csv
@@ -168,7 +178,7 @@ def step_pay(info, status, draft, readonly):
     from app.access import books as visible_books
     shown = visible_books()
     present = [book for book in shown if pay_table_path(book).exists()]
-    ready = all(book_info(info, book)["slip_output"].exists() for book in present) and present
+    ready = all(made_slips(book_info(info, book)) is not None for book in present) and present
     if ready and not st.session_state.get("dirty"):
         _mark("6. 出糧", "done", "糧單已做好，可以下載。")
     else:
@@ -206,7 +216,7 @@ def step_pay(info, status, draft, readonly):
                 booked = book_info(info, book)
                 blocked = blocked_by_book[book]
                 waiting = 0 if blocked is None else len(blocked)
-                made = booked["slip_output"].exists() and not st.session_state.get("dirty")
+                made = made_slips(booked) is not None and not st.session_state.get("dirty")
                 st.markdown(f"**{label}**")
                 if waiting:
                     chip(f"{waiting} 人未批准", "block")
@@ -224,8 +234,11 @@ def step_pay(info, status, draft, readonly):
                     st.caption(f"還有 {waiting} 人未批准（{names}），未能製作這份糧單。")
                 if not readonly and st.button(f"製作{label}糧單", disabled=waiting > 0):
                     _confirm_make_one(info["key"], book, label, format_pay_date(picked), tuple(present))
-                slips = booked["slip_output"]
-                if slips.exists():
+                paid_early = _paid_early(draft, book, early_ids, early_numbers)
+                if paid_early:
+                    st.caption(f"已提前出糧，不在這份糧單：{'、'.join(paid_early)}")
+                slips = made_slips(booked)
+                if slips is not None:
                     slip_path = slips
 
                     def _slip_bytes(target=slip_path):
@@ -233,6 +246,7 @@ def step_pay(info, status, draft, readonly):
 
                     st.download_button(
                         f"下載{label}糧單", data=_slip_bytes, file_name=slips.name,
+                        mime="application/pdf" if slips.suffix.lower() == ".pdf" else None,
                         key=f"down-{book}", on_click="ignore",
                     )
                 if book == "bg":

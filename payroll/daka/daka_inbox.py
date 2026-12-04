@@ -15,7 +15,10 @@ from pathlib import Path
 from payroll.core.config import DAKA_REMOTE, DAKA_SERVER, home, parse_month
 
 OFFLINE = "這部電腦連不上 DAKA 伺服器（需要 Tailscale），打卡資料由其他電腦更新。"
-_PAID = ("payslips.docx", "payslips_md.docx", "payslips_admin.xlsx")
+_PAID = (
+    "payslips.pdf", "payslips_md.pdf", "payslips_admin.pdf",
+    "payslips.docx", "payslips_md.docx", "payslips_admin.xlsx",
+)
 _EXPORT = re.compile(r"^daka_share_(\d{8}_\d{6})\.csv$")
 
 

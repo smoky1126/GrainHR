@@ -137,6 +137,9 @@ def saved_files(info):
     names = (
         "daka.csv",
         "payroll_draft.xlsx",
+        "payslips.pdf",
+        "payslips_md.pdf",
+        "payslips_admin.pdf",
         "payslips.docx",
         "payslips_md.docx",
         "payslips_admin.xlsx",

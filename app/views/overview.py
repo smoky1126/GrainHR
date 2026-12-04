@@ -15,7 +15,7 @@ from app.state import (
     default_scheme, format_pay_date, last_month, new_joiners, parse_pay_date, problem_people,
     roster_report, step_status, unlinked_roster_names,
 )
-from payroll.core.config import book_info, home, parse_month
+from payroll.core.config import book_info, home, made_slips, parse_month
 from payroll.core.holidays import holiday_count, holiday_known
 from payroll.core.labels import (
     BOOKS, MANUAL_PAY, NEW_JOINER, PAY_HEADINGS, SCHEME, SCHEME_STORED, SECTION, YES, chinese_note, show,
@@ -117,7 +117,7 @@ def page_overview():
     for book in shown_books:
         blocked = _blocked(draft, book)
         waiting_all += 0 if blocked is None else len(blocked)
-        if book_info(info, book)["slip_output"].exists():
+        if made_slips(book_info(info, book)) is not None:
             made += 1
     cards = (
         ("本月出糧", f"{len(paid_all)} 人", "可見糧單合計", "info"),

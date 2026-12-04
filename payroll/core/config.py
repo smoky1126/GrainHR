@@ -151,14 +151,23 @@ def book_info(info, book="bg"):
         "md": ("payslip_md.docx", "payslips_md.docx"),
         "admin": ("payslip_admin.xlsx", "payslips_admin.xlsx"),
     }
-    template, output = slips[book]
+    template, legacy = slips[book]
     booked = dict(info)
     booked["book"] = book
     booked["balance_suffix"] = suffix
     booked["adjustments"] = info["system"] / f"adjustments{suffix}.xlsx"
     booked["slip_template"] = home() / "templates" / template
-    booked["slip_output"] = info["output"] / output
+    booked["slip_output"] = info["output"] / f"payslips{suffix}.pdf"
+    booked["slip_legacy"] = info["output"] / legacy
     return booked
+
+
+def made_slips(booked):
+    """This payroll's slips. Months issued before the PDF slips kept a Word or Excel file."""
+    for path in (booked["slip_output"], booked["slip_legacy"]):
+        if path.exists():
+            return path
+    return None
 
 
 def opening_balance_path(info):

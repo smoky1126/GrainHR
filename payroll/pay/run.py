@@ -14,7 +14,7 @@ from payroll.pay.payroll import build_draft, owner_rows, write_closing
 from payroll.setup.regression import attendance_differences, pay_differences
 from payroll.attendance.rosters import RosterProblem, copy_rosters
 from payroll.setup.seed import seed_october
-from payroll.documents.slips import fill_document, write_allowance_summary
+from payroll.documents.slips import write_allowance_summary
 from payroll.staff.staff import pay_table_path
 
 
@@ -132,7 +132,7 @@ def _pay_date(info):
 
 
 def _missing_layouts(draft):
-    """People who are paid but have no slip number, so a Word slip cannot be built."""
+    """People who are paid but have no slip number, so no slip can be built."""
     missing = []
     people = draft[draft["pay_this"].astype(bool)]
     for _, row in people.iterrows():
@@ -181,11 +181,8 @@ def _one_slip(booked, draft):
     if missing:
         names = ", ".join(missing[:8])
         print(f"有 {len(missing)} 人未能製作糧單：{names}。他們沒有糧單編號。")
-    if booked.get("book") == "admin":
-        from payroll.documents.slips_admin import fill_admin
-        document = fill_admin(booked, draft)
-    else:
-        document = fill_document(booked, draft)
+    from payroll.documents.slip_pdf import write_month_pdf
+    document = write_month_pdf(booked["slip_output"], draft, booked)
     closing = write_closing(booked, draft)
     print(f"slips: {document}")
     print(f"closing balances: {closing}")

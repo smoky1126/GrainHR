@@ -84,7 +84,8 @@ def _file_progress_stamp(info):
             if not path.name.startswith("~$"):
                 paths.append(path)
     for book in ("bg", "md", "admin"):
-        paths.append(book_info(info, book)["slip_output"])
+        booked = book_info(info, book)
+        paths.extend((booked["slip_output"], booked["slip_legacy"]))
     stamps = []
     for path in paths:
         try:
@@ -133,7 +134,8 @@ def _month_progress(info):
         names_ready = False
     except Exception:
         names_ready = False
-    slips = [book_info(info, book)["slip_output"].exists() for book in ("bg", "md", "admin")]
+    from payroll.core.config import made_slips
+    slips = [made_slips(book_info(info, book)) is not None for book in ("bg", "md", "admin")]
     roster_label = "更表已找到"
     if missing_files:
         roster_label = "更表已找到：缺 " + "、".join(_roster_gap(info, missing_files))
@@ -509,7 +511,9 @@ def pipeline_notes(info):
     facts = saved(info["system"] / "daily_facts.xlsx")
     late = saved(info["system"] / "late_checked.txt")
     adjustments = saved(info["adjustments"])
-    slips = [saved(book_info(info, book)["slip_output"]) for book in ("bg", "md", "admin")]
+    from payroll.core.config import made_slips
+    slips = [made_slips(book_info(info, book)) for book in ("bg", "md", "admin")]
+    slips = [saved(path) for path in slips if path is not None]
     slips = [item for item in slips if item]
     newest_slip = max(slips) if slips else None
 

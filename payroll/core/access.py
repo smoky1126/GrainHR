@@ -1,7 +1,7 @@
 """Who may see office pay. Admin can. HR staff cannot."""
 
 OFFICE = "admin"
-_OFFICE_FILES = ("payslips_admin.xlsx", "pay_table_admin.xlsx", "payroll_draft.xlsx")
+_OFFICE_FILES = ("payslips_admin.pdf", "payslips_admin.xlsx", "pay_table_admin.xlsx", "payroll_draft.xlsx")
 
 
 def can_see_pay(book_or_group, role):
