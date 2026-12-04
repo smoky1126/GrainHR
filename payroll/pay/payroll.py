@@ -1347,6 +1347,9 @@ def price_person(
         history = quarter_history(info, staff_id, employee_no)
     prior_total = sum(amount for _month, amount in history)
     leaver_choice = _text(adj.get("bonus_leaver"))
+    bonus_unanswered = bool(
+        leaving and not manual_case and prior_total and leaver_choice not in {"pay", "skip"}
+    )
     typed_bonus = 0 if left else (_override(adj.bonus_override) or 0)
     resigning = record is not None and (
         _as_date(record.get("leave_date")) is not None or planned is not None or contract_ends
@@ -1499,7 +1502,7 @@ def price_person(
                 flags.append(f"已選擇：{shown} 不印糧單。")
             else:
                 flags.append(f"寫字樓遲到 {OFFICE_SLIP_MINUTES} 分鐘或以上：{shown}。請決定是否印在糧單。")
-        if leaving and prior_total and leaver_choice not in {"pay", "skip"}:
+        if bonus_unanswered:
             detail = "、".join(f"{month}月 ${amount:g}" for month, amount in history if amount)
             flags.append(f"{detail} 已累積，未發放。請選擇發放或不發放。")
     if not left and _text(adj.note):
@@ -1663,7 +1666,7 @@ def price_person(
         "roster_rest": detected["rest_days"],
         "roster_rest_dates": detected["rest_dates"],
         "review": "；".join(dict.fromkeys(flags)),
-        "approved": "" if left else _text(adj.approved),
+        "approved": "" if left or bonus_unanswered else _text(adj.approved),
         "pay_this": False if employee_no in outside_monthly else include_in_month_pay(
             not left, staff_id, employee_no, early_ids, early_numbers,
         ),
