@@ -789,7 +789,30 @@ def test_leaving_on_the_last_day_of_the_month_is_a_last_payment():
         raise SystemExit("someone staying was treated as leaving")
 
 
+def test_unused_rest_days_are_paid_on_the_last_slip_from_december():
+    from payroll.core.money import annual_leave_pay, rest_payout_applies
+    from payroll.documents.slip_pdf import slip_content
+    if rest_payout_applies({"year": 2026, "month": 11}) or not rest_payout_applies({"year": 2026, "month": 12}):
+        raise SystemExit("unused rest days must be paid from December 2026 only")
+    amount = annual_leave_pay(20000, 3)
+    if amount != 1972.6:
+        raise SystemExit(amount)
+    row = pd.Series({
+        "book": "bg", "slip_name": "陳大文", "staff_id": "243-90", "basic_salary": 20000, "full_salary": 20000,
+        "month_days": 31, "leave_pay": 0, "rest_pay": amount, "rest_pay_days": 3, "other_income": amount + 100,
+        "net": 20000 + amount + 100, "mpf_employee": 0, "scheme": "none",
+    })
+    payments = slip_content(row, {"key": "2026-12", "year": 2026, "month": 12, "book": "bg"})["payments"]
+    rest = [item for item in payments if item[0] == "Unused Rest Day 未使用例假"]
+    if not rest or rest[0][1] != amount or rest[0][2] != "($240,000/365*3)":
+        raise SystemExit(payments)
+    other = [item for item in payments if item[0] == "其他收入"]
+    if not other or abs(other[0][1] - 100) > 0.01:
+        raise SystemExit(payments)
+
+
 def main():
+    test_unused_rest_days_are_paid_on_the_last_slip_from_december()
     test_leave_date_must_fall_in_this_month()
     test_approval_blocks_early_pay()
     test_month_end_skips_someone_already_paid()

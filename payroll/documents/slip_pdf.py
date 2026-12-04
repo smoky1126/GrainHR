@@ -364,7 +364,13 @@ def slip_content(row, info=None):
         note = f"(${_whole(full * 12)}/365*{days})" if days else ""
         payments.append(("Unused Annual Leave 未使用年假", leave_pay, note))
         included += leave_pay
-    other = _num(row, "other_income") - leave_pay
+    rest_pay = _num(row, "rest_pay")
+    if rest_pay > 0.009:
+        payments.append((
+            "Unused Rest Day 未使用例假", rest_pay, f"(${_whole(full * 12)}/365*{_days(_num(row, 'rest_pay_days'))})",
+        ))
+        included += rest_pay
+    other = _num(row, "other_income") - leave_pay - rest_pay
     if other > 0.009:
         payments.append(("其他收入", other, ""))
         included += other

@@ -424,7 +424,12 @@ def _breakdown(row, office=False):
         lines.append(
             f"+ 未用年假 {hk(leave_pay)}（全月薪金 × 12 ÷ 365 × {_amount(row.get('unused_annual_days')):g} 日）"
         )
-    other = _amount(row.get("other_income")) - leave_pay
+    rest_pay = _amount(row.get("rest_pay"))
+    if rest_pay:
+        lines.append(
+            f"+ 未用例假 {hk(rest_pay)}（全月薪金 × 12 ÷ 365 × {_amount(row.get('rest_pay_days')):g} 日）"
+        )
+    other = _amount(row.get("other_income")) - leave_pay - rest_pay
     if other:
         sign = "+" if other > 0 else "−"
         lines.append(f"{sign} 其他收入 {hk(abs(other))}")

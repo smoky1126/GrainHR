@@ -30,6 +30,7 @@ from payroll.core.money import (
     pay_detected_overtime,
     mainland_rent,
     rest_days_given,
+    rest_payout_applies,
     round_money,
     unpaid_amount,
     unused_rest,
@@ -1531,6 +1532,10 @@ def price_person(
     leave_pay = 0.0 if left or not leaving else annual_leave_pay(full_basic, leave_days)
     if leave_pay:
         other_income = round_money(float(other_income or 0) + leave_pay)
+    rest_pay_days = float(unused) if banked and leaving and unused > 0 and rest_payout_applies(info) else 0.0
+    rest_pay = annual_leave_pay(full_basic, rest_pay_days)
+    if rest_pay:
+        other_income = round_money(float(other_income or 0) + rest_pay)
     if not left and leaving:
         # Payment 收入: basic salary plus the other income lines. Allowances and deductions are outside it.
         income = float(basic or 0) + float(other_income or 0) + float(ot_pay or 0) + float(bonus_paid or 0)
@@ -1561,6 +1566,8 @@ def price_person(
             f"本月離職：最後工作日 {window[1].day}/{window[1].month}，全月基本薪金。"
             "未用年假按日薪計入薪金。獎金請在「獎金」輸入。"
         )
+    if rest_pay:
+        flags.append(f"未用例假 {rest_pay_days:g} 日按日薪計入薪金 ${rest_pay:,.2f}。")
     if planned is not None and planned >= date.today() and not left:
         flags.append("未到最後工作日的更表，先按更表計算，不當作缺卡。")
     if fewer_rest:
@@ -1746,6 +1753,8 @@ def price_person(
         "other_income": other_income,
         "leave_pay": leave_pay,
         "unused_annual_days": leave_days if not left else 0,
+        "rest_pay": rest_pay,
+        "rest_pay_days": rest_pay_days,
         "stated_extra": 0 if left else _num(adj.stated_extra),
         "ot_pay": ot_pay,
         "manual_delta": manual,
