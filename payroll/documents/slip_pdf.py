@@ -157,23 +157,93 @@ def _overtime_lines(row, full, month_days):
     return lines
 
 
-def _cover_days(row):
-    """(day, 遲到 or 早退, minutes) for each lateness or early leave made up with overtime."""
-    from payroll.pay.payroll import cover_items, parse_cctv
+_CLOCKS = {}
 
-    getter = row.get if hasattr(row, "get") else (lambda _key: None)
-    items = cover_items(
-        getter("late_text"), getter("early_text"),
-        parse_cctv(getter("cctv_late")), parse_cctv(getter("cctv_early")),
+
+def _day_clocks(info, roster_name):
+    """{'1/11': (clock-in, clock-out, roster)} for one person, from the month's attendance rows."""
+    import sqlite3
+
+    import pandas as pd
+
+    key = _text(info, "key")
+    name = str(roster_name or "").strip()
+    if not key or not name:
+        return {}
+    try:
+        from payroll.ingest.store import get_frame, revision
+        stamp = (key, revision())
+        if _CLOCKS.get("stamp") != stamp:
+            days = get_frame("days", key)
+            table = {}
+            if days is not None and len(days) and {"Name", "Date"} <= set(days.columns):
+                for _, day in days.iterrows():
+                    when = pd.to_datetime(day.get("Date"), errors="coerce")
+                    if pd.isna(when):
+                        continue
+                    table.setdefault(_plain(day.get("Name")), {})[f"{when.day}/{when.month}"] = (
+                        _plain(day.get("DAKA in")), _plain(day.get("DAKA out")), _plain(day.get("Roster cell")),
+                    )
+            _CLOCKS.clear()
+            _CLOCKS.update(stamp=stamp, table=table)
+    except (OSError, ValueError, SystemExit, sqlite3.Error):
+        return {}
+    return _CLOCKS["table"].get(name, {})
+
+
+def _cover_outcome(row):
+    """補鐘 days spent against this slip's overtime, earliest first, the same way pay was worked out."""
+    from payroll.pay.payroll import _minute_parts, cover_outcome, parse_cctv
+
+    if _text(row, "book") == "admin":
+        return None
+    late_text, early_text = _text(row, "late_text"), _text(row, "early_text")
+    hours = _num(row, "ot_hours_paid") if _text(row, "ot_hours_paid") else _num(row, "ot_hours_detected")
+    extra = _minute_parts(late_text) if _text(row, "time_choice") == "cover" else []
+    outcome = cover_outcome(
+        late_text, early_text,
+        parse_cctv(_text(row, "cctv_late")), parse_cctv(_text(row, "cctv_early")),
+        int(round(hours * 60)), extra,
     )
-    return [(label, "遲到" if side == "late" else "早退", int(minutes)) for label, minutes, side in items]
+    return outcome if outcome["items"] else None
 
 
-def _deduction_marks(marks, covered):
-    """Attendance notes, with each 補鐘 day shown once as made up rather than as lateness."""
-    from payroll.documents.breakdown import _day_key
+def _cover_lines(row, info, outcome):
+    """Total 補鐘 hours, then each day with the punch and the roster time it is measured from.
+    A day the overtime could not fully cover says how many minutes are still deducted."""
+    from payroll.attendance.days import SHIFT
 
-    sides = {(label, word) for label, word, _minutes in covered}
+    if not outcome:
+        return []
+    short = {(label, side): minutes for label, minutes, side, _original in outcome["short"]}
+    clocks = _day_clocks(info, _text(row, "roster_name"))
+    lines = [f"Total 補鐘 (hrs): {_days(outcome['used'] / 60)}"]
+    for label, minutes, side in outcome["items"]:
+        still = short.get((label, side), 0)
+        made = int(minutes) - still
+        line = f"{label} 補鐘 {made} 分鐘" if made else f"{label} 加班已用完"
+        clock_in, clock_out, roster = clocks.get(label, ("", "", ""))
+        shifts = SHIFT.findall(roster)
+        if side == "late":
+            punch = f"上班 {clock_in or '沒有上班卡'}"
+            planned = shifts[0].split("-")[0].strip() if shifts else ""
+        else:
+            punch = f"下班 {clock_out or '沒有下班卡'}"
+            planned = shifts[-1].split("-")[-1].strip() if shifts else ""
+        if planned:
+            line += f"（{punch}，更表 {planned}）"
+        if still:
+            line += f"；加班不夠，{still} 分鐘照扣" if made else f"；{still} 分鐘照扣"
+        lines.append(line)
+    return lines
+
+
+def _deduction_marks(marks, outcome, cover_lines):
+    """Attendance notes, then the 補鐘 block. A 補鐘 day is not also listed as lateness."""
+    sides = {
+        (label, "遲到" if side == "late" else "早退")
+        for label, _minutes, side in (outcome["items"] if outcome else [])
+    }
     kept = []
     for mark in marks:
         label, _space, rest = mark.partition(" ")
@@ -182,16 +252,8 @@ def _deduction_marks(marks, covered):
             if part and not any(part.startswith(word) and (label, word) in sides for word in ("遲到", "早退"))
         ]
         if parts:
-            kept.append((label, f"{label} {'，'.join(parts)}"))
-    kept.extend((label, f"{label} {word} {minutes} 分鐘　補鐘") for label, word, minutes in covered)
-
-    def order(item):
-        try:
-            return _day_key(item[0])
-        except ValueError:
-            return (99, 99)
-
-    return [text for _label, text in sorted(kept, key=order)]
+            kept.append(f"{label} {'，'.join(parts)}")
+    return kept + list(cover_lines)
 
 
 def _rent_formula(basic, deductions):
@@ -308,6 +370,7 @@ def slip_content(row, info=None):
     if other > 0.009:
         payments.append(("其他收入", other, ""))
         included += other
+    covered = _cover_outcome(row)
     overtime = _overtime_lines(row, full, month_days)
     if _num(row, "ot_pay") > 0.009 or overtime:
         payments.append(("Overtime 加班費", _num(row, "ot_pay"), "\n".join(overtime)))
@@ -392,7 +455,7 @@ def slip_content(row, info=None):
         "absent_mins": _num(row, "late_deduct_mins") or _num(row, "salary_deduct_minutes") or _num(row, "absent_mins"),
         "payments": payments,
         "deductions": deductions,
-        "punch_marks": _deduction_marks(_punch_marks(row, info), _cover_days(row)),
+        "punch_marks": _deduction_marks(_punch_marks(row, info), covered, _cover_lines(row, info, covered)),
         "subtotal": subtotal,
         "mpf_employee": mpf_employee,
         "mpf_employer": _num(row, "mpf_employer"),

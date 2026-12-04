@@ -50,23 +50,39 @@ def test_early_paid_people_are_left_out_and_late_and_overtime_are_lines():
 
 
 def test_overtime_spent_on_make_up_time_is_still_listed():
+    import payroll.documents.slip_pdf as slip_pdf
     from payroll.documents.slip_pdf import slip_content
 
     row = pd.Series(_row("243-3", "Cat", True))
     row["ot_pay"] = 0.0
     row["ot_text"] = ""
-    row["ot_suggest"] = "OT (Hours): 9 – 9 = 0\n12/11 : 4.5\n19/11 : 4.5"
+    row["ot_suggest"] = "OT (Hours): 1.5 – 1.5 = 0\n12/11 : 1.5"
+    row["ot_hours_detected"] = 1.5
+    row["roster_name"] = "Cat"
     row["late_text"] = "1/11 89分鐘、3/11 20分鐘"
     row["cctv_late"] = "1/11:c"
-    content = slip_content(row, {"year": 2026, "month": 11})
+    row["early_text"] = "2/11 30分鐘"
+    row["cctv_early"] = "2/11:c"
+    clocks = {"1/11": ("10:29", "18:00", "09:00-18:00"), "2/11": ("09:00", "17:30", "09:00-18:00")}
+    real = slip_pdf._day_clocks
+    slip_pdf._day_clocks = lambda _info, name: clocks if name == "Cat" else {}
+    try:
+        content = slip_content(row, {"year": 2026, "month": 11})
+    finally:
+        slip_pdf._day_clocks = real
     overtime = [item for item in content["payments"] if "加班" in item[0]]
     if not overtime or overtime[0][1] != 0:
         raise SystemExit(content["payments"])
     lines = overtime[0][2].splitlines()
-    if lines != ["OT (Hours): 9 – 9 = 0", "12/11 : 4.5", "19/11 : 4.5"]:
+    if lines != ["OT (Hours): 1.5 – 1.5 = 0", "12/11 : 1.5"]:
         raise SystemExit(lines)
     marks = content["punch_marks"]
-    if "1/11 遲到 89 分鐘　補鐘" not in marks or any(mark.startswith("1/11 遲到89") for mark in marks):
+    block = [
+        "Total 補鐘 (hrs): 1.5",
+        "1/11 補鐘 89 分鐘（上班 10:29，更表 09:00）",
+        "2/11 補鐘 1 分鐘（下班 17:30，更表 18:00）；加班不夠，29 分鐘照扣",
+    ]
+    if marks[-3:] != block or any(("1/11" in mark or "2/11" in mark) and ("遲到" in mark or "早退" in mark) for mark in marks):
         raise SystemExit(marks)
 
     paid = pd.Series(_row("243-4", "Dan", True))
