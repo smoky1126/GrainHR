@@ -92,7 +92,9 @@ def _watch_daka():
     if shown is None:
         st.session_state["ingest_rev"] = token
         return
-    if token != shown:
+    from app.views.cctv import checking_now
+
+    if token != shown and not checking_now():
         st.session_state["ingest_rev"] = token
         st.rerun(scope="app")
 

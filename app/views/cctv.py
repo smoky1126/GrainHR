@@ -12,6 +12,8 @@ INTRO = (
     "有加班時，每一天的遲到和早退都可以勾補鐘：不扣薪、不印糧單。沒有加班就不能補鐘。"
     "照打卡只確認這一格：上班格用上班卡計遲到，下班格用下班卡計早退。"
 )
+OPEN_PREFIX = "cctv-open-"
+NOTHING_ENTERED = "未儲存：沒有填任何答案。準時請填 0，看不到請勾不確定，或勾照打卡。"
 # (row field with flagged days, adjustment field, box heading, what the minutes mean)
 KINDS = (
     ("cctv_dates", "cctv_late", "上班", "遲到", "上班卡比更表遲一小時或以上，或者沒有上班卡：填實際遲到分鐘。"),
@@ -243,6 +245,9 @@ def editor(booked, row, prefix, readonly, days=None, has_ot=False):
             else:
                 merged[label] = int(value)
         changes[field] = cctv_text(merged)
+    if all(changes[field] == cctv_text(stored) for (_flag, field, *_rest), _flagged, stored in groups):
+        st.warning(NOTHING_ENTERED)
+        return False
     from payroll.pay.review import save_one
     with st.spinner("儲存中…"):
         rebuilt = save_one(booked, staff_id, changes)
@@ -338,6 +343,14 @@ def _saved_marks(booked):
     return found
 
 
+def checking_now():
+    """True while a front-page CCTV card is open, so a reload does not wipe the answer being typed."""
+    return any(
+        str(key).startswith(OPEN_PREFIX) and value is True
+        for key, value in st.session_state.items()
+    )
+
+
 def _open_months(today):
     from payroll.core.history import is_issued
 
@@ -407,10 +420,14 @@ def home_panel():
             days = frames[key]
             name = _text(row.get("slip_name"))
             staff_id = _text(row.get("staff_id"))
-            with st.expander(f"{name} · {'、'.join(labels)} · {oldest} 日前"):
+            prefix = f"home-{key}-{book}-{staff_id}"
+            with st.expander(
+                f"{name} · {'、'.join(labels)} · {oldest} 日前",
+                key=f"{OPEN_PREFIX}{prefix}", on_change="rerun",
+            ):
                 roster_name = _text(row.get("roster_name"))
                 own = None
                 if days is not None and roster_name and "Name" in days.columns:
                     own = days[days["Name"].astype(str) == roster_name]
-                if editor(book_info(info, book), row, f"home-{key}-{book}-{staff_id}", False, own):
+                if editor(book_info(info, book), row, prefix, False, own):
                     st.rerun()

@@ -299,7 +299,41 @@ def test_the_slip_lists_each_late_day_and_early_leave():
         raise SystemExit(shop)
 
 
+def test_a_blank_cctv_save_is_refused_and_an_open_card_pauses_the_reload():
+    from streamlit.testing.v1 import AppTest
+
+    def script():
+        import pandas as pd
+        import streamlit as st
+
+        import payroll.pay.review as review
+        from app.views.cctv import OPEN_PREFIX, checking_now, editor
+
+        row = pd.Series({"staff_id": "243-1", "cctv_dates": "1/12 10:30"})
+        saved = st.session_state.setdefault("saved", [])
+        review.save_one = lambda info, staff_id, changes: saved.append((staff_id, changes)) or True
+        with st.expander("Ada", key=f"{OPEN_PREFIX}t", on_change="rerun", expanded=True):
+            editor({"book": "bg"}, row, "t", False)
+        st.session_state["checking"] = checking_now()
+
+    blank = AppTest.from_function(script).run(timeout=60)
+    blank.button[0].click().run(timeout=60)
+    if blank.exception:
+        raise SystemExit(blank.exception)
+    if blank.session_state["saved"] or not any("未儲存" in item.value for item in blank.warning):
+        raise SystemExit((blank.session_state["saved"], [item.value for item in blank.warning]))
+
+    answered = AppTest.from_function(script).run(timeout=60)
+    answered.number_input[0].set_value(0)
+    answered.button[0].click().run(timeout=60)
+    if answered.session_state["saved"] != [("243-1", {"cctv_late": "1/12:0"})]:
+        raise SystemExit(answered.session_state["saved"])
+    if answered.session_state["checking"] is not True:
+        raise SystemExit("an open CCTV card should pause the reload")
+
+
 def main():
+    test_a_blank_cctv_save_is_refused_and_an_open_card_pauses_the_reload()
     test_the_slip_lists_each_cover_day_under_the_overtime()
     test_three_punches_are_listed_and_a_passed_day_says_forgot_on_the_slip()
     test_cover_beyond_overtime_is_still_deducted()
