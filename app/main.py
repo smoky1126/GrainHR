@@ -102,6 +102,8 @@ def main():
     page = st.navigation(_pages(), expanded=True)
     st.session_state["grainhr-page"] = getattr(page, "title", "") or ""
     restart_notice()
+    from app.context import choose_month
+    choose_month()
     _who_is_here()
     try:
         _run_page(page)

@@ -61,22 +61,29 @@ def _month_label(key):
     state = "已出糧" if is_issued(key) else "進行中"
     return f"{year}年{int(month)}月 · {state}"
 
-def _choose_month():
+def choose_month():
+    """One month box for the whole session. Page buttons must not put it back."""
     if DEMO:
         st.sidebar.caption("示範月份：2026年10月")
         return "2026-10"
-    from app.state import month_choices
-    options, current = month_choices()
+    from app.state import chosen_month, month_choices
+    options, suggested = month_choices()
+    if not options:
+        return suggested
+    remembered = chosen_month(options, suggested, st.session_state.get("payroll-month"))
+    if st.session_state.get("payroll-month") != remembered:
+        st.session_state["payroll-month"] = remembered
     return st.sidebar.selectbox(
-        "月份", options, index=options.index(current), format_func=_month_label, key="payroll-month",
+        "月份", options, format_func=_month_label, key="payroll-month", persist_state="session",
     )
 
 def _month_key(show):
+    del show
     if DEMO:
-        if show:
-            st.sidebar.caption("示範月份：2026年10月")
         return "2026-10"
-    return _choose_month()
+    from app.state import chosen_month, month_choices
+    options, suggested = month_choices()
+    return chosen_month(options, suggested, st.session_state.get("payroll-month"))
 
 def _file_stamp(path):
     try:

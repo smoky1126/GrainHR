@@ -280,6 +280,30 @@ def test_export_leave_presence_and_paths():
             stale.unlink()
 
 
+def test_a_variant_roster_spelling_links_and_a_chosen_month_stays():
+    from app.state import chosen_month
+    from payroll.core.names import match_roster_name
+    from payroll.pay.payroll import _link_office
+    from payroll.staff.staff import pay_table_path
+    options = ["2026-11", "2026-12"]
+    if chosen_month(options, "2026-12", "2026-11") != "2026-11":
+        _fail("November was replaced by the latest month")
+    if chosen_month(options, "2026-12", None) != "2026-12":
+        _fail(chosen_month(options, "2026-12", None))
+    if match_roster_name("測試羨", "", "", ["測試羡"]) != "測試羡":
+        _fail("羨 and 羡 were treated as different people")
+    table = pd.DataFrame([
+        {"employee_no": "P006", "slip_name": "測試羨", "roster_name": ""},
+        {"employee_no": "P001", "slip_name": "另一人", "roster_name": ""},
+    ])
+    linked = _link_office(table, pd.DataFrame([{"name": "測試羡"}]), "md")
+    if linked.iloc[0]["roster_name"] != "測試羡" or str(linked.iloc[1]["roster_name"]):
+        _fail(linked[["slip_name", "roster_name"]].to_dict("records"))
+    saved = pd.read_excel(pay_table_path("md"), dtype=str)
+    if str(saved.iloc[0]["roster_name"]) != "測試羡":
+        _fail(saved.to_dict("records"))
+
+
 def test_log_file():
     from app.errors import log_path, write_log
     write_log("improvement check")
@@ -295,5 +319,6 @@ if __name__ == "__main__":
     test_staff_cache_follows_the_file()
     test_month_checklist_and_audit()
     test_export_leave_presence_and_paths()
+    test_a_variant_roster_spelling_links_and_a_chosen_month_stays()
     test_log_file()
     print("improvements ok")

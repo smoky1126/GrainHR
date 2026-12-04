@@ -615,8 +615,8 @@ def _cover_ot_text(text, gross_hours, net_hours, cover_lines=(), rewrite=True):
     return "\n".join(lines)
 
 
-def _link_office(pay_table, facts):
-    """Fill a blank office roster name. Never overwrite one that is already set."""
+def _link_office(pay_table, facts, book="admin"):
+    """Fill a blank roster name when one roster spelling matches. Never overwrite one that is set."""
     if facts is None or facts.empty or "name" not in facts.columns:
         return pay_table
     names = sorted({_text(value) for value in facts["name"] if _text(value)})
@@ -633,7 +633,7 @@ def _link_office(pay_table, facts):
         pay_table.at[index, "roster_name"] = matched
         changed = True
     if changed:
-        pay_table.to_excel(pay_table_path("admin"), index=False)
+        pay_table.to_excel(pay_table_path(book), index=False)
     return pay_table
 
 
@@ -1744,8 +1744,7 @@ def _build_draft(info, facts, book, only_names=None):
     opening = pd.read_excel(opening_path) if opening_path else pd.DataFrame()
     if facts is None:
         facts = pd.read_excel(info["system"] / "daily_facts.xlsx")
-    if book == "admin":
-        pay_table = _link_office(pay_table, facts)
+    pay_table = _link_office(pay_table, facts, book)
     employed = employed_in(staff, info)
     by_number = _index_staff(staff, employed)
     windows = {}

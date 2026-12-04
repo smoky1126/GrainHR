@@ -356,14 +356,15 @@ def _freshness(updated, exported):
 
 
 def _month_progress():
-    from app.state import month_choices, month_progress
+    from app.state import chosen_month, month_choices, month_progress
     from payroll.core.config import parse_month
     import os
 
     if os.environ.get("PAYROLL_DEMO") == "1":
         key = "2026-10"
     else:
-        _options, key = month_choices()
+        options, suggested = month_choices()
+        key = chosen_month(options, suggested, st.session_state.get("payroll-month"))
     try:
         info = parse_month(key)
         rows = month_progress(info)

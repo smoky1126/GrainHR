@@ -250,6 +250,15 @@ def mark_late_checked(info):
     return path
 
 
+def chosen_month(options, suggested, remembered):
+    """The month on screen. A choice stays until it is no longer in the list."""
+    if remembered in options:
+        return remembered
+    if suggested in options:
+        return suggested
+    return options[-1] if options else suggested
+
+
 def last_month(today=None):
     today = today or date.today()
     year, month = today.year, today.month - 1
