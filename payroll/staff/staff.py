@@ -371,6 +371,11 @@ def _as_date(value):
     text = str(value).strip()
     if text.lower() in {"", "nan", "nat", "none"}:
         return None
+    if len(text) >= 10 and text[4] == "-" and text[7] == "-" and (len(text) == 10 or text[10] in " T"):
+        try:
+            return date.fromisoformat(text[:10])
+        except ValueError:
+            pass
     try:
         parsed = pd.to_datetime(text)
     except Exception:

@@ -40,8 +40,8 @@ def _blank_pay():
     return {"salary": None, "book": "", "book_key": "", "annual": None, "annual_detail": "", "rest": None}
 
 
-def pay_from_files(info):
-    """Join each payroll's pay table to that same payroll's balance file."""
+def _salaries_from_tables():
+    """{employee_no: blank pay with salary and payroll filled} from the three pay tables."""
     from payroll.core.excel_io import read_excel
     from payroll.core.timing import step
 
@@ -60,17 +60,44 @@ def pay_from_files(info):
                 found[number]["salary"] = _optional_number(row.get("basic_salary"))
                 found[number]["book"] = label
                 found[number]["book_key"] = book
-        from payroll.staff.carry import carried_leave
-        try:
-            carried = carried_leave(info)
-        except SystemExit:
-            carried = {}
-        for number, item in carried.items():
-            if number not in found:
-                continue
-            found[number]["annual"] = item.get("annual")
-            found[number]["annual_detail"] = item.get("annual_detail", "")
-            found[number]["rest"] = item.get("rest")
+    return found
+
+
+_SALARIES = {}
+
+
+def _salaries():
+    """The pay tables, read again only when one of the files changes."""
+    stamp = tuple(_file_stamp(pay_table_path(book)) for book in BOOKS)
+    if _SALARIES.get("stamp") != stamp:
+        _SALARIES.clear()
+        _SALARIES.update(stamp=stamp, found=_salaries_from_tables())
+    return _SALARIES["found"]
+
+
+def _file_stamp(path):
+    try:
+        stat = path.stat()
+    except OSError:
+        return (str(path), 0, 0)
+    return (str(path), stat.st_mtime_ns, stat.st_size)
+
+
+def pay_from_files(info):
+    """Join each payroll's pay table to that same payroll's balance file."""
+    from payroll.staff.carry import carried_leave
+
+    found = _salaries_from_tables()
+    try:
+        carried = carried_leave(info)
+    except SystemExit:
+        carried = {}
+    for number, item in carried.items():
+        if number not in found:
+            continue
+        found[number]["annual"] = item.get("annual")
+        found[number]["annual_detail"] = item.get("annual_detail", "")
+        found[number]["rest"] = item.get("rest")
     return found
 
 
@@ -112,14 +139,23 @@ def _pay_cache():
 
 
 def _pay_and_leave(info):
-    """The worker's copy while the pay tables are unchanged since it was taken."""
-    from payroll.ingest.store import load_pay, meta_get
-    from payroll.ingest.worker import _pay_stamp as stored_stamp
+    """Leave balances from the worker's copy, with salaries read from the pay tables as they are now.
+
+    Rebuilding the balances takes seconds and the worker keeps them current, so a salary
+    saved a moment ago is the only thing the page reads again.
+    """
+    from payroll.ingest.store import load_pay
 
     stored = load_pay(info["key"])
-    if stored is not None and meta_get(f"pay_stamp:{info['key']}") == stored_stamp(info):
-        return _copy_pay(stored)
-    return _copy_pay(_pay_cache()(_pay_stamp(info), info["key"]))
+    if stored is None:
+        return _copy_pay(_pay_cache()(_pay_stamp(info), info["key"]))
+    found = _copy_pay(stored)
+    for number, item in found.items():
+        item.update(salary=None, book="", book_key="")
+    for number, current in _salaries().items():
+        item = found.setdefault(number, _blank_pay())
+        item.update(salary=current["salary"], book=current["book"], book_key=current["book_key"])
+    return found
 
 
 def staff_group(department, employment, position, sheet=""):
