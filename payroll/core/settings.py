@@ -29,14 +29,28 @@ def _candidate():
 _loaded = {"path": None, "stamp": None, "data": None}
 
 
+_stat_hold = {"path": None, "at": 0.0, "stamp": None}
+
+
 def load():
     """Company settings. A saved company.toml is picked up without restarting."""
     path = _candidate()
+    now = time.monotonic()
+    if (
+        _loaded["data"] is not None
+        and _loaded["path"] == str(path)
+        and _stat_hold["path"] == str(path)
+        and now - _stat_hold["at"] < 3
+    ):
+        return _loaded["data"]
     try:
         stat = path.stat()
         stamp = (stat.st_mtime_ns, stat.st_size)
     except OSError:
         stamp = None
+    _stat_hold["path"] = str(path)
+    _stat_hold["at"] = now
+    _stat_hold["stamp"] = stamp
     if _loaded["data"] is not None and _loaded["path"] == str(path) and _loaded["stamp"] == stamp:
         return _loaded["data"]
     with path.open("rb") as handle:
@@ -70,6 +84,9 @@ def _clear_loaded():
     _loaded["path"] = None
     _loaded["stamp"] = None
     _loaded["data"] = None
+    _stat_hold["path"] = None
+    _stat_hold["at"] = 0.0
+    _stat_hold["stamp"] = None
     _derived["token"] = None
     _derived["at"] = 0.0
     _derived["keywords"] = None

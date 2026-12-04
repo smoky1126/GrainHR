@@ -93,8 +93,13 @@ def parse_month(key):
         "output": folder,
         "allowance_source": system / "allowance_source.xlsx",
     }
-    migrate_month_layout(info)
+    if info["key"] not in _MIGRATED:
+        migrate_month_layout(info)
+        _MIGRATED.add(info["key"])
     return book_info(info, "bg")
+
+
+_MIGRATED = set()
 
 
 def migrate_month_layout(info):

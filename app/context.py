@@ -142,16 +142,20 @@ def _cached_book_draft(book, month_key, stamp):
 
 def _stored_draft(info):
     """The draft the worker already built. None when this book is not stored yet."""
-    from payroll.ingest.store import get_frame, revision
+    from payroll.ingest.store import cached_frame, revision
 
     book = info.get("book", "bg")
     rev = revision()
     if rev in {"", "0"}:
         return None
-    frame = get_frame("draft", info["key"], book)
+    stamp = ("db", rev)
+    saved = st.session_state.get("draft_stamps", {})
+    if saved.get(book) == (info["key"], stamp) and book in st.session_state.get("drafts", {}):
+        return st.session_state["drafts"][book], stamp
+    frame = cached_frame("draft", info["key"], book)
     if frame is None:
         return None
-    return frame, ("db", rev)
+    return frame, stamp
 
 
 def _draft(info):
@@ -361,6 +365,7 @@ def _context(steps=False, edit=False, payroll=True, build=True):
     if steps:
         from app.state import pipeline_notes
         status = step_status(info, draft, staff, table, slips_ready=slips_ready)
+        st.session_state["pipeline-status"] = (info["key"], status)
         stepper(status, pipeline_notes(info))
     from html import escape
     if edit and can_edit and not issued:
@@ -376,8 +381,14 @@ def _context(steps=False, edit=False, payroll=True, build=True):
         unsafe_allow_html=True,
     )
     if not DEMO:
+        from app.drive_health import notice
         from app.freshness import offer
-        offer(info["key"])
+        from payroll.core.timing import step as timed
+        text = notice()
+        if text:
+            st.markdown(f'<div class="payroll-banner">{text}</div>', unsafe_allow_html=True)
+        with timed("freshness"):
+            offer(info["key"])
     if edit:
         with st.sidebar.expander("進階"):
             if st.button("立即同步 DAKA", disabled=readonly or DEMO, help="向打卡伺服器要最新的打卡，大約一分鐘。"):

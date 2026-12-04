@@ -4,6 +4,7 @@ import json
 import os
 import pickle
 import sqlite3
+import threading
 import time
 from contextlib import contextmanager
 from datetime import date, datetime
@@ -27,17 +28,48 @@ def _now():
     return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
 
+_local = threading.local()
+_schema_ready = set()
+
+
+class _Held:
+    """A connection kept for this thread. close() leaves it open for the next call."""
+
+    def __init__(self, db):
+        self._db = db
+
+    def close(self):
+        return None
+
+    def __getattr__(self, name):
+        return getattr(self._db, name)
+
+
 def _connect(create=True):
     path = db_path()
+    key = str(path)
+    held = getattr(_local, "conn", None)
+    if held is not None and getattr(_local, "key", None) == key:
+        return _Held(held)
+    if held is not None:
+        try:
+            held.close()
+        except sqlite3.Error:
+            pass
+        _local.conn = None
     if not create and not path.exists():
         return None
     path.parent.mkdir(parents=True, exist_ok=True)
-    db = sqlite3.connect(path, timeout=30, isolation_level=None)
+    db = sqlite3.connect(path, timeout=30, isolation_level=None, check_same_thread=False)
     db.row_factory = sqlite3.Row
     db.execute("PRAGMA journal_mode=WAL")
     db.execute("PRAGMA busy_timeout=30000")
-    _schema(db)
-    return db
+    if key not in _schema_ready:
+        _schema(db)
+        _schema_ready.add(key)
+    _local.conn = db
+    _local.key = key
+    return _Held(db)
 
 
 def _schema(db):
@@ -667,6 +699,24 @@ def has_frame(kind, month, book=""):
     finally:
         db.close()
     return row is not None
+
+
+_FRAMES = {}
+
+
+def cached_frame(kind, month, book=""):
+    """The stored table. The same object is returned until the database revision changes."""
+    book = book or ""
+    rev = revision()
+    key = (kind, str(month), book, rev)
+    if key in _FRAMES:
+        return _FRAMES[key]
+    frame = get_frame(kind, month, book)
+    for old in list(_FRAMES):
+        if old[-1] != rev:
+            _FRAMES.pop(old, None)
+    _FRAMES[key] = frame
+    return frame
 
 
 def get_frame(kind, month, book=""):

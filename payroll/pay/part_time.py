@@ -101,10 +101,20 @@ def _blank_store():
     return lines, meta
 
 
+_PT = {}
+
+
 def load_pt(info):
     path = pt_path(info)
     if not path.exists():
         return _blank_store()
+    try:
+        stat = path.stat()
+        key = (str(path), stat.st_mtime_ns, stat.st_size)
+    except OSError:
+        key = None
+    if key is not None and _PT.get("key") == key:
+        return _PT["lines"], _PT["meta"]
     try:
         lines = pd.read_excel(path, sheet_name="lines", engine="openpyxl")
     except ValueError:
@@ -121,6 +131,10 @@ def load_pt(info):
     for column in ("bg_reference", "md_reference"):
         if column not in meta.columns:
             meta[column] = ""
+    if key is not None:
+        _PT["key"] = key
+        _PT["lines"] = lines
+        _PT["meta"] = meta
     return lines, meta
 
 
@@ -208,6 +222,10 @@ def _num(value, default):
 def _load_facts(info, facts):
     if facts is not None:
         return facts
+    from payroll.ingest.store import cached_frame
+    stored = cached_frame("facts", info["key"])
+    if stored is not None:
+        return stored
     path = info["system"] / "daily_facts.xlsx"
     if not path.exists():
         return pd.DataFrame(columns=["name", "date", "roster"])

@@ -31,6 +31,11 @@ def carried_leave(info):
 
 
 def _cached(info):
+    from payroll.ingest.store import cached_frame
+
+    stored = cached_frame("carry", info.get("key"))
+    if isinstance(stored, dict) and "balances" in stored and "note" in stored:
+        return stored["balances"], stored["note"]
     key = str(info.get("key") or "")
     stamp = _stamp(info)
     hit = _CACHE.get(key)
@@ -86,6 +91,7 @@ def _build(info):
     rolled = []
     early_months = []
     viewed = date(int(info["year"]), int(info["month"]), 1)
+    seen_months = {}
     for book in tables:
         source = _source(book, viewed)
         if source is None:
@@ -105,7 +111,9 @@ def _build(info):
                 balances[number]["settled"] = True
             if (month_info["system"] / "days.xlsx").exists():
                 rolled.append(cursor)
-                _apply_month(balances, tables[book], book, month_info, paid)
+                if month_info["key"] not in seen_months:
+                    seen_months[month_info["key"]] = _attendance(month_info)
+                _apply_month(balances, tables[book], book, month_info, paid, seen_months[month_info["key"]])
             if cursor.month == 12:
                 cursor = date(cursor.year + 1, 1, 1)
             else:
@@ -240,8 +248,8 @@ def _number(value):
         return None
 
 
-def _apply_month(balances, table, book, info, already):
-    taken_rest, taken_annual = _attendance(info)
+def _apply_month(balances, table, book, info, already, taken=None):
+    taken_rest, taken_annual = taken if taken is not None else _attendance(info)
     entitlement = _entitlements(table)
     statutory = 0 if book == "admin" else holiday_count(info, book)
     gone = _left_before(info)

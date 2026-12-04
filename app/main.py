@@ -95,24 +95,34 @@ def _who_is_here():
 
 
 def main():
-    st.set_page_config(page_title="GrainHR", page_icon=":material/bakery_dining:", layout="wide")
-    from app.auth import allow_sign_in
-    if not allow_sign_in():
-        return
-    page = st.navigation(_pages(), expanded=True)
-    st.session_state["grainhr-page"] = getattr(page, "title", "") or ""
-    restart_notice()
-    from app.context import choose_month
-    choose_month()
-    _who_is_here()
+    import os
+    import time
+    started = time.perf_counter()
     try:
-        _run_page(page)
-    except SystemExit as error:
-        from app.errors import show_failure
-        show_failure(error)
-    except Exception as error:
-        from app.errors import show_failure
-        show_failure(error)
+        st.set_page_config(page_title="GrainHR", page_icon=":material/bakery_dining:", layout="wide")
+        from app.auth import allow_sign_in
+        if not allow_sign_in():
+            return
+        page = st.navigation(_pages(), expanded=True)
+        st.session_state["grainhr-page"] = getattr(page, "title", "") or ""
+        restart_notice()
+        from payroll.core.timing import step
+        from app.context import choose_month
+        with step("month"):
+            choose_month()
+        with step("presence"):
+            _who_is_here()
+        try:
+            _run_page(page)
+        except SystemExit as error:
+            from app.errors import show_failure
+            show_failure(error)
+        except Exception as error:
+            from app.errors import show_failure
+            show_failure(error)
+    finally:
+        if os.environ.get("GRAINHR_TIMING") == "1":
+            print(f"GRAINHR_TIMING click {time.perf_counter() - started:.3f}", flush=True)
 
 
 if __name__ == "__main__":

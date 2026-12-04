@@ -490,6 +490,7 @@ def step_status(info, draft=None, staff=None, pay_table=None, slips_ready=False)
         "problems": problem_state,
         "problems_reason": problems_reason,
         "problem_count": 0 if problems is None else len(problems),
+        "people": problems,
         "salary": salary_state,
         "pay": pay_state,
         "pay_reason": pay_reason,

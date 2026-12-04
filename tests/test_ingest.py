@@ -276,6 +276,58 @@ def test_a_save_does_not_wait_for_a_running_update():
         _fail((rebuilt, store.meta_keys("stale:")))
 
 
+def test_nudge_does_not_wait_when_a_draft_exists():
+    import pandas as pd
+    from payroll.ingest import worker
+
+    store.put_frame("draft", "2026-07", pd.DataFrame([{"staff_id": "1"}]), "bg")
+    called = []
+    real = worker.run_attached
+    worker.run_attached = lambda **kwargs: called.append(kwargs)
+    try:
+        started = __import__("time").perf_counter()
+        worker.nudge("2026-07")
+        waited = __import__("time").perf_counter() - started
+    finally:
+        worker.run_attached = real
+    if called or waited > 1 or not store.meta_get("nudge:2026-07"):
+        _fail((called, waited, store.meta_get("nudge:2026-07")))
+
+
+def test_cached_frame_is_the_same_object_until_the_revision_changes():
+    import pandas as pd
+
+    store.put_frame("facts", "2026-08", pd.DataFrame([{"name": "甲"}]))
+    store.bump()
+    first = store.cached_frame("facts", "2026-08")
+    second = store.cached_frame("facts", "2026-08")
+    if first is not second:
+        _fail("the frame was unpickled again")
+    store.bump()
+    third = store.cached_frame("facts", "2026-08")
+    if third is first or list(third["name"]) != ["甲"]:
+        _fail("the revision did not refresh the frame")
+
+
+def test_stored_carry_matches_a_live_build():
+    from payroll.staff import carry
+
+    info = {"key": "2026-06", "year": 2026, "month": 6}
+    real = carry._build
+    carry._build = lambda _info: ({"T001": {"rest": 1}}, "由2026年5月出糧結餘計起。")
+    try:
+        from payroll.ingest import worker
+        worker._store_page_cache("2026-06", True)
+    finally:
+        carry._build = real
+    stored = store.cached_frame("carry", "2026-06")
+    again = carry._cached(info)
+    if stored != {"balances": {"T001": {"rest": 1}}, "note": "由2026年5月出糧結餘計起。"}:
+        _fail(stored)
+    if again != ({"T001": {"rest": 1}}, "由2026年5月出糧結餘計起。"):
+        _fail(again)
+
+
 if __name__ == "__main__":
     test_only_a_changed_roster_name_is_recalculated()
     test_every_shop_saved_again_recalculates_only_the_edited_person()
@@ -286,4 +338,7 @@ if __name__ == "__main__":
     test_frame_round_trip()
     test_a_save_does_not_wait_for_a_running_update()
     test_worker_imports_a_daka_file_once()
+    test_nudge_does_not_wait_when_a_draft_exists()
+    test_cached_frame_is_the_same_object_until_the_revision_changes()
+    test_stored_carry_matches_a_live_build()
     print("ingest ok")

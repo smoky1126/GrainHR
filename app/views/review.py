@@ -43,7 +43,11 @@ def page_review():
         empty_state("這個月已出糧", "已發出的糧單不會再審核。", "前往月份紀錄", "screens/records.py")
         return
     slips_ready = bool(st.session_state.get("slips_ready"))
-    status = step_status(info, draft, staff, table, slips_ready=slips_ready)
+    cached = st.session_state.get("pipeline-status")
+    if cached and cached[0] == info["key"]:
+        status = cached[1]
+    else:
+        status = step_status(info, draft, staff, table, slips_ready=slips_ready)
     _review_panel(info, status, draft, readonly)
 
 

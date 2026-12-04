@@ -70,7 +70,9 @@ def step_problems(info, status, draft, readonly):
     if draft is None:
         _mark("4. 審核", "todo", "薪金還沒有計算。請在側欄打開進階，按重新檢查。")
         return draft
-    people = problem_people(draft)
+    people = status.get("people")
+    if people is None:
+        people = problem_people(draft)
     if people is None or len(people) == 0:
         _mark("4. 審核", "done", "沒有需要處理的問題。")
         return draft
@@ -118,15 +120,51 @@ def step_problems(info, status, draft, readonly):
                 approved_mask = group["approved"].astype(str).str.strip().str.upper().isin(["Y", "是"])
                 pending_rows = group[~approved_mask]
                 done_rows = group[approved_mask]
-                if view in {"未批准", "全部"}:
-                    for _, row in pending_rows.iterrows():
-                        _problem_card(info, book, _text(row.staff_id), readonly)
-                if view in {"已批准", "全部"} and len(done_rows):
-                    with st.expander(f"已批准（{len(done_rows)}）", expanded=view == "已批准"):
-                        st.caption("要再改，先關掉批准。這個人會回到未批准。")
-                        for _, row in done_rows.iterrows():
-                            _problem_card(info, book, _text(row.staff_id), readonly)
+                shown = pending_rows if view == "未批准" else done_rows if view == "已批准" else group
+                if view == "全部":
+                    st.caption("要再改已批准的人，先關掉批准。")
+                _review_one(info, book, shown, readonly)
     return draft
+
+
+def _review_one(info, book, rows, readonly):
+    """A short list on the left, and one person's card on the right."""
+    labels = []
+    ids = []
+    for _, row in rows.iterrows():
+        staff_id = _text(row.staff_id)
+        if not staff_id:
+            continue
+        ids.append(staff_id)
+        approved = _text(row.approved).upper() in {"Y", "是"}
+        tick = "✓ " if approved else ""
+        shop = _text(row.get("department"))
+        issue = chinese_note(row.review) or "有加班"
+        if len(issue) > 28:
+            issue = issue[:28] + "…"
+        labels.append(f"{tick}{_text(row.slip_name)} · {shop} · {issue}".strip(" ·"))
+    if not labels:
+        st.caption("沒有人。")
+        return
+    pick_key = f"review-pick-{info['key']}-{book}-{len(labels)}"
+    if st.session_state.get(pick_key) not in labels:
+        st.session_state[pick_key] = labels[0]
+    left, right = st.columns([1, 2])
+    with left:
+        choice = st.radio("同事", labels, key=pick_key)
+    index = labels.index(choice)
+    staff_id = ids[index]
+    row = rows[rows["staff_id"].map(_text) == staff_id].iloc[0]
+    with right:
+        held = _absence_pending(row) or _cctv_pending(row) or _office_late_pending(row)
+        if not readonly and not held and st.button("批准並下一位", key=f"approve-next-{book}-{staff_id}"):
+            save_one(book_info(info, book), staff_id, {"approved": "Y"})
+            if index + 1 < len(labels):
+                st.session_state[pick_key] = labels[index + 1]
+            st.session_state["dirty"] = True
+            st.rerun()
+        _problem_card(info, book, staff_id, readonly)
+
 
 def _absence_editor(booked, draft, row, book, staff_id, readonly):
     del draft
@@ -547,7 +585,7 @@ def _problem_card(info, book, staff_id, readonly):
                 st.session_state["dirty"] = True
                 st.toast("已批准" if toggled else "已取消批准")
                 st.rerun()
-        with st.expander("進階"):
+        if st.toggle("進階", key=f"advanced-{book}-{staff_id}"):
             _advanced(booked, draft, row, staff_id, readonly, book)
 
 def _advanced(info, draft, row, staff_id, readonly, book="bg"):

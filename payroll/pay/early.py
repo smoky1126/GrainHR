@@ -35,10 +35,20 @@ def early_path(info):
     return Path(system) / "early_paid.xlsx"
 
 
+_EARLY = {}
+
+
 def load_early(info):
     path = early_path(info)
     if path is None or not path.exists():
         return pd.DataFrame(columns=COLUMNS)
+    try:
+        stat = path.stat()
+        key = (str(path), stat.st_mtime_ns, stat.st_size)
+    except OSError as error:
+        raise SystemExit("讀不到提前出糧紀錄：early_paid.xlsx。請先關閉這個檔。") from error
+    if _EARLY.get("key") == key:
+        return _EARLY["frame"]
     try:
         frame = pd.read_excel(path, engine="openpyxl")
     except (OSError, ValueError, zipfile.BadZipFile) as error:
@@ -48,6 +58,8 @@ def load_early(info):
     for column in COLUMNS:
         if column not in frame.columns:
             frame[column] = ""
+    _EARLY["key"] = key
+    _EARLY["frame"] = frame
     return frame
 
 

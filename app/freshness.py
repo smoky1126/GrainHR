@@ -22,14 +22,28 @@ def caption():
         st.caption("剛才儲存的改動已記錄。系統正在更新考勤，完成後會重新計算金額（約一兩分鐘）。")
 
 
+def _roster_waiting(month_key):
+    """The worker's flag, remembered for a minute so a click does not ask again."""
+    import time
+    now = time.monotonic()
+    cached = st.session_state.get("_roster_wait")
+    if cached and cached[0] == month_key and now - cached[1] < 60:
+        return cached[2]
+    from payroll.core.timing import step
+    from payroll.ingest.worker import roster_waiting
+    with step("roster_waiting"):
+        waiting = roster_waiting(month_key)
+    st.session_state["_roster_wait"] = (month_key, now, waiting)
+    return waiting
+
+
 def offer(month_key):
     """Sidebar control. A click reloads the roster for the month on screen."""
     from app.context import _month_label
 
     caption()
     label = _month_label(month_key)
-    from payroll.ingest.worker import roster_waiting
-    if roster_waiting(month_key):
+    if _roster_waiting(month_key):
         st.warning("有新的更表檔案，尚未讀入。")
     if st.button("立即更新", key="ingest-now", help=f"重新讀取{label}的更表和打卡。"):
         from payroll.ingest.store import Busy

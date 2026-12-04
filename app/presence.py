@@ -2,6 +2,7 @@
 
 import json
 import os
+import time
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -28,11 +29,19 @@ def _who(user=None):
     return current_user() or os.environ.get("USERNAME") or os.environ.get("USER") or "user"
 
 
+_BEAT = {}
+_ACTIVE = {"at": 0.0, "rows": []}
+
+
 def beat(page, month, user=None):
     """Record that this person is on a page. A fragment calls this about once a minute."""
     from payroll.core.settings import display_name, role_for
 
     user = _who(user)
+    now = time.time()
+    previous = _BEAT.get(user)
+    if previous and now - previous[0] < 55 and previous[1] == (page or "", month or ""):
+        return previous[2]
     where = "網頁" if os.environ.get("GRAINHR_SERVER") == "1" else (
         os.environ.get("COMPUTERNAME") or os.environ.get("HOSTNAME") or "電腦"
     )
@@ -50,12 +59,16 @@ def beat(page, month, user=None):
     temp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
     os.replace(temp, path)
     _purge()
+    _BEAT[user] = (now, (page or "", month or ""), payload)
+    _ACTIVE["at"] = 0.0
     return payload
 
 
 def active(window=None):
     """People whose file was written inside the window, newest first."""
     window = WINDOW if window is None else window
+    if window == WINDOW and time.time() - _ACTIVE["at"] < 30:
+        return list(_ACTIVE["rows"])
     now = datetime.now()
     rows = []
     folder = _folder()
@@ -69,6 +82,9 @@ def active(window=None):
             payload["when"] = when
             rows.append(payload)
     rows.sort(key=lambda row: row["when"], reverse=True)
+    if window == WINDOW:
+        _ACTIVE["at"] = time.time()
+        _ACTIVE["rows"] = rows
     return rows
 
 
@@ -77,6 +93,8 @@ def leave(user=None):
     user = _who(user)
     path = _folder() / f"{_safe(user)}.json"
     path.unlink(missing_ok=True)
+    _BEAT.pop(user, None)
+    _ACTIVE["at"] = 0.0
 
 
 def _purge():

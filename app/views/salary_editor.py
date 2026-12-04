@@ -174,8 +174,25 @@ def salary_views(shown):
 
 
 def _book_rows(info, staff, book, label):
+    from payroll.core.timing import step
+    from payroll.ingest.store import get_frame, put_frame
+    from payroll.staff.staff import pay_table_path
     table = ensure_pay_table(book=book)
-    rows = pay_sheet_rows(staff, table, info)
+    path = pay_table_path(book)
+    try:
+        stamp = str(path.stat().st_mtime_ns)
+    except OSError:
+        stamp = ""
+    stored = get_frame("sheet", info["key"], book)
+    if isinstance(stored, dict) and stored.get("stamp") == stamp and stored.get("rows") is not None:
+        rows = stored["rows"]
+    else:
+        with step("salary-rows"):
+            rows = pay_sheet_rows(staff, table, info)
+        try:
+            put_frame("sheet", info["key"], {"stamp": stamp, "rows": rows}, book)
+        except (OSError, ValueError):
+            pass
     rows = rows[rows["problem"].astype(str) != NEW_JOINER].copy()
     from payroll.pay.early import without_paid_early
     rows, paid_early = without_paid_early(rows, table, info)

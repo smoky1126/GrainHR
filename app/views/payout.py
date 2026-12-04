@@ -365,13 +365,19 @@ def _pt_payout(info, readonly):
                         st.rerun()
                 if not stored:
                     st.warning(f"{label}未填交易編號。總表上的交易編號會是空白。")
-                data = summary_book(info, company, rows, stored)
-                st.download_button(
-                    f"下載{label}總表",
-                    data,
-                    file_name=summary_name(info, company),
-                    key=f"pt-down-{company}",
-                )
+                ready_key = f"pt-summary-{info['key']}-{company}-{stored}"
+                if st.button(f"準備{label}總表", key=f"pt-prep-{company}"):
+                    st.session_state[ready_key] = summary_book(info, company, rows, stored)
+                data = st.session_state.get(ready_key)
+                if data:
+                    st.download_button(
+                        f"下載{label}總表",
+                        data,
+                        file_name=summary_name(info, company),
+                        key=f"pt-down-{company}",
+                    )
+                else:
+                    st.caption(f"按「準備{label}總表」後才可以下載。")
                 from payroll.documents.autopay_csv import payments_from_part_time
                 from payroll.pay.early import early_employee_nos
                 offer_autopay(

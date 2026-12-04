@@ -98,6 +98,27 @@ def test_dropped_drive_mount_does_not_crash_startup():
         settings._loaded.update(path=None, stamp=None, data=None)
 
 
+def test_a_dropped_drive_is_a_banner_not_a_crash():
+    from app.drive_health import notice, probe, reset
+
+    def dropped():
+        raise OSError(107, "Transport endpoint is not connected")
+
+    if probe(dropped) is not False:
+        _fail("a dropped mount still counted as readable")
+    if probe(lambda: None) is not True:
+        _fail("a readable mount was reported down")
+    import app.drive_health as health
+    real = health.drive_ok
+    health.drive_ok = lambda: False
+    try:
+        if notice() != health.NOTE:
+            _fail(notice())
+    finally:
+        health.drive_ok = real
+        reset()
+
+
 def test_unknown_role_is_hr_and_viewer_is_not_a_role():
     if role_for("not-a-real-user") not in {"hr", "admin"}:
         _fail(role_for("not-a-real-user"))
@@ -107,5 +128,6 @@ if __name__ == "__main__":
     test_paths_keep_the_folder_boundary()
     test_hr_cannot_see_office_pay()
     test_dropped_drive_mount_does_not_crash_startup()
+    test_a_dropped_drive_is_a_banner_not_a_crash()
     test_unknown_role_is_hr_and_viewer_is_not_a_role()
     print("cloud ok")

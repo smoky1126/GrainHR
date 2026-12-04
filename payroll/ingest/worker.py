@@ -73,10 +73,55 @@ def _newest_roster_ns(month_key):
 
 
 def roster_waiting(month_key):
-    """A roster file has landed since the last finished rebuild of this month."""
+    """A roster file was newer than the last rebuild, the last time the worker looked.
+
+    A page reads this flag. It does not list the Drive folders itself.
+    """
     if not month_key:
         return False
-    return roster_is_newer(_newest_roster_ns(month_key), store.meta_get(f"roster_built:{month_key}"))
+    return store.meta_get(f"roster_wait:{month_key}") == "1"
+
+
+def _mark_roster_wait(month_key):
+    """Look at the roster files once, and record whether a newer one is waiting."""
+    with step("roster_waiting"):
+        waiting = roster_is_newer(_newest_roster_ns(month_key), store.meta_get(f"roster_built:{month_key}"))
+    store.meta_set(f"roster_wait:{month_key}", "1" if waiting else "0")
+    return waiting
+
+
+def _month_has_draft(month):
+    from payroll.core.labels import BOOKS
+    books = list(BOOKS) or ["bg", "md", "admin"]
+    return any(store.has_frame("draft", month, book) for book in books)
+
+
+def nudge(month=None):
+    """Ask the timer to refresh this month. Returns at once when a draft already exists.
+
+    The first build of a month still runs here, because the page would otherwise be empty.
+    """
+    if os.environ.get("PAYROLL_DEMO") == "1" or os.environ.get("GRAINHR_NO_INGEST") == "1":
+        return False
+    if not month:
+        return False
+    if _month_has_draft(month):
+        store.meta_set(f"nudge:{month}", _now())
+        return False
+    try:
+        run_attached(months=[month], excel=True)
+    except (RuntimeError, OSError, SystemExit, store.Busy):
+        return False
+    return True
+
+
+def _nudged_months():
+    found = []
+    for key in store.meta_keys("nudge:"):
+        month = key.split(":", 1)[1]
+        if month and month not in found:
+            found.append(month)
+    return found
 
 
 def _pid_alive(pid):
@@ -164,20 +209,8 @@ def _up_to_date(month):
 
 
 def ensure(month=None):
-    """One pass when the timer is quiet, or when a newer roster file is waiting.
-
-    The website timer keeps worker_at fresh, so a page does not wait. A PC
-    without the timer does the pass itself, then reads the database.
-    """
-    if os.environ.get("PAYROLL_DEMO") == "1" or os.environ.get("GRAINHR_NO_INGEST") == "1":
-        return
-    if _up_to_date(month):
-        return
-    months = [month] if month else None
-    try:
-        run_attached(months=months, excel=True)
-    except (RuntimeError, OSError, SystemExit, store.Busy):
-        return
+    """Record that this month should be refreshed. A page does not run the update itself."""
+    nudge(month)
 
 
 def run_attached(months=None, force=False, excel=True, timeout=STUCK_SECONDS):
@@ -236,9 +269,17 @@ def _run_body(months, books, force, excel):
         with step("inbox"):
             _file_inbox()
         chosen = list(months or active_months())
+        for extra in _nudged_months():
+            if extra not in chosen:
+                chosen.append(extra)
         for key in chosen:
-            if _one_month(key, books, force, excel):
+            if key not in (months or []):
+                _mark_roster_wait(key)
+            month_changed = bool(_one_month(key, books, force, excel))
+            if month_changed:
                 changed = True
+            _store_page_cache(key, month_changed)
+            store.meta_delete(f"nudge:{key}")
         if _staff_changed(chosen):
             changed = True
         if _rebuild_stale():
@@ -264,6 +305,44 @@ def _run_body(months, books, force, excel):
     elapsed = time.perf_counter() - started
     print(f"GRAINHR_INGEST {elapsed:.3f}s changed={int(changed)}", flush=True)
     return changed
+
+
+def _store_page_cache(key, refresh):
+    """Keep the holiday carry and the salary rows in the database, so a page only reads them."""
+    from payroll.core.config import parse_month
+    from payroll.core.labels import BOOKS
+
+    try:
+        info = parse_month(key)
+    except SystemExit:
+        return
+    if refresh or not store.has_frame("carry", key):
+        try:
+            from payroll.staff.carry import _build
+            balances, note = _build(info)
+            store.put_frame("carry", key, {"balances": balances, "note": note})
+        except (OSError, SystemExit, ValueError, Exception):
+            return
+    if refresh or not store.has_frame("sheet", key, "bg"):
+        try:
+            from payroll.pay.payroll import pay_sheet_rows
+            from payroll.staff.staff import ensure_pay_table, load_staff, pay_table_path
+            staff = load_staff()
+            for book in BOOKS:
+                if not pay_table_path(book).exists():
+                    continue
+                if not refresh and store.has_frame("sheet", key, book):
+                    continue
+                table = ensure_pay_table(staff, book=book)
+                path = pay_table_path(book)
+                try:
+                    stamp = str(path.stat().st_mtime_ns)
+                except OSError:
+                    stamp = ""
+                rows = pay_sheet_rows(staff, table, info)
+                store.put_frame("sheet", key, {"stamp": stamp, "rows": rows}, book)
+        except (OSError, SystemExit, ValueError, Exception):
+            return
 
 
 def _export_saved():
@@ -520,6 +599,7 @@ def _note_roster_built(info, found):
             newest = max(newest, int(stamp[0]))
     if newest:
         store.meta_set(f"roster_built:{info['key']}", str(newest))
+        store.meta_set(f"roster_wait:{info['key']}", "0")
 
 
 def _copy_rosters(info):

@@ -415,21 +415,21 @@ def home_panel():
             f"本月有 {len(waiting)} 人共 {count} 次打卡可疑（沒有打卡，或打卡時間不合理），要看 CCTV。"
             f"最舊的已經 {waiting[0][0]} 日。CCTV 錄影會被覆蓋，請盡快核對，填實際遲到或早走分鐘。"
         )
+        from payroll.ingest.store import cached_frame
         frames = {}
         for oldest, key, info, book, row, labels in waiting:
-            if key not in frames:
-                frames[key] = get_frame("days", key)
-            days = frames[key]
             name = _text(row.get("slip_name"))
             staff_id = _text(row.get("staff_id"))
             prefix = f"home-{key}-{book}-{staff_id}"
-            with st.expander(
-                f"{name} · {'、'.join(labels)} · {oldest} 日前",
-                key=f"{OPEN_PREFIX}{prefix}", on_change="rerun",
-            ):
-                roster_name = _text(row.get("roster_name"))
-                own = None
-                if days is not None and roster_name and "Name" in days.columns:
-                    own = days[days["Name"].astype(str) == roster_name]
-                if editor(book_info(info, book), row, prefix, False, own):
-                    st.rerun(scope="fragment")
+            st.markdown(f"**{name}** · {'、'.join(labels)} · {oldest} 日前")
+            if not st.toggle("核對", key=f"{OPEN_PREFIX}{prefix}"):
+                continue
+            if key not in frames:
+                frames[key] = cached_frame("days", key)
+            days = frames[key]
+            roster_name = _text(row.get("roster_name"))
+            own = None
+            if days is not None and roster_name and "Name" in getattr(days, "columns", []):
+                own = days[days["Name"].astype(str) == roster_name]
+            if editor(book_info(info, book), row, prefix, False, own):
+                st.rerun(scope="fragment")

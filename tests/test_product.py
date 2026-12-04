@@ -155,6 +155,8 @@ def test_settings_reload_when_the_file_changes():
     if is_private():
         _fail("expected a public example")
     company.write_text("private = true\n", encoding="utf-8")
+    from payroll.core import settings as company_settings
+    company_settings._stat_hold["at"] = 0
     if not is_private():
         _fail("a saved company.toml should be read without restarting")
 

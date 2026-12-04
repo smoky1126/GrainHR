@@ -50,6 +50,10 @@ def show_failure(error):
         write_log(f"{when} {who} {text}")
         st.error(text)
         return
+    if isinstance(error, OSError) and getattr(error, "errno", None) in {5, 107, 116}:
+        write_log(f"{when} {who} Google Drive 連不上\n{error}")
+        st.error("Google Drive 暫時連不上。這頁顯示上次的資料；要儲存的話，請等 Drive 恢復再按一次。")
+        return
     code = datetime.now().strftime("%m%d%H%M%S")
     detail = "".join(traceback.format_exception(type(error), error, error.__traceback__))
     write_log(f"{when} {who} {code}\n{detail}")

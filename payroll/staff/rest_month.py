@@ -15,8 +15,9 @@ _CACHE = {}
 
 def known_rest(info):
     """Employee number to how many 休假 days this month's roster already has."""
+    from payroll.ingest.store import revision
     key = str(info.get("key") or "")
-    stamp = _stamp(info)
+    stamp = ("db", revision(), key)
     hit = _CACHE.get(key)
     if hit and hit[0] == stamp:
         return hit[1]

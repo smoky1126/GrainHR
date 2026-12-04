@@ -82,21 +82,11 @@ def _wait_for_export():
         st.rerun(scope="app")
 
 
-@st.fragment(run_every=60)
 def _watch_daka():
-    """Reload when the background update has newer attendance."""
+    """Remember the latest attendance revision. The today panel refreshes on its own timer."""
     from payroll.ingest.store import revision
 
-    token = revision()
-    shown = st.session_state.get("ingest_rev")
-    if shown is None:
-        st.session_state["ingest_rev"] = token
-        return
-    from app.views.cctv import checking_now
-
-    if token != shown and not checking_now():
-        st.session_state["ingest_rev"] = token
-        st.rerun(scope="app")
+    st.session_state["ingest_rev"] = revision()
 
 
 def _board_stamp(day):
@@ -383,7 +373,7 @@ def _month_progress():
         )
 
 
-@st.fragment
+@st.fragment(run_every="60s")
 def render():
     from app.components.clock import live_clock
 

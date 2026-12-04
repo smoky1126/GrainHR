@@ -90,9 +90,9 @@ def step_daka(info, status, demo, readonly, staff=None):
 
 
 def _days_frame(info):
-    from payroll.ingest.store import get_frame
+    from payroll.ingest.store import cached_frame
 
-    stored = get_frame("days", info["key"])
+    stored = cached_frame("days", info["key"])
     if stored is not None:
         return stored
     path = info["system"] / "days.xlsx"
@@ -108,7 +108,13 @@ def _days_for(info, roster_name):
     frame = _days_frame(info)
     if frame is None or "Name" not in frame.columns:
         return None
-    return frame[frame["Name"].astype(str) == roster_name]
+    groups = frame.attrs.get("by_name")
+    if groups is None:
+        groups = {
+            name: rows for name, rows in frame.groupby(frame["Name"].astype(str), sort=False)
+        }
+        frame.attrs["by_name"] = groups
+    return groups.get(str(roster_name))
 
 
 def _month_starts(start, end):
@@ -169,8 +175,8 @@ def _load_month_days(info, view, demo):
     from payroll.core.excel_io import read_table
     from payroll.core.history import is_issued
 
-    from payroll.ingest.store import get_frame
-    stored_days = get_frame("days", view["key"])
+    from payroll.ingest.store import cached_frame
+    stored_days = cached_frame("days", view["key"])
     if stored_days is not None:
         return stored_days, None
     days_path = Path(view["system"]) / "days.xlsx"
@@ -382,7 +388,7 @@ def _daily_record(info, status, staff, readonly):
         return
     if whole and not dept_code and chosen == "全部":
         st.caption(f"整月全部員工，共 {len(shown)} 行。")
-    _day_table(_page_rows(_with_hours(shown), "attendance-page"))
+    _day_table(_with_hours(_page_rows(shown, "attendance-page")))
 
 
 def _pay_tables():
