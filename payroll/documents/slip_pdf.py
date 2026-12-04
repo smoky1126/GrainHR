@@ -137,11 +137,13 @@ def _minute_lines(row, info, late_pay):
 def _overtime_lines(row, full, month_days):
     """The overtime hours for the payment column, then the pay formula when overtime is paid.
     An approval without a saved 加班備註 was paid on the system's suggestion, so that is shown.
-    補鐘 lines belong to the deduction column."""
+    補鐘 lines belong to the deduction column. Office staff have no overtime."""
     from payroll.core.config import HOUR_STANDARD
     from payroll.core.money import overtime_pay
     from payroll.pay.payroll import review_hours
 
+    if _text(row, "book") == "admin":
+        return []
     note = _text(row, "ot_text") or _text(row, "ot_suggest")
     lines = [
         line for line in review_hours(note).splitlines()

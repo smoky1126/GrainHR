@@ -76,6 +76,14 @@ def test_overtime_spent_on_make_up_time_is_still_listed():
     if lines.splitlines() != ["OT (Hours): 4.5", "12/11 : 4.5", "($15,000/30/9.5*4.5)"]:
         raise SystemExit(lines)
 
+    office = pd.Series(_row("197-5", "Eve", True))
+    office["book"] = "admin"
+    office["ot_pay"] = 0.0
+    office["ot_suggest"] = "OT (Hours): 1\n27/11 : 0.5\n30/11 : 0.5"
+    shown = [item[0] for item in slip_content(office, {"year": 2026, "month": 11})["payments"]]
+    if any("加班" in label for label in shown):
+        raise SystemExit(shown)
+
 
 def main():
     test_early_paid_people_are_left_out_and_late_and_overtime_are_lines()
