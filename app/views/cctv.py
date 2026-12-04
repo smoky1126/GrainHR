@@ -9,7 +9,7 @@ INTRO = (
     "有些同事遲到或早走時故意不打卡，所以打卡時間不可信。請看 CCTV，填實際分鐘："
     "0 是準時，留空是還未看。分鐘會按月薪扣薪，並印在糧單上。"
     "CCTV 已經刪掉、無法判斷時，勾不確定：不扣薪、不印糧單，批准不再被擋住。要扣薪請自行填扣薪分鐘。"
-    "有加班時，早退可以勾補鐘：不扣薪、不印糧單。遲到不可以用加班補，沒有加班也不能補鐘。"
+    "有加班時，每一天的遲到和早退都可以勾補鐘：不扣薪、不印糧單。沒有加班就不能補鐘。"
     "照打卡只確認這一格：上班格用上班卡計遲到，下班格用下班卡計早退。"
 )
 OPEN_PREFIX = "cctv-open-"
@@ -175,7 +175,7 @@ def editor(booked, row, prefix, readonly, days=None, has_ot=False):
                 elif minutes == CCTV_UNSURE:
                     answer = "不確定，不印糧單"
                 elif minutes == CCTV_COVER:
-                    answer = "補鐘，不扣薪、不印糧單" if part == "下班" else "遲到不可補鐘，照打卡扣薪"
+                    answer = "補鐘，不扣薪、不印糧單"
                 elif minutes == 0:
                     answer = f"準時{part}"
                 else:
@@ -218,7 +218,7 @@ def editor(booked, row, prefix, readonly, days=None, has_ot=False):
 
             if standard:
                 st.caption(hint)
-                draw(standard, field == "cctv_early")
+                draw(standard, True)
             if added:
                 st.caption("上面的早退沒有勾補鐘。這裡只確認這一天的早退。")
                 draw(added, False)

@@ -28,12 +28,12 @@ def _punches(times):
 def test_cover_beyond_overtime_is_still_deducted():
     from payroll.pay.payroll import CCTV_COVER, cover_outcome, cover_sentence
     early = {"1/11": CCTV_COVER, "2/11": CCTV_COVER, "4/11": CCTV_COVER, "21/11": CCTV_COVER}
-    fitted = cover_outcome("1/11 29分鐘、2/11 58分鐘、4/11 59分鐘、21/11 56分鐘", early, 300)
+    fitted = cover_outcome("", "1/11 29分鐘、2/11 58分鐘、4/11 59分鐘、21/11 56分鐘", {}, early, 300)
     if fitted["short"] or fitted["used"] != 202 or fitted["remaining"] != 98:
         raise SystemExit(fitted)
     if "補完後加班剩" not in cover_sentence(fitted):
         raise SystemExit(cover_sentence(fitted))
-    over = cover_outcome("1/11 29分鐘、2/11 58分鐘、4/11 59分鐘、21/11 56分鐘", early, 150)
+    over = cover_outcome("", "1/11 29分鐘、2/11 58分鐘、4/11 59分鐘、21/11 56分鐘", {}, early, 150)
     gap = sum(minutes for _label, minutes, _side, _original in over["short"])
     if over["used"] != 150 or over["remaining"] or gap != 52:
         raise SystemExit(over)
@@ -41,38 +41,41 @@ def test_cover_beyond_overtime_is_still_deducted():
         raise SystemExit(cover_sentence(over))
 
 
-def test_overtime_covers_early_leave_only_and_a_short_remainder_is_waived():
+def test_overtime_covers_lateness_and_early_leave_and_a_short_remainder_is_waived():
     from payroll.documents.slip_pdf import slip_content
     from payroll.pay.payroll import CCTV_COVER, cover_items, cover_outcome
-    if cover_items("", {}) or cover_outcome("", {}, 120)["items"]:
-        raise SystemExit("late days must not be covered")
+    if cover_items("", "", {}, {}) or cover_outcome("", "", {}, {}, 120)["items"]:
+        raise SystemExit("nothing ticked means nothing covered")
     row = pd.Series({
         "book": "bg", "slip_name": "陳大文", "staff_id": "243-90", "basic_salary": 15000, "full_salary": 15000,
         "month_days": 30, "net": 15000, "mpf_employee": 0, "scheme": "none",
         "ot_pay": 0, "ot_text": "OT (Hours): 0.5\n20/11 : 0.5", "ot_hours_detected": 0.5,
         "early_text": "21/11 31分鐘", "cctv_early": "21/11:c",
-        "late_text": "9/11 40分鐘", "cctv_late": "9/11:c",
+        "late_text": "9/11 20分鐘", "cctv_late": "9/11:c",
     })
     content = slip_content(row, {"key": "2026-11", "year": 2026, "month": 11, "book": "bg"})
     if not any(label.startswith("Overtime") for label, _amount, _note in content["payments"]):
         raise SystemExit(content["payments"])
     joined = "\n".join(content["punch_marks"])
-    if "21/11 補鐘 30 分鐘" not in joined or "照扣" in joined or "9/11 補鐘" in joined:
+    if "9/11 補鐘 20 分鐘" not in joined or "21/11 補鐘 10 分鐘" not in joined or "照扣" not in joined:
         raise SystemExit(content["punch_marks"])
-    if cover_outcome("21/11 31分鐘", {"21/11": CCTV_COVER}, 30)["short"] != [("21/11", 1, "early", 31)]:
+    if cover_outcome("", "21/11 31分鐘", {}, {"21/11": CCTV_COVER}, 30)["short"] != [("21/11", 1, "early", 31)]:
         raise SystemExit("the 1 minute left is still reported, pay drops it under 10 minutes")
 
 
 def test_the_slip_lists_each_cover_day_under_the_overtime():
     from payroll.pay.payroll import CCTV_COVER, _cover_ot_text, cover_items, cover_slip_lines, slip_ot_lines
     items = cover_items(
+        "9/11 57分鐘",
         "1/11 29分鐘、4/11 59分鐘、21/11 56分鐘",
+        {"9/11": CCTV_COVER},
         {"1/11": CCTV_COVER, "4/11": CCTV_COVER, "21/11": CCTV_COVER},
     )
     lines = cover_slip_lines(items)
     if lines != [
         "1/11 早退 29 分鐘　補鐘",
         "4/11 早退 59 分鐘　補鐘",
+        "9/11 遲到 57 分鐘　補鐘",
         "21/11 早退 56 分鐘　補鐘",
     ]:
         raise SystemExit(lines)
@@ -236,13 +239,13 @@ def test_cctv_minutes_replace_the_punch_lateness():
     if marks != {"1/11": CCTV_COVER} or cctv_text(marks) != "1/11:c":
         raise SystemExit(marks)
     days, pending, worst = late_charges("1/11 89分鐘", "1/11 89分鐘", marks)
-    if days != [("1/11", 89)] or pending or worst != 89:
+    if days or pending or worst:
         raise SystemExit((days, pending, worst))
     days, pending, worst = late_charges("1/11 89分鐘、3/11 20分鐘", "", {"1/11": CCTV_COVER})
-    if days != [("1/11", 89), ("3/11", 20)] or pending or worst != 89:
+    if days != [("3/11", 20)] or pending or worst != 20:
         raise SystemExit((days, pending, worst))
     days, pending, _worst = late_charges("", "4/11 上班缺卡", {"4/11": CCTV_COVER})
-    if days or pending != ["4/11"]:
+    if days or pending:
         raise SystemExit((days, pending))
 
 
@@ -349,7 +352,7 @@ def test_a_blank_cctv_save_is_refused_and_an_open_card_pauses_the_reload():
 def main():
     test_a_blank_cctv_save_is_refused_and_an_open_card_pauses_the_reload()
     test_the_slip_lists_each_cover_day_under_the_overtime()
-    test_overtime_covers_early_leave_only_and_a_short_remainder_is_waived()
+    test_overtime_covers_lateness_and_early_leave_and_a_short_remainder_is_waived()
     test_three_punches_are_listed_and_a_passed_day_says_forgot_on_the_slip()
     test_cover_beyond_overtime_is_still_deducted()
     test_an_unticked_early_leave_on_a_cctv_day_gets_its_own_row()

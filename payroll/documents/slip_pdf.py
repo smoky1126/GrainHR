@@ -199,7 +199,9 @@ def _cover_outcome(row):
         return None
     hours = _num(row, "ot_hours_paid") if _text(row, "ot_hours_paid") else _num(row, "ot_hours_detected")
     outcome = cover_outcome(
-        _text(row, "early_text"), parse_cctv(_text(row, "cctv_early")), int(round(hours * 60)),
+        _text(row, "late_text"), _text(row, "early_text"),
+        parse_cctv(_text(row, "cctv_late")), parse_cctv(_text(row, "cctv_early")),
+        int(round(hours * 60)),
     )
     return outcome if outcome["items"] else None
 

@@ -49,7 +49,7 @@ def test_early_paid_people_are_left_out_and_late_and_overtime_are_lines():
         raise SystemExit("an empty payroll should not write a slip")
 
 
-def test_overtime_spent_on_cover_is_shown_and_only_early_leave_is_made_up():
+def test_overtime_spent_on_late_and_early_cover_is_shown():
     import payroll.documents.slip_pdf as slip_pdf
     from payroll.documents.slip_pdf import slip_content
 
@@ -75,10 +75,11 @@ def test_overtime_spent_on_cover_is_shown_and_only_early_leave_is_made_up():
         raise SystemExit(content["payments"])
     marks = content["punch_marks"]
     block = [
-        "Total 補鐘 (hrs): 0.5",
-        "2/11 補鐘 30 分鐘（下班 17:30，更表 18:00）",
+        "Total 補鐘 (hrs): 1.5",
+        "1/11 補鐘 89 分鐘（上班 10:29，更表 09:00）",
+        "2/11 補鐘 1 分鐘（下班 17:30，更表 18:00）；加班不夠，29 分鐘照扣",
     ]
-    if marks[-2:] != block or any("1/11 補鐘" in mark or "2/11 早退" in mark for mark in marks):
+    if marks[-3:] != block or any("2/11 早退" in mark or "1/11 遲到" in mark for mark in marks):
         raise SystemExit(marks)
 
     unused = row.copy()
@@ -137,7 +138,7 @@ def test_slips_are_numbered_without_gaps_and_zipped_one_per_person():
 
 def main():
     test_early_paid_people_are_left_out_and_late_and_overtime_are_lines()
-    test_overtime_spent_on_cover_is_shown_and_only_early_leave_is_made_up()
+    test_overtime_spent_on_late_and_early_cover_is_shown()
     test_slips_are_numbered_without_gaps_and_zipped_one_per_person()
     print("month slips ok")
     return 0

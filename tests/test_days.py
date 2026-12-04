@@ -93,13 +93,13 @@ def test_clock_review_flags_a_missed_clock_in_and_overtime_cover():
     if missed["forgot"] != [("28/11", 312)] or missed["compare"]:
         raise SystemExit(missed)
     compared = clock_review("1/11 883分鐘", "16/11 169分鐘", 883, 169, 9)
-    if compared["need_mins"] != 169 or compared["need_span"] != "2小時49分鐘（169分鐘）":
+    if compared["need_mins"] != 1052 or compared["need_span"] != "17小時32分鐘（1052分鐘）":
         raise SystemExit(compared)
-    if not compared["compare"].startswith("早退 ") or "遲到" in compared["compare"]:
+    if not compared["compare"].startswith("遲到及早退 "):
         raise SystemExit(compared)
     if compared["ot_span"] != "9小時0分鐘（540分鐘）":
         raise SystemExit(compared)
-    if "加班可以補完" not in compared["compare"]:
+    if "尚欠 8小時32分鐘（512分鐘）" not in compared["compare"]:
         raise SystemExit(compared)
     short = clock_review("", "16/11 169分鐘", 0, 169, 2)
     if "尚欠 0小時49分鐘（49分鐘）" not in short["compare"]:

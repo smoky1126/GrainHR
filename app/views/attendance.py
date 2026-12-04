@@ -620,7 +620,7 @@ def _late_report(info, staff):
             ),
             "加班時數": st.column_config.NumberColumn(
                 "加班時數", width="small", format="%.1f",
-                help="零售同事本月的加班。早退可以用這些時間補鐘，遲到不可以。",
+                help="零售同事本月的加班。遲到和早退可以用這些時間補鐘。",
             ),
             "勤工獎": st.column_config.TextColumn(
                 "勤工獎", width="small",
@@ -643,7 +643,7 @@ def _late_report(info, staff):
     st.caption(f"{_text(person['name'])} 的遲到日期。一句太長會換到下一行；打滿 4 次時，四個時間在下一行。")
     _show_late_notes(person["dates"])
     if _text(person.get("group")) == "bg_retail" and _text(person.get("ot_dates")):
-        st.caption("這位零售同事本月有加班。早退可以用這些時間補鐘，遲到不可以。")
+        st.caption("這位零售同事本月有加班。遲到和早退可以用這些時間補鐘。")
         _show_late_notes(person["ot_dates"])
 
 
