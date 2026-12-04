@@ -425,6 +425,11 @@ def _renew_dialog(row, info=None):
 
 @st.dialog("調整薪金")
 def _salary_dialog(row, info):
+    from payroll.staff.staff import paid_numbers
+    if row["pay_basis"] != "時薪" and _text(row["employee_no"]) not in paid_numbers():
+        st.info("這位同事還未加入薪金表。請到薪金表的「新同事」設定基本薪金、計薪方式、糧單和更表姓名。")
+        st.page_link("screens/salary.py", label="前往薪金表", icon=":material/arrow_forward:")
+        return
     label = "新時薪" if row["pay_basis"] == "時薪" else "新月薪"
     try:
         current = float(row.get("salary") or 0)
