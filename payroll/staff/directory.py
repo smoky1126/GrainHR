@@ -181,14 +181,20 @@ def staff_group(department, employment, position, sheet=""):
     return ""
 
 
-def service_until(join_value, leave_value, year, month):
-    """Years, months, and days from the join date to this month, or to the leave date."""
+def service_until(join_value, leave_value, year, month, today=None):
+    """Years, months, and days from the join date to the end of this month, or to the leave date.
+
+    The current month counts to today.
+    """
     joined = _as_date(join_value)
     if joined is None:
         return "", None
     left = _as_date(leave_value)
     month_end = calendar.monthrange(int(year), int(month))[1]
     end = date(int(year), int(month), month_end)
+    today = today or date.today()
+    if (today.year, today.month) == (int(year), int(month)):
+        end = today
     if left is not None and left < end:
         end = left
     if end < joined:

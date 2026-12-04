@@ -248,7 +248,26 @@ def test_rest_counts_only_days_the_roster_already_has():
         raise SystemExit(f"partial roster rest {counted}")
 
 
+def test_service_counts_to_today_in_the_current_month():
+    from datetime import date
+
+    from payroll.staff.directory import service_until
+
+    today = date(2026, 12, 4)
+    checks = [
+        (("2026-12-01", None, 2026, 12), "0年0個月3日"),
+        (("2023-09-04", None, 2026, 12), "3年3個月0日"),
+        (("2023-09-04", None, 2026, 11), "3年2個月26日"),
+        (("2023-09-04", "2026-12-02", 2026, 12), "3年2個月28日"),
+    ]
+    for args, wanted in checks:
+        found = service_until(*args, today=today)[1]
+        if found != wanted:
+            raise SystemExit(f"service {args}: {found}, wanted {wanted}")
+
+
 if __name__ == "__main__":
+    test_service_counts_to_today_in_the_current_month()
     test_directory_lists_leavers_and_joins_pay()
     test_leave_carries_from_the_last_salary_through_later_months()
     test_rest_counts_only_days_the_roster_already_has()
