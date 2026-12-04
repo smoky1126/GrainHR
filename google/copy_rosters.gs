@@ -136,7 +136,11 @@ function asXlsx(file, downloadName) {
   if (response.getResponseCode() !== 200) {
     throw new Error("Excel 匯出失敗（" + response.getResponseCode() + "）");
   }
-  return response.getBlob().setName(downloadName);
+  var blob = response.getBlob();
+  if (blob.getBytes().length === 0) {
+    throw new Error("Excel 匯出是空檔，下次再試");
+  }
+  return blob.setName(downloadName);
 }
 
 // Returns false when the copy already holds the same bytes, so GrainHR does not

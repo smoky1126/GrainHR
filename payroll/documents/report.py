@@ -85,10 +85,14 @@ def write_report(info, ready=None):
 
     book = Workbook()
     _start(book.active, info, [name for name in ("bg", "md", "admin") if name in drafts])
+    from payroll.pay.payroll import utilities_charged
+    columns = COLUMNS if utilities_charged(info) else tuple(
+        item for item in COLUMNS if item[0] not in {"water", "electricity"}
+    )
     for key in ("bg", "md", "admin"):
         if key not in drafts:
             continue
-        _people(book.create_sheet(BOOKS[key]), drafts[key])
+        _people(book.create_sheet(BOOKS[key]), drafts[key], columns)
     others = []
     for frame in drafts.values():
         if "show_not_on_slip" not in frame.columns:
@@ -148,18 +152,18 @@ def _start(sheet, info, books):
     _protect(sheet)
 
 
-def _people(sheet, draft):
+def _people(sheet, draft, columns=COLUMNS):
     paid = draft[draft["pay_this"].astype(bool)] if "pay_this" in draft.columns else draft
     if "staff_id" in paid.columns:
         paid = paid.sort_values("staff_id", kind="stable")
-    for col, (_key, heading) in enumerate(COLUMNS, start=1):
+    for col, (_key, heading) in enumerate(columns, start=1):
         cell = sheet.cell(1, col, heading)
         cell.font = HEADER
         cell.fill = BLUE
         cell.protection = LOCKED
     totals = {heading: 0.0 for heading in MONEY}
     for row_index, (_, source) in enumerate(paid.iterrows(), start=2):
-        for col, (key, heading) in enumerate(COLUMNS, start=1):
+        for col, (key, heading) in enumerate(columns, start=1):
             raw = source.get(key) if hasattr(source, "get") else source[key] if key in source else None
             if key == "ot_text" and not _text(raw):
                 raw = source.get("ot_suggest") if hasattr(source, "get") else None
@@ -174,7 +178,7 @@ def _people(sheet, draft):
                 cell.alignment = Alignment(wrap_text=True)
     total_row = len(paid) + 2
     sheet.cell(total_row, 2, "合計").font = HEADER
-    for col, (_key, heading) in enumerate(COLUMNS, start=1):
+    for col, (_key, heading) in enumerate(columns, start=1):
         cell = sheet.cell(total_row, col)
         cell.fill = BLUE
         cell.protection = LOCKED
@@ -185,9 +189,9 @@ def _people(sheet, draft):
             cell.value = "合計"
             cell.font = HEADER
     widths = {"糧單編號": 14, "姓名": 28, "加班備註": 36, "問題": 36, "批准": 10}
-    for col, (_key, heading) in enumerate(COLUMNS, start=1):
+    for col, (_key, heading) in enumerate(columns, start=1):
         sheet.column_dimensions[get_column_letter(col)].width = widths.get(heading, 14)
-    last_col = get_column_letter(len(COLUMNS))
+    last_col = get_column_letter(len(columns))
     last_data = max(1, total_row - 1)
     sheet.auto_filter.ref = f"A1:{last_col}{last_data}"
     sheet.freeze_panes = "C2"

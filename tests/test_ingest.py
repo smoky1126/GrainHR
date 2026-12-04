@@ -320,12 +320,81 @@ def test_stored_carry_matches_a_live_build():
         worker._store_page_cache("2026-06", True)
     finally:
         carry._build = real
+    store.bump()
     stored = store.cached_frame("carry", "2026-06")
     again = carry._cached(info)
-    if stored != {"balances": {"T001": {"rest": 1}}, "note": "由2026年5月出糧結餘計起。"}:
+    if (stored["balances"], stored["note"]) != ({"T001": {"rest": 1}}, "由2026年5月出糧結餘計起。"):
         _fail(stored)
     if again != ({"T001": {"rest": 1}}, "由2026年5月出糧結餘計起。"):
         _fail(again)
+
+
+def test_stored_carry_is_rebuilt_when_a_balance_file_changes():
+    from payroll.ingest import worker
+    from payroll.staff import carry
+
+    built = []
+    real = carry._build
+    carry._build = lambda _info: built.append(1) or ({}, "note")
+    try:
+        worker._store_page_cache("2026-05", True)
+        if worker._store_page_cache("2026-05", False) or len(built) != 1:
+            _fail(f"an unchanged month was rebuilt {len(built)}")
+        folder = HOME / "data" / "balances"
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / "2026_04_close.xlsx").write_bytes(b"x")
+        if not worker._store_page_cache("2026-05", False) or len(built) != 2:
+            _fail("a new balance file did not rebuild the stored carry")
+    finally:
+        carry._build = real
+        shutil.rmtree(HOME / "data" / "balances", ignore_errors=True)
+
+
+def test_an_empty_roster_export_is_not_read():
+    from payroll.attendance.rosters import _has_month_sheet, locate_roster
+
+    root = HOME / "roster-empty"
+    (root / "S1_Bread").mkdir(parents=True, exist_ok=True)
+    empty = root / "S1_Bread" / "S1_Bread_roaster_2026_Dec.xlsx"
+    empty.write_bytes(b"")
+    if locate_roster("S1_Bread", "S1_Bread_roaster_2026_Dec", [root]) is not None:
+        _fail("a 0-byte roster was picked")
+    broken = root / "S1_Bread" / "S1_Bread_roaster_2026_Nov.xlsx"
+    broken.write_bytes(b"not a workbook")
+    if _has_month_sheet(broken, "11月"):
+        _fail("a broken roster has no month sheet")
+
+
+def test_one_failing_month_does_not_stop_the_others():
+    import zipfile
+
+    from payroll.ingest import worker
+
+    ran = []
+
+    def one_month(key, *_args):
+        ran.append(key)
+        if key == "2026-12":
+            raise zipfile.BadZipFile("File is not a zip file")
+        return False
+
+    names = ("_one_month", "_refresh_drive", "_file_inbox", "_store_page_cache",
+             "_staff_changed", "_rebuild_stale", "_export_saved")
+    for flag in store.meta_keys("nudge:"):
+        store.meta_delete(flag)
+    saved = {name: getattr(worker, name) for name in names}
+    worker._one_month = one_month
+    for name in names[1:]:
+        setattr(worker, name, lambda *_args, **_kwargs: False)
+    try:
+        worker._run_body(["2026-12", "2026-11"], None, False, False)
+    finally:
+        for name, value in saved.items():
+            setattr(worker, name, value)
+    error = store.meta_get("last_error")
+    if ran != ["2026-12", "2026-11"] or "2026-12：File is not a zip file" not in error:
+        _fail((ran, error))
+    store.meta_set("last_error", "")
 
 
 if __name__ == "__main__":
@@ -341,4 +410,7 @@ if __name__ == "__main__":
     test_nudge_does_not_wait_when_a_draft_exists()
     test_cached_frame_is_the_same_object_until_the_revision_changes()
     test_stored_carry_matches_a_live_build()
+    test_stored_carry_is_rebuilt_when_a_balance_file_changes()
+    test_an_empty_roster_export_is_not_read()
+    test_one_failing_month_does_not_stop_the_others()
     print("ingest ok")

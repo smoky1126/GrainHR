@@ -1,6 +1,7 @@
 """Copy the month's shop rosters from the Excel folder the Apps Script fills."""
 
 import re
+import zipfile
 from pathlib import Path
 
 from openpyxl import load_workbook
@@ -15,7 +16,10 @@ class RosterProblem(Exception):
 
 
 def _has_month_sheet(path, sheet_name):
-    book = load_workbook(path, read_only=True)
+    try:
+        book = load_workbook(path, read_only=True)
+    except (OSError, KeyError, ValueError, zipfile.BadZipFile):
+        return False
     try:
         return any(name.strip() == sheet_name for name in book.sheetnames)
     finally:
@@ -39,6 +43,14 @@ def roster_copy_dirs():
     return []
 
 
+def _empty(path):
+    """A Google export that failed half way leaves a 0-byte Excel. Treat it as missing."""
+    try:
+        return path.stat().st_size == 0
+    except OSError:
+        return True
+
+
 def _matches(shop_dir, file_name):
     folder = Path(shop_dir)
     if not folder.exists() or not folder.is_dir():
@@ -46,7 +58,7 @@ def _matches(shop_dir, file_name):
     want = _compact(file_name)
     found = []
     for path in folder.glob("*.xlsx"):
-        if path.name.startswith("~$"):
+        if path.name.startswith("~$") or _empty(path):
             continue
         stem = path.stem
         if stem == file_name or stem.startswith(file_name + " "):

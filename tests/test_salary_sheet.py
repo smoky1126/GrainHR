@@ -148,7 +148,19 @@ def test_a_variant_character_still_links_roster_daka_and_pay():
         raise SystemExit("the saved pay table was changed")
 
 
+def test_water_and_electricity_stop_after_october_2026():
+    from payroll.pay.payroll import utilities_charged
+
+    if not utilities_charged({"year": 2026, "month": 10}) or not utilities_charged({"year": 2025, "month": 12}):
+        raise SystemExit("an issued month lost its water and electricity")
+    if utilities_charged({"year": 2026, "month": 11}) or utilities_charged({"year": 2027, "month": 1}):
+        raise SystemExit("water and electricity are still taken off pay")
+    if not utilities_charged(None):
+        raise SystemExit("a row without a month should keep the stored charge")
+
+
 def main():
+    test_water_and_electricity_stop_after_october_2026()
     test_a_variant_character_still_links_roster_daka_and_pay()
     test_mainland_or_local_follows_the_staff_file()
     test_salary_sheet_takes_the_name_and_scheme_from_the_staff_file()

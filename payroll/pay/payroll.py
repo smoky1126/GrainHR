@@ -762,6 +762,16 @@ def _override(value):
     return float(value)
 
 
+UTILITIES_UNTIL = (2026, 10)
+
+
+def utilities_charged(info):
+    """Water and electricity come off pay up to October 2026. After that staff pay the bills themselves."""
+    if not info or not info.get("year") or not info.get("month"):
+        return True
+    return (int(info["year"]), int(info["month"])) <= UTILITIES_UNTIL
+
+
 def chosen_charge(override, standing):
     """A typed water or electricity amount replaces the standing charge, including 0."""
     picked = _override(override)
@@ -1169,6 +1179,18 @@ def _shown_allowances(person):
     return amount, 0
 
 
+def pay_sheet_stamp(book):
+    """Changes when the pay table file or the staff database is saved."""
+    from payroll.staff.staff import pay_table_path
+    from payroll.staff.store import revision
+
+    try:
+        saved = pay_table_path(book).stat().st_mtime_ns
+    except OSError:
+        saved = 0
+    return f"{saved}:{revision()}"
+
+
 def pay_sheet_rows(staff, pay_table, info=None):
     employed = employed_in(staff, info) if info is not None else staff["active"]
     by_number = _index_staff(staff, employed)
@@ -1395,8 +1417,9 @@ def price_person(
     if minute_amount:
         unpaid = round_money(unpaid + minute_amount)
     mainland = scheme == "rent"
-    electricity = 0 if left or not mainland else chosen_charge(adj.get("electricity_override"), person.get("electricity"))
-    water = 0 if left or not mainland else chosen_charge(adj.get("water_override"), person.get("water"))
+    utilities = mainland and not left and utilities_charged(info)
+    electricity = chosen_charge(adj.get("electricity_override"), person.get("electricity")) if utilities else 0
+    water = chosen_charge(adj.get("water_override"), person.get("water")) if utilities else 0
     if left or not mainland:
         rent = 0
     else:

@@ -1,7 +1,7 @@
 """Import changed Drive files and rebuild attendance off the page.
 
-A timer runs this every minute. A page runs it only when that timer is not
-already keeping the database fresh.
+A timer runs this every minute. A page only asks for a month. It runs the
+update itself only for a month that has never been built.
 """
 
 import os
@@ -18,26 +18,12 @@ def _now():
     return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
 
-def _recent(text, seconds):
-    if not text:
-        return False
-    try:
-        when = datetime.strptime(text, "%Y-%m-%d %H:%M:%S")
-    except ValueError:
-        return False
-    return (datetime.now() - when).total_seconds() < seconds
-
-
 def active_months(today=None):
     """The open month and the one before it. Older months update when opened."""
     today = today or date.today()
     first = date(today.year, today.month, 1)
     previous = first - timedelta(days=1)
     return [f"{today.year}-{today.month:02d}", f"{previous.year}-{previous.month:02d}"]
-
-
-def _covered(month):
-    return _recent(store.meta_get(f"checked:{month}"), 180)
 
 
 # A Drive read that is still holding the update after this long is stuck.
@@ -201,13 +187,6 @@ def _age_seconds(text):
     return (datetime.now() - when).total_seconds()
 
 
-def _up_to_date(month):
-    if month and roster_waiting(month):
-        return False
-    fresh = _recent(store.meta_get("worker_at"), 180)
-    return fresh and (not month or _covered(month))
-
-
 def ensure(month=None):
     """Record that this month should be refreshed. A page does not run the update itself."""
     nudge(month)
@@ -272,14 +251,26 @@ def _run_body(months, books, force, excel):
         for extra in _nudged_months():
             if extra not in chosen:
                 chosen.append(extra)
+        failed = []
+        cached = False
         for key in chosen:
-            if key not in (months or []):
-                _mark_roster_wait(key)
-            month_changed = bool(_one_month(key, books, force, excel))
+            try:
+                if key not in (months or []):
+                    _mark_roster_wait(key)
+                month_changed = bool(_one_month(key, books, force, excel))
+            except Exception as error:
+                failed.append(f"{key}：{error or type(error).__name__}")
+                print(f"GRAINHR_INGEST month {key} failed {error}", flush=True)
+                traceback.print_exc()
+                month_changed = False
             if month_changed:
                 changed = True
-            _store_page_cache(key, month_changed)
+            if _store_page_cache(key, month_changed):
+                cached = True
             store.meta_delete(f"nudge:{key}")
+        if failed:
+            earlier = (store.meta_get("last_error") or "").strip()
+            store.meta_set("last_error", "；".join(([earlier] if earlier else []) + failed))
         if _staff_changed(chosen):
             changed = True
         if _rebuild_stale():
@@ -301,6 +292,7 @@ def _run_body(months, books, force, excel):
         store.meta_set("ingest_pid", "")
     if changed:
         store.meta_set("updated_at", finished)
+    if changed or cached:
         store.bump()
     elapsed = time.perf_counter() - started
     print(f"GRAINHR_INGEST {elapsed:.3f}s changed={int(changed)}", flush=True)
@@ -308,41 +300,58 @@ def _run_body(months, books, force, excel):
 
 
 def _store_page_cache(key, refresh):
-    """Keep the holiday carry and the salary rows in the database, so a page only reads them."""
+    """Keep the holiday carry and the salary rows in the database, so a page only reads them.
+
+    Returns True when a stored table was replaced. A failure leaves the page to build it live.
+    """
     from payroll.core.config import parse_month
-    from payroll.core.labels import BOOKS
 
     try:
         info = parse_month(key)
     except SystemExit:
-        return
-    if refresh or not store.has_frame("carry", key):
+        return False
+    wrote = False
+    for name, keep in (("carry", _store_carry), ("sheet", _store_sheets)):
         try:
-            from payroll.staff.carry import _build
-            balances, note = _build(info)
-            store.put_frame("carry", key, {"balances": balances, "note": note})
-        except (OSError, SystemExit, ValueError, Exception):
-            return
-    if refresh or not store.has_frame("sheet", key, "bg"):
-        try:
-            from payroll.pay.payroll import pay_sheet_rows
-            from payroll.staff.staff import ensure_pay_table, load_staff, pay_table_path
+            wrote = keep(info, refresh) or wrote
+        except (Exception, SystemExit) as error:
+            print(f"GRAINHR_INGEST {name} {key} not stored: {error}", flush=True)
+    return wrote
+
+
+def _store_carry(info, refresh):
+    from payroll.staff.carry import _build, _stamp
+    from payroll.staff.store import revision
+
+    stamp = repr((_stamp(info), revision()))
+    stored = store.get_frame("carry", info["key"])
+    if not refresh and isinstance(stored, dict) and stored.get("stamp") == stamp:
+        return False
+    balances, note = _build(info)
+    store.put_frame("carry", info["key"], {"balances": balances, "note": note, "stamp": stamp})
+    return True
+
+
+def _store_sheets(info, refresh):
+    from payroll.core.labels import BOOKS
+    from payroll.pay.payroll import pay_sheet_rows, pay_sheet_stamp
+    from payroll.staff.staff import ensure_pay_table, load_staff, pay_table_path
+
+    wrote = False
+    staff = None
+    for book in BOOKS:
+        if not pay_table_path(book).exists():
+            continue
+        stamp = pay_sheet_stamp(book)
+        stored = store.get_frame("sheet", info["key"], book)
+        if not refresh and isinstance(stored, dict) and stored.get("stamp") == stamp:
+            continue
+        if staff is None:
             staff = load_staff()
-            for book in BOOKS:
-                if not pay_table_path(book).exists():
-                    continue
-                if not refresh and store.has_frame("sheet", key, book):
-                    continue
-                table = ensure_pay_table(staff, book=book)
-                path = pay_table_path(book)
-                try:
-                    stamp = str(path.stat().st_mtime_ns)
-                except OSError:
-                    stamp = ""
-                rows = pay_sheet_rows(staff, table, info)
-                store.put_frame("sheet", key, {"stamp": stamp, "rows": rows}, book)
-        except (OSError, SystemExit, ValueError, Exception):
-            return
+        rows = pay_sheet_rows(staff, ensure_pay_table(staff, book=book), info)
+        store.put_frame("sheet", info["key"], {"stamp": stamp, "rows": rows}, book)
+        wrote = True
+    return wrote
 
 
 def _export_saved():

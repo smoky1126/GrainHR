@@ -176,13 +176,9 @@ def salary_views(shown):
 def _book_rows(info, staff, book, label):
     from payroll.core.timing import step
     from payroll.ingest.store import get_frame, put_frame
-    from payroll.staff.staff import pay_table_path
+    from payroll.pay.payroll import pay_sheet_stamp
     table = ensure_pay_table(book=book)
-    path = pay_table_path(book)
-    try:
-        stamp = str(path.stat().st_mtime_ns)
-    except OSError:
-        stamp = ""
+    stamp = pay_sheet_stamp(book)
     stored = get_frame("sheet", info["key"], book)
     if isinstance(stored, dict) and stored.get("stamp") == stamp and stored.get("rows") is not None:
         rows = stored["rows"]
@@ -237,7 +233,11 @@ def _salary_editor(info, readonly):
     rows["allowance_section"] = rows["allowance_section"].map(lambda value: _one_of(value, SECTION, {"", "店舖", "寫字樓"}))
     numbers = {"basic_salary", "rent_amount", "water", "electricity", "rest_days_month", "transport_amount", "health_amount"}
     headings = {**PAY_HEADINGS, "book_label": "糧單"}
+    from payroll.pay.payroll import utilities_charged
+    utilities = utilities_charged(info)
     order = _MAINLAND_COLUMNS if mainland else _LOCAL_COLUMNS
+    if not utilities:
+        order = [key for key in order if key not in {"water", "electricity"}]
     config = {}
     for key in order:
         label = headings[key]
@@ -274,7 +274,7 @@ def _salary_editor(info, readonly):
             )
     st.caption(
         "員工編號、姓名、基本薪金，以及本地或內地勞工，跟員工總表。要改請到員工總表（調整薪金）。"
-        + ("租金、水費和電費請填實額。" if mainland else "")
+        + (("租金、水費和電費請填實額。" if utilities else "租金請填實額。水費和電費由員工自己交，不在糧單扣。") if mainland else "")
         + "交通津貼和健康津貼填每月實額。"
     )
     view_key = "-".join(books) + ("-mainland" if mainland else "")

@@ -567,7 +567,8 @@ def _adjustment(info, row, person, readonly):
         st.caption("年假結餘紀錄：" + "；".join(balances))
     st.caption("這裡填要發放的未用年假日數。糧單會加上全月薪金 × 12 ÷ 365 × 日數。改完按「儲存調整」才會重新計算。")
     with st.form(f"early-adj-form-{prefix}", border=False):
-        values = _adjustment_inputs(row, person, readonly, prefix)
+        from payroll.pay.payroll import utilities_charged
+        values = _adjustment_inputs(row, person, readonly, prefix, utilities_charged(info))
         saved = st.form_submit_button("儲存調整", disabled=readonly)
     if readonly or not saved:
         return
@@ -593,7 +594,7 @@ def _adjustment(info, row, person, readonly):
     st.rerun()
 
 
-def _adjustment_inputs(row, person, readonly, prefix):
+def _adjustment_inputs(row, person, readonly, prefix, utilities=True):
     unpaid = st.number_input(
         "無薪假（日）", value=_amount(row.get("unpaid_days")), step=0.5, disabled=readonly,
         help="只有真正沒有出糧的缺勤才填。未用年假不要填在這裡。", key=f"early-unpaid-{prefix}",
@@ -639,7 +640,7 @@ def _adjustment_inputs(row, person, readonly, prefix):
         if deduct_mins:
             from payroll.core.money import minute_deduction
             st.caption(f"{int(deduct_mins)} 分鐘扣 {hk(minute_deduction(row.get('full_salary'), row.get('month_days'), deduct_mins))}。")
-    mainland = _text(row.get("scheme")).lower() == "rent"
+    mainland = _text(row.get("scheme")).lower() == "rent" and utilities
     water_value = 0.0
     power_value = 0.0
     if mainland:
