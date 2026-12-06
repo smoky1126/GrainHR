@@ -1,6 +1,6 @@
 import streamlit as st
 
-from app.components.cards import mark_step as _mark, page_header, section
+from app.components.cards import mark_step as _mark, page_header
 from app.context import _context, _month_label, _text
 from app.state import default_scheme, new_joiners, step_status, unlinked_roster_names
 from app.views.salary_editor import _pt_editor, _salary_editor

@@ -7,7 +7,6 @@ from app.components.format import hk
 from app.context import _blocked, _context, _month_label
 from app.state import step_status
 from payroll.core.config import book_info, made_slips
-from payroll.core.labels import BOOKS, show
 
 _mark = mark_step
 

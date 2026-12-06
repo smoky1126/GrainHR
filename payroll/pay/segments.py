@@ -4,7 +4,6 @@ from datetime import date, timedelta
 
 import pandas as pd
 
-from payroll.core.coerce import as_date as _as_date
 from payroll.core.coerce import as_float as _num
 from payroll.core.coerce import as_text as _text
 from payroll.core.coerce import is_blank as _is_blank

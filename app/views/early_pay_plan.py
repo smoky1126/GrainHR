@@ -10,7 +10,7 @@ from app.views.early_pay_slips import (
     _full_row, _leaver_row, _offer_slip, _saved_text, confirm_early,
 )
 from payroll.core.coerce import as_text as _text
-from payroll.pay.early import early_hold, quote_early
+from payroll.pay.early import quote_early
 
 
 def _transfer_reference(info, draft, person, record, readonly, paid_row=None):
