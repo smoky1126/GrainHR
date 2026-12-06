@@ -50,7 +50,7 @@ def test_early_paid_people_are_left_out_and_late_and_overtime_are_lines():
 
 
 def test_overtime_spent_on_late_and_early_cover_is_shown():
-    import payroll.documents.slip_pdf as slip_pdf
+    import payroll.documents.slip_model as slip_model
     from payroll.documents.slip_pdf import slip_content
 
     row = pd.Series(_row("243-3", "Cat", True))
@@ -64,12 +64,12 @@ def test_overtime_spent_on_late_and_early_cover_is_shown():
     row["early_text"] = "2/11 30分鐘"
     row["cctv_early"] = "2/11:c"
     clocks = {"1/11": ("10:29", "18:00", "09:00-18:00"), "2/11": ("09:00", "17:30", "09:00-18:00")}
-    real = slip_pdf._day_clocks
-    slip_pdf._day_clocks = lambda _info, name: clocks if name == "Cat" else {}
+    real = slip_model._day_clocks
+    slip_model._day_clocks = lambda _info, name: clocks if name == "Cat" else {}
     try:
         content = slip_content(row, {"year": 2026, "month": 11})
     finally:
-        slip_pdf._day_clocks = real
+        slip_model._day_clocks = real
     overtime = [item for item in content["payments"] if "加班" in item[0]]
     if not overtime or not overtime[0][2].startswith("OT (Hours): 1.5 – 1.5 = 0"):
         raise SystemExit(content["payments"])
