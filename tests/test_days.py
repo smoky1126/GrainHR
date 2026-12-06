@@ -308,20 +308,23 @@ def test_a_missing_morning_clock_in_is_not_the_afternoon_return():
 
 def test_lunch_pair_is_not_clock_out():
     from payroll.attendance.daka import load_daka
+    from payroll.core.settings import shops
 
+    codes = [code for _label, code in shops() if code]
+    first, second = codes[0], codes[1]
     folder = Path(__file__).resolve().parents[1] / "_tmp" / "daka_punches"
     folder.mkdir(parents=True, exist_ok=True)
     path = folder / "daka.csv"
     path.write_text(
         "姓名,日期,上班,上班位置,下班,下班位置,上班,上班位置,下班,下班位置\n"
-        "Ada,2026/10/18,12:32,11 TW -2,16:00,11 TW -2,16:30,11 TW -2,21:47,2 JD -1\n",
+        f"Ada,2026/10/18,12:32,11 {first} -2,16:00,11 {first} -2,16:30,11 {first} -2,21:47,2 {second} -1\n",
         encoding="utf-8-sig",
     )
     punches = load_daka(path)
     row = punches[("Ada", "2026-10-18")]
     if row["in"] != "12:32" or row["out"] != "21:47":
         raise SystemExit(f"lunch pair was used as the clock times: {row}")
-    if row["in_code"] != "TW" or row["out_code"] != "JD":
+    if row["in_code"] != first or row["out_code"] != second:
         raise SystemExit(f"both places should be kept: {row}")
     if row["out"] == "16:00":
         raise SystemExit("lunch clock-out was treated as leaving")
