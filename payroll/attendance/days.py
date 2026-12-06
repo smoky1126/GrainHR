@@ -76,7 +76,7 @@ def _date(value):
 
 
 def _day_label(iso):
-    year, month, day = iso.split("-")
+    _year, month, day = iso.split("-")
     return f"{int(day)}/{int(month)}"
 
 

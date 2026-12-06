@@ -264,7 +264,7 @@ def parse_slip_group(tables):
     # MPF amounts usually sit in the next cell, not inside the label.
     if scheme == "mpf":
         for label, holder in (("僱員供款", "ee"), ("僱主供款", "er")):
-            label_item, value_item = _near_label(items, lambda text, label=label: label in text, lambda text: bool(_money_values(text)))
+            _label_item, value_item = _near_label(items, lambda text, label=label: label in text, lambda text: bool(_money_values(text)))
             if value_item:
                 amount = abs(_money_values(value_item["text"])[-1])
                 if holder == "ee":
@@ -351,14 +351,14 @@ def parse_slip_group(tables):
             if number is not None:
                 al_lines.append({"label": item["text"], "days": number, "anchor": _anchor(value) if value else None, "label_anchor": _anchor(item)})
 
-    opening_label, opening_value, opening_rest = days_for(lambda text: "上月剩餘例假" in text)
-    ent_label, ent_value, rest_entitlement = days_for(lambda text: "本月例假" in text)
+    _opening_label, opening_value, opening_rest = days_for(lambda text: "上月剩餘例假" in text)
+    _ent_label, ent_value, rest_entitlement = days_for(lambda text: "本月例假" in text)
     taken_label, taken_value, taken_rest = days_for(lambda text: "已放" in text)
-    unused_label, unused_value, unused_rest = days_for(lambda text: "未使用例假" in text)
-    sh_label, sh_value, statutory = days_for(lambda text: "法定" in text)
+    _unused_label, unused_value, unused_rest = days_for(lambda text: "未使用例假" in text)
+    _sh_label, sh_value, statutory = days_for(lambda text: "法定" in text)
     sick_label, sick_value, sick = days_for(lambda text: "病假" in text)
     _, al_taken_value, al_taken = days_for(lambda text: text.startswith("Annual Leave") or text.startswith("年假"))
-    bdl_label, bdl_value, birthday = days_for(lambda text: "生日" in text or text.startswith("BDL") or text.startswith("BL"))
+    _bdl_label, bdl_value, birthday = days_for(lambda text: "生日" in text or text.startswith("BDL") or text.startswith("BL"))
 
     taken_dates = ""
     if taken_label:
