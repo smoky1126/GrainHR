@@ -102,7 +102,6 @@ _facts_cache = {"key": None, "frame": None}
 
 
 def pd_read_facts(info):
-    import pandas as pd
     path = info["system"] / "daily_facts.xlsx"
     try:
         stat = path.stat()
@@ -199,8 +198,6 @@ def allowed_books(books, role=None):
 
 
 def run_slips(info, draft=None, books=None):
-    from app.lock import ensure_owner
-    ensure_owner(info)
     from payroll.core.config import book_info
     caller = info.get("book", "bg")
     first = None

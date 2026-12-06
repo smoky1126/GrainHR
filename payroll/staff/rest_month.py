@@ -4,8 +4,6 @@ A day that is still blank is not counted. One rest day on 1 December is 1,
 even when the rest of the month is not planned yet.
 """
 
-from pathlib import Path
-
 import pandas as pd
 
 from payroll.staff.staff import _as_date, _text

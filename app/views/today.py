@@ -260,7 +260,7 @@ def _greeting():
     from datetime import datetime
     from zoneinfo import ZoneInfo
 
-    from app.lock import _user
+    from app.auth import active_user
     from payroll.core.settings import display_name, timezone_name
 
     try:
@@ -268,7 +268,7 @@ def _greeting():
     except Exception:
         hour = datetime.now().hour
     hello = "早晨" if hour < 12 else "午安" if hour < 18 else "晚安"
-    return f"{hello}，{display_name(_user())}"
+    return f"{hello}，{display_name(active_user())}"
 
 
 def _relative(when):

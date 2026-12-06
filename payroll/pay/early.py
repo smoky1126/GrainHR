@@ -662,11 +662,9 @@ def issue_early(info, employee_no, pay_date, book=None, kind=None, last_day=None
     last_day can be today or later. Shifts up to that day that have not been
     punched yet are counted from the roster.
     """
-    from app.lock import ensure_owner
     from payroll.core.history import is_issued
     from payroll.pay.review import log_changes
 
-    ensure_owner(info)
     if is_issued(info["key"]):
         raise SystemExit("這個月已經出糧，不能再提前發薪。")
     if pay_date is None:

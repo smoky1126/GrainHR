@@ -2,7 +2,6 @@ from html import escape
 
 import streamlit as st
 
-from app.components.format import hk
 from payroll.core.money import LATE_GRACE_MINUTES
 
 def _chip_html(text, tone):

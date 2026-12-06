@@ -86,9 +86,9 @@ def _save(action):
 
 
 def _role():
-    from app.lock import _user
+    from app.auth import active_user
     from payroll.core.settings import role_for
-    return role_for(_user())
+    return role_for(active_user())
 
 
 def _see_private():

@@ -46,6 +46,11 @@ def current_user():
     return os.environ.get("USERNAME") or os.environ.get("USER") or "user"
 
 
+def active_user():
+    """Signed-in identity, falling back to the OS user name on a PC."""
+    return current_user() or os.environ.get("USERNAME") or os.environ.get("USER") or "user"
+
+
 def allow_sign_in():
     """Draw the gate. Return True when this person may use the app."""
     from app.access_token import access_required

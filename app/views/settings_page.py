@@ -2,16 +2,16 @@
 
 import streamlit as st
 
+from app.auth import active_user
 from app.components.cards import page_header
 from app.components.theme import inject, show_logo
-from app.lock import _user
 from payroll.core.settings import app_version, daka, display_name, is_private, role_for
 
 
 def page_settings():
     inject()
     show_logo()
-    who = _user()
+    who = active_user()
     roles = {"admin": "管理員", "hr": "HR 同事"}
     page_header("設定", f"GrainHR v{app_version()}", purpose="這台電腦正在用的設定。")
     st.markdown(f"**{display_name(who)}** · {roles.get(role_for(who), 'HR 同事')}")

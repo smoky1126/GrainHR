@@ -7,7 +7,7 @@ from datetime import date, datetime
 
 import pandas as pd
 
-from payroll.core.config import ROSTER_COPY_DIR, ROSTER_SHEET_DIR, ROSTER_SOURCES, parse_month
+from payroll.core.config import ROSTER_SHEET_DIR, ROSTER_SOURCES, parse_month
 from payroll.core.settings import locations as location_rows
 from payroll.core.settings import punch_places
 from payroll.attendance.days import SHIFT, classify, merge_days, shop_code

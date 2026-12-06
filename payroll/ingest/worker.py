@@ -689,7 +689,6 @@ def _import_leave(info, force):
 def _rebuild_attendance(info, books, excel, only_names=None):
     from payroll.attendance.attendance import run_attendance
     from payroll.core.excel_io import read_excel
-    from payroll.pay.payroll import build_draft
     from payroll.pay.run import _ready
 
     check_path = info["system"] / f"{info['sheet']}考勤核對表.xlsx"
@@ -856,7 +855,7 @@ def after_edit(info, books=None, edits=None):
     chosen = list(books or [info.get("book") or "bg"])
     try:
         with store.exclusive(block=False):
-            from payroll.core.config import book_info, parse_month
+            from payroll.core.config import parse_month
             base = parse_month(info["key"])
             repriced = _reprice_books(base, chosen, edits)
             if not repriced:

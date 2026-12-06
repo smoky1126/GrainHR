@@ -6,7 +6,6 @@ still stops the day before the old end.
 """
 
 from datetime import date, timedelta
-from pathlib import Path
 
 import pandas as pd
 

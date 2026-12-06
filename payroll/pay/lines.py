@@ -1,6 +1,5 @@
 """Adjustment lines live in the local database. Excel on the drive is a copy the worker writes."""
 
-import time
 from pathlib import Path
 
 import pandas as pd

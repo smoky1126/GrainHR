@@ -11,8 +11,6 @@ STATUS = {
 
 
 def chart(spec):
-    import altair as alt
-
     return spec.configure(background="transparent").configure_axis(
         grid=False, labelColor="#6B6B6B", titleColor="#3A3A3A", labelFont="Noto Sans TC",
     ).configure_legend(labelColor="#3A3A3A", title=None).configure_view(strokeWidth=0)

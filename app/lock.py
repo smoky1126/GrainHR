@@ -1,10 +1,6 @@
 """Several people can edit one month. Old lock files are only cleared on logout."""
 
-import os
-from datetime import datetime, timedelta
-
-IDLE = timedelta(minutes=20)
-_REFRESH = timedelta(minutes=10)
+from datetime import datetime
 
 
 def _path(info):
@@ -12,8 +8,8 @@ def _path(info):
 
 
 def _user():
-    from app.auth import current_user
-    return current_user() or os.environ.get("USERNAME") or os.environ.get("USER") or "user"
+    from app.auth import active_user
+    return active_user()
 
 
 def read_lock(info):
@@ -32,37 +28,6 @@ def read_lock(info):
         except ValueError:
             when = None
     return owner, when
-
-
-def _fresh(when):
-    return when is not None and datetime.now() - when < IDLE
-
-
-def _write(path, user):
-    """Create the lock only if it is absent, so two people cannot both take it."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    text = f"{user}\n{datetime.now().isoformat(timespec='minutes')}\n"
-    try:
-        fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-    except FileExistsError:
-        return False
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            handle.write(text)
-    except OSError:
-        path.unlink(missing_ok=True)
-        return False
-    return True
-
-
-def _replace(path, user):
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temp = path.with_name(".使用中.tmp")
-    temp.write_text(
-        f"{user}\n{datetime.now().isoformat(timespec='minutes')}\n",
-        encoding="utf-8",
-    )
-    os.replace(temp, path)
 
 
 def claim(info, take_over=False):

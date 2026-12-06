@@ -8,8 +8,6 @@ comes from the Staff Holiday Record in the accounting folder.
 import calendar
 from datetime import date, timedelta
 
-import pandas as pd
-
 from payroll.core.labels import BOOKS
 from payroll.core.settings import groups as group_rows
 from payroll.staff.leave_record import annual_leave_taken

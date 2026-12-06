@@ -1,36 +1,17 @@
 import csv
-import html
 import os
 from pathlib import Path
 
 import pandas as pd
 import streamlit as st
 
-from app.components.cards import callout, kpi, page_header, section
-from app.components.chips import chip, chips, legend, stepper
-from app.components.format import hk
-from app.components.tables import style_days as _day_style
+from app.components.chips import chip, stepper
 from app.components.theme import inject, show_logo
-from app.lock import claim
-from app.state import (
-    default_scheme, format_pay_date, new_joiners, parse_pay_date, problem_people,
-    roster_report, step_status, unlinked_roster_names,
-)
+from app.state import step_status
 from payroll.core.config import book_info, parse_month
-from payroll.core.holidays import holiday_count, holiday_known
-from payroll.core.labels import (
-    BOOKS, MANUAL_PAY, NEW_JOINER, PAY_HEADINGS, SCHEME, SCHEME_STORED, SECTION, YES, chinese_note, show,
-)
-from payroll.core.money import bonus_rule_text
-from payroll.pay.part_time import (
-    PT_BOOKS, build_pt, pt_reference, save_pt_lines, set_pt_reference, summary_book, summary_name,
-)
-from payroll.pay.payroll import owner_rows, pay_sheet_rows
-from payroll.pay.review import apply_pay, apply_pay_date, approve_all, save_one
-from payroll.staff.staff import (
-    add_new_joiner, ensure_pay_table, load_staff, pay_table_path, read_refs, set_batch, set_refs,
-    suggested_batch,
-)
+from payroll.core.labels import BOOKS, YES, show
+from payroll.pay.payroll import owner_rows
+from payroll.staff.staff import ensure_pay_table, load_staff, pay_table_path
 
 
 DEMO = os.environ.get("PAYROLL_DEMO") == "1"
@@ -333,10 +314,10 @@ def _context(steps=False, edit=False, payroll=True, build=True):
             unsafe_allow_html=True,
         )
     info = parse_month(_month_key(steps))
-    from app.lock import _user
+    from app.auth import active_user
     from payroll.core.history import is_issued
     from payroll.core.settings import role_for
-    who = _user()
+    who = active_user()
     role = role_for(who)
     issued = is_issued(info["key"])
     can_edit = not issued

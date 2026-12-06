@@ -9,7 +9,7 @@ import pandas as pd
 
 from payroll.core.config import home, opening_balance_path, parse_month, book_info
 from payroll.attendance.daka import load_daka
-from payroll.core.holidays import holiday_count, holiday_known
+from payroll.core.holidays import holiday_count
 from payroll.attendance.days import empty_summary, merge_days, problem_lines
 from payroll.core.labels import (
     DUPLICATE, LEFT, MANUAL_PAY, NEW_JOINER, NOT_IN_STAFF, NO_ROSTER_NAME, NOT_LINKED, PART_TIME,
@@ -1994,7 +1994,7 @@ def _build_draft(info, facts, book, only_names=None):
     duplicate_ids = set(staff.loc[employed, "employee_no"].value_counts().loc[lambda counts: counts > 1].index)
     days = info["days"]
     from payroll.core.settings import no_monthly_pay
-    from payroll.pay.early import EARLY_NOTE, early_keys, include_in_month_pay
+    from payroll.pay.early import early_keys
     outside_monthly = no_monthly_pay()
     early_ids, early_numbers = early_keys(info)
     rows = []

@@ -4,7 +4,6 @@ import json
 import os
 import time
 from datetime import datetime, timedelta
-from pathlib import Path
 
 WINDOW = timedelta(minutes=3)
 KEEP = timedelta(days=1)

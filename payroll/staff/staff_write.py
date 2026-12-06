@@ -264,10 +264,8 @@ def dated_salary_changes():
 
 
 def set_monthly_salary(book, employee_no, amount, info=None, effective=None):
-    from app.lock import ensure_owner
     from payroll.core.access import ensure_office_pay
     ensure_office_pay(book)
-    ensure_owner(info)
     path = pay_table_path(book)
     if not path.exists():
         raise SystemExit("這個人不在薪金表。")
@@ -292,8 +290,6 @@ def set_monthly_salary(book, employee_no, amount, info=None, effective=None):
 
 
 def set_hourly_rate(info, employee_no, rate):
-    from app.lock import ensure_owner
-    ensure_owner(info)
     from payroll.pay.part_time import load_pt, save_pt_lines
     try:
         rate = float(rate)
