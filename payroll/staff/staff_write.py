@@ -3,14 +3,15 @@
 Excel is only produced when someone exports. Pay tables stay in Excel for now.
 """
 
-import os
 from datetime import datetime
 
 import pandas as pd
 
-from payroll.core.config import home
+from payroll.core.coerce import as_date as _as_date
+from payroll.core.coerce import as_text as _text
+from payroll.core.config import home, pay_table_path
 from payroll.core.excel_io import save_excel
-from payroll.staff.staff import _as_date, _text, clear_staff_cache, load_staff, pay_table_path
+from payroll.staff.staff import clear_staff_cache, load_staff
 
 _SECRET = {"身份證號碼", "銀行賬號"}
 _DATE_FIELDS = {"入職日期", "到職日期", "離職日期", "出生日期", "合約完結日期"}
@@ -198,8 +199,8 @@ def salary_history_path():
 
 
 def _actor():
-    from app.auth import current_user
-    return current_user() or os.environ.get("USERNAME") or os.environ.get("USER") or ""
+    from payroll.core.settings import actor
+    return actor()
 
 
 def _salary_log(employee_no, old, new, kind, user=None, effective=None):

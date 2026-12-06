@@ -46,13 +46,14 @@ def visible_audit(frame, role, office_ids):
 
 def office_numbers():
     """Employee numbers on the office pay table."""
+    from payroll.core.coerce import as_text
+    from payroll.core.config import pay_table_path
     from payroll.core.excel_io import read_table
-    from payroll.staff.staff import _text, pay_table_path
 
     table = read_table(pay_table_path(OFFICE))
     if table is None or "employee_no" not in getattr(table, "columns", []):
         return set()
-    return {_text(value) for value in table["employee_no"]} - {""}
+    return {as_text(value) for value in table["employee_no"]} - {""}
 
 
 def is_office(row, numbers=None):

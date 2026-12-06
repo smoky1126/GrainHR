@@ -8,6 +8,7 @@ import streamlit as st
 from app.components.chips import chip, stepper
 from app.components.theme import inject, show_logo
 from app.state import step_status
+from payroll.core.coerce import as_text as _text
 from payroll.core.config import book_info, parse_month
 from payroll.core.labels import BOOKS, YES, show
 from payroll.pay.payroll import owner_rows
@@ -15,26 +16,6 @@ from payroll.staff.staff import ensure_pay_table, load_staff, pay_table_path
 
 
 DEMO = os.environ.get("PAYROLL_DEMO") == "1"
-
-def _text(value):
-    if value is None:
-        return ""
-    try:
-        if pd.isna(value):
-            return ""
-    except TypeError:
-        pass
-    text = str(value).strip()
-    return "" if text.lower() == "nan" else text
-
-def _number(value):
-    text = _text(value)
-    if not text:
-        return 0.0
-    try:
-        return float(text)
-    except ValueError:
-        return 0.0
 
 def _month_label(key):
     year, month = key.split("-")

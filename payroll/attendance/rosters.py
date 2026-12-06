@@ -6,7 +6,7 @@ from pathlib import Path
 
 from openpyxl import load_workbook
 
-from payroll.core.config import ROSTER_COPY_DIR, ROSTER_SOURCES
+from payroll.core.config import roster_copy_dir, roster_sources
 
 
 class RosterProblem(Exception):
@@ -38,8 +38,9 @@ def roster_copy_dirs():
     found = [Path(path) for path in paths_for("roster_copies")]
     if found:
         return found
-    if ROSTER_COPY_DIR:
-        return [Path(ROSTER_COPY_DIR)]
+    copy_dir = roster_copy_dir()
+    if copy_dir:
+        return [Path(copy_dir)]
     return []
 
 
@@ -129,7 +130,7 @@ def copy_rosters(info, source=None, destination=None):
     roots = _search_roots(source)
     destination = Path(destination) if destination else info["rosters"]
     if not any(root.exists() for root in roots):
-        shown = roots[0] if roots else ROSTER_COPY_DIR
+        shown = roots[0] if roots else roster_copy_dir()
         raise SystemExit(
             f"找不到更表副本：{shown}。請先在 script.google.com 貼上 google/copy_rosters.gs，"
             "按執行並允許一次，然後等待 Drive 同步。"
@@ -146,7 +147,7 @@ def copy_rosters(info, source=None, destination=None):
     year, token = info["year"], info["month_token"]
     problems = []
     planned = []
-    for folder, pattern, shop in ROSTER_SOURCES:
+    for folder, pattern, shop in roster_sources():
         file_name = pattern.format(year=year, mon=token)
         chosen = locate_roster(shop, file_name, roots)
         if chosen is None:
@@ -183,11 +184,11 @@ def roster_status(info, source=None):
         break
     rows = []
     if not any(root.exists() for root in roots):
-        for folder, pattern, shop in ROSTER_SOURCES:
+        for folder, pattern, shop in roster_sources():
             rows.append({"店鋪": shop, "狀態": "缺少", "檔案": "未有副本資料夾"})
         return copied, rows
     year, token = info["year"], info["month_token"]
-    for folder, pattern, shop in ROSTER_SOURCES:
+    for folder, pattern, shop in roster_sources():
         file_name = pattern.format(year=year, mon=token)
         chosen = locate_roster(shop, file_name, roots)
         if chosen is None:

@@ -5,8 +5,10 @@ import os
 import shutil
 from pathlib import Path
 
+from payroll.core.settings import books as configured_books
 from payroll.core.settings import daka as daka_settings
-from payroll.core.settings import path_for, roster_sources
+from payroll.core.settings import path_for
+from payroll.core.settings import roster_sources as configured_roster_sources
 
 CODE_ROOT = Path(__file__).resolve().parents[2]
 ROOT = CODE_ROOT
@@ -21,6 +23,17 @@ def home():
     if not path.is_absolute():
         path = (CODE_ROOT / path).resolve()
     return path
+
+
+def pay_table_path(book="bg"):
+    suffix = "" if book == "bg" else f"_{book}"
+    return home() / "data" / f"pay_table{suffix}.xlsx"
+
+
+def book_keys():
+    """Payroll book keys configured in company.toml."""
+    keys = tuple(configured_books())
+    return keys or ("bg", "md", "admin")
 
 
 def scratch_dir(name):
@@ -47,18 +60,51 @@ ATTENDANCE_BONUS = 1000
 
 REFERENCE_CHECK = ROOT / "Oct_2026" / "10月考勤核對表.xlsx"
 REFERENCE_SLIPS = ROOT / "Oct_2026" / "#243_0_production_retail.docx"
-STAFF_RECORD_DIR = path_for("staff_record") or (ROOT / "fixtures_private")
-_DAKA = daka_settings()
-DAKA_SERVER = _DAKA.get("server") or ""
-DAKA_REMOTE = _DAKA.get("remote") or ""
-ROSTER_SHEET_DIR = path_for("roster_sheets") or (ROOT / "fixtures_private")
-ROSTER_COPY_DIR = path_for("roster_copies") or (ROOT / "fixtures_private")
+
+
+def staff_record_dir():
+    return path_for("staff_record") or (ROOT / "fixtures_private")
+
+
+def daka_server():
+    return daka_settings().get("server") or ""
+
+
+def daka_remote():
+    return daka_settings().get("remote") or ""
+
+
+def roster_sheet_dir():
+    return path_for("roster_sheets") or (ROOT / "fixtures_private")
+
+
+def roster_copy_dir():
+    return path_for("roster_copies") or (ROOT / "fixtures_private")
+
+
+def roster_sources():
+    return configured_roster_sources()
+
+
+_DYNAMIC_SETTINGS = {
+    "STAFF_RECORD_DIR": staff_record_dir,
+    "DAKA_SERVER": daka_server,
+    "DAKA_REMOTE": daka_remote,
+    "ROSTER_SHEET_DIR": roster_sheet_dir,
+    "ROSTER_COPY_DIR": roster_copy_dir,
+    "ROSTER_SOURCES": roster_sources,
+}
+
+
+def __getattr__(name):
+    """Resolve legacy uppercase setting names live so company.toml hot-reload works."""
+    getter = _DYNAMIC_SETTINGS.get(name)
+    if getter is not None:
+        return getter()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 MONTH_TOKEN = ["", "Jan", "Feb", "Mar", "Apr", "May", "Jun",
                "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
-
-# {year} and {mon} are filled in for the payroll month. Mon is Oct, Nov, Sep.
-ROSTER_SOURCES = roster_sources()
 
 
 def parse_month(key):

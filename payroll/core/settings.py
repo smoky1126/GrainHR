@@ -421,15 +421,24 @@ def role_for(username):
     return "hr" if load().get("private") else "admin"
 
 
+_actor_provider = None
+
+
+def set_actor_provider(provider):
+    """Register how the web layer supplies the signed-in identity."""
+    global _actor_provider
+    _actor_provider = provider
+
+
 def actor():
-    """The website email, otherwise the Windows user name."""
-    try:
-        from app.auth import current_user
-        who = current_user()
-        if who:
-            return who
-    except Exception:
-        pass
+    """The website email (when registered by app/), otherwise the OS user name."""
+    if _actor_provider is not None:
+        try:
+            who = _actor_provider()
+            if who:
+                return who
+        except Exception:
+            pass
     return os.environ.get("USERNAME") or os.environ.get("USER") or "user"
 
 

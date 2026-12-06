@@ -1,7 +1,7 @@
 import pandas as pd
 import streamlit as st
 
-from app.components.cards import empty_state, kpi, page_header, section
+from app.components.cards import empty_state, kpi, mark_step, page_header
 from app.components.chips import chips
 from app.components.format import hk
 from app.context import _blocked, _context, _month_label
@@ -9,8 +9,7 @@ from app.state import step_status
 from payroll.core.config import book_info, made_slips
 from payroll.core.labels import BOOKS, show
 
-def _mark(title, state, detail):
-    section(title, state, detail)
+_mark = mark_step
 
 def _next_page(status, waiting):
     if status["daka"] != "done":

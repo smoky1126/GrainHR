@@ -2,17 +2,17 @@ import html
 
 import streamlit as st
 
-from app.components.cards import callout
+from app.components.cards import callout, mark_step as _mark
 from app.components.chips import chips
 from app.components.format import hk
 from app.components.tables import style_days as _day_style
 from app.context import (
-    DEMO, _absence_pending, _cctv_pending, _number, _office_late_pending, _ot_pending, _patch,
+    DEMO, _absence_pending, _cctv_pending, _office_late_pending, _ot_pending, _patch,
     _pull_daka, _remember, _text,
 )
 from app.state import problem_people
 from app.views.attendance import _days_for
-from app.views.overview import _mark
+from payroll.core.coerce import as_float as _number
 from payroll.core.config import book_info, parse_month
 from payroll.core.holidays import holiday_count, holiday_known
 from payroll.core.labels import BOOKS, chinese_note

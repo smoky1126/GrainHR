@@ -7,7 +7,7 @@ from datetime import date, datetime
 
 import pandas as pd
 
-from payroll.core.config import ROSTER_SHEET_DIR, ROSTER_SOURCES, parse_month
+from payroll.core.config import parse_month, roster_sheet_dir, roster_sources
 from payroll.core.settings import locations as location_rows
 from payroll.core.settings import punch_places
 from payroll.attendance.days import SHIFT, classify, merge_days, shop_code
@@ -70,9 +70,9 @@ def _one_file(folder, file_name):
 def google_sheets_present(day):
     """The live rosters are Google Sheet shortcuts. The app cannot read those cells."""
     info = parse_month(f"{day.year}-{day.month:02d}")
-    root = ROSTER_SHEET_DIR
+    root = roster_sheet_dir()
     found = 0
-    for folder, pattern, _shop in ROSTER_SOURCES:
+    for folder, pattern, _shop in roster_sources():
         file_name = pattern.format(year=info["year"], mon=info["month_token"])
         shortcut = root / folder / f"{file_name}.gsheet"
         if shortcut.exists():
@@ -88,7 +88,7 @@ def roster_files(day):
     info = parse_month(f"{day.year}-{day.month:02d}")
     roots = roster_copy_dirs()
     found, missing = [], []
-    for _folder, pattern, shop in ROSTER_SOURCES:
+    for _folder, pattern, shop in roster_sources():
         file_name = pattern.format(year=info["year"], mon=info["month_token"])
         extras = [info["rosters"] / shop]
         archive = archived_roster(info["year"], info["month"], shop)

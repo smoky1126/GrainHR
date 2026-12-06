@@ -136,3 +136,32 @@ def _logout_link(label):
         release_all()
         leave()
         st.html(f'<meta http-equiv="refresh" content="0;url={url}">')
+
+
+def register_runtime():
+    """Connect the web identity and Streamlit cache into payroll.core without upward imports."""
+    from payroll.core.settings import set_actor_provider
+    from payroll.core.shared_cache import set_cache_backend
+
+    set_actor_provider(current_user)
+    set_cache_backend(_streamlit_cache)
+
+
+def _streamlit_cache(fn, ttl):
+    """Streamlit's cache is shared by every session. Skip it outside a page run."""
+    try:
+        from streamlit.runtime.scriptrunner_utils.script_run_context import get_script_run_ctx
+    except Exception:
+        try:
+            from streamlit.runtime.scriptrunner import get_script_run_ctx
+        except Exception:
+            return None
+    try:
+        if get_script_run_ctx(suppress_warning=True) is None:
+            return None
+    except Exception:
+        return None
+    return st.cache_data(ttl=ttl, show_spinner=False, max_entries=48)(fn)
+
+
+register_runtime()

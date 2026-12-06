@@ -8,12 +8,11 @@ from io import BytesIO
 import pandas as pd
 import streamlit as st
 
-from app.components.cards import kpi, page_header
+from app.components.cards import kpi, mark_step as _mark, page_header
 from app.components.chips import chips, legend
 from app.components.tables import style_days as _day_style
 from app.context import DEMO, _context, _daka_chip, _month_label, _text, refresh_rosters
 from app.state import roster_report, step_status
-from app.views.overview import _mark
 from payroll.attendance.lateness import (
     add_punch_counts, department_choices, late_summary, link_groups, rows_in_department, shops_by_name,
 )

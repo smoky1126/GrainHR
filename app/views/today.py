@@ -8,7 +8,7 @@ import streamlit as st
 
 from app.components.tables import style_days
 from app.components.theme import inject, show_logo
-from payroll.core.config import ROSTER_SOURCES
+from payroll.core.config import roster_sources
 from payroll.daka.daka_inbox import read_status
 from payroll.attendance.today import (
     expected, for_board, google_sheets_present, load_day, location_for, missed, roster_files,
@@ -315,7 +315,7 @@ def _freshness(updated, exported):
     from datetime import datetime
     from pathlib import Path
 
-    from payroll.core.config import ROSTER_COPY_DIR
+    from payroll.core.config import roster_copy_dir
     from payroll.staff.store import last_updated
 
     def _parsed(text):
@@ -329,7 +329,7 @@ def _freshness(updated, exported):
 
     items = [("DAKA", _parsed(updated))]
     newest = None
-    folder = ROSTER_COPY_DIR
+    folder = roster_copy_dir()
     if folder and Path(folder).exists():
         newest = _newest_roster(Path(folder))
     items.append(("更表", newest))
@@ -446,7 +446,7 @@ def render():
             )
         st.caption(f"加班 {overtime} 人。準時 {on_time} 人，遲到 {late} 人，缺勤 {absent} 人。")
     _show_bucket(selected)
-    none_found = len(missing) == len(ROSTER_SOURCES)
+    none_found = len(missing) == len(roster_sources())
     if none_found and google_sheets_present(picked):
         st.info(
             f"{picked.month}月的更表在 Google 試算表裡。程式只能讀 Excel 副本，所以還不能判斷誰缺勤。"

@@ -84,7 +84,7 @@ def _offer_slip(info, person, row, pay_date, readonly, key, issue=None):
 def _early_autopay(person, row, salary_ref, allowance_ref, key):
     """The same Hang Seng file, for this one resignation payment."""
     import pandas as pd
-    from app.views.payout import offer_autopay
+    from app.components.autopay import offer_autopay
     from payroll.documents.autopay_csv import payments_from_draft
     frame = pd.DataFrame([{
         "employee_no": person.get("employee_no"),

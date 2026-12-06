@@ -5,21 +5,10 @@ from datetime import date, datetime
 
 import pandas as pd
 
+from payroll.core.coerce import as_text as _text
 from payroll.core.settings import shop_label
 
 _MONTHS = ["", "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
-
-
-def _text(value):
-    if value is None:
-        return ""
-    try:
-        if pd.isna(value):
-            return ""
-    except TypeError:
-        pass
-    text = str(value).strip()
-    return "" if text.lower() == "nan" else text
 
 
 def month_choices(today=None):
@@ -151,12 +140,12 @@ def _month_progress(info):
 
 def _roster_gap(info, missing_files):
     """Shop code plus the file name, for the checklist line."""
-    from payroll.core.config import ROSTER_SOURCES
+    from payroll.core.config import roster_sources
 
     labels = []
     for file_name in missing_files:
         shop = ""
-        for _folder, pattern, code in ROSTER_SOURCES:
+        for _folder, pattern, code in roster_sources():
             expected = pattern.format(year=info["year"], mon=info["month_token"])
             if expected == file_name:
                 shop = code

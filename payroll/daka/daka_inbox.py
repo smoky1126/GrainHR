@@ -12,7 +12,7 @@ import subprocess
 from datetime import datetime, timedelta
 from pathlib import Path
 
-from payroll.core.config import DAKA_REMOTE, DAKA_SERVER, home, parse_month
+from payroll.core.config import daka_remote, daka_server, home, parse_month
 
 OFFLINE = "這部電腦連不上 DAKA 伺服器（需要 Tailscale），打卡資料由其他電腦更新。"
 _PAID = (
@@ -348,9 +348,10 @@ def export_now(run=None):
     A PC off Tailscale gets OFFLINE after the connect timeout and keeps the shared-drive copy.
     """
     start = run or (lambda args: _default_run(args, timeout=300))
+    server_host = daka_server()
     try:
         done = start([
-            "ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", DAKA_SERVER,
+            "ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", server_host,
             "systemctl --user start daka-robot.service",
         ])
     except (OSError, subprocess.SubprocessError):
@@ -369,13 +370,15 @@ def pull_from_server(run=None):
     """
     run = run or _default_run
     folder = inbox_dir()
+    server_host = daka_server()
+    remote_dir = daka_remote()
     remote = (
-        f"cat {DAKA_REMOTE}/status.json 2>/dev/null; echo '---FILES---'; "
-        f"ls -1 {DAKA_REMOTE}/*.csv 2>/dev/null"
+        f"cat {remote_dir}/status.json 2>/dev/null; echo '---FILES---'; "
+        f"ls -1 {remote_dir}/*.csv 2>/dev/null"
     )
     try:
         done = run([
-            "ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", DAKA_SERVER, remote,
+            "ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", server_host, remote,
         ])
     except (OSError, subprocess.SubprocessError):
         return _offline(OFFLINE)
@@ -401,7 +404,7 @@ def pull_from_server(run=None):
         try:
             copied = run([
                 "scp", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8",
-                f"{DAKA_SERVER}:{DAKA_REMOTE}/{name}", str(folder / name),
+                f"{server_host}:{remote_dir}/{name}", str(folder / name),
             ])
         except (OSError, subprocess.SubprocessError):
             return _offline(OFFLINE)

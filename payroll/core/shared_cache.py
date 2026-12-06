@@ -1,38 +1,32 @@
-"""A result remembered for every signed-in session in this process."""
+"""A result remembered across calls, optionally backed by a web-layer cache."""
+
+_cache_backend = None
 
 
-def _streamlit_cache(fn, ttl):
-    """Streamlit's cache is shared by every session. Skip it outside a page run."""
-    try:
-        from streamlit.runtime.scriptrunner_utils.script_run_context import get_script_run_ctx
-    except Exception:
-        try:
-            from streamlit.runtime.scriptrunner import get_script_run_ctx
-        except Exception:
-            return None
-    try:
-        if get_script_run_ctx(suppress_warning=True) is None:
-            return None
-    except Exception:
-        return None
-    import streamlit as st
-    return st.cache_data(ttl=ttl, show_spinner=False, max_entries=48)(fn)
+def set_cache_backend(factory):
+    """Register a shared cache wrapper factory (e.g. Streamlit cache_data)."""
+    global _cache_backend
+    _cache_backend = factory
 
 
 def shared_cache(ttl=6 * 60 * 60):
-    """Prefer Streamlit's shared cache, and fall back to a process cache."""
+    """Prefer the registered shared cache backend, and fall back to a process dict."""
 
     def decorate(fn):
         memory = {}
-        state = {"wrapped": None, "ready": False}
+        state = {"wrapped": None, "backend": None}
 
         def inner(*args):
-            if not state["ready"]:
-                try:
-                    state["wrapped"] = _streamlit_cache(fn, ttl)
-                except Exception:
+            backend = _cache_backend
+            if backend is not state["backend"]:
+                state["backend"] = backend
+                if backend is not None:
+                    try:
+                        state["wrapped"] = backend(fn, ttl)
+                    except Exception:
+                        state["wrapped"] = None
+                else:
                     state["wrapped"] = None
-                state["ready"] = True
             wrapped = state["wrapped"]
             if wrapped is not None:
                 try:

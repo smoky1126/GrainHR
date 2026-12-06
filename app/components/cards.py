@@ -53,5 +53,9 @@ def section(title, state, detail):
         unsafe_allow_html=True,
     )
 
+def mark_step(title, state, detail):
+    section(title, state, detail)
+
+
 def callout(text):
     st.markdown(f'<div class="pay-callout">{_safe(text)}</div>', unsafe_allow_html=True)

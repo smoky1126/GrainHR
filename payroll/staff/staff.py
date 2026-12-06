@@ -8,14 +8,12 @@ from pathlib import Path
 
 import pandas as pd
 
-from payroll.core.config import STAFF_RECORD_DIR, book_info, home, parse_month
+from payroll.core.coerce import as_date as _as_date
+from payroll.core.coerce import as_text as _text
+from payroll.core.config import book_info, home, parse_month, pay_table_path, staff_record_dir
 from payroll.core.names import chinese
 
 warnings.filterwarnings("ignore", message="Data Validation extension")
-
-def pay_table_path(book="bg"):
-    suffix = "" if book == "bg" else f"_{book}"
-    return home() / "data" / f"pay_table{suffix}.xlsx"
 
 
 # Office theme colours. Grey rows in the staff file are accent3 or light2, tinted.
@@ -30,12 +28,6 @@ PAY_COLUMNS = [
     "rent_rate", "rent_base", "rent_amount", "water", "electricity", "bonus_eligible", "rest_days_month",
     "allowance_desc", "allowance_amount", "transport_amount", "health_amount", "allowance_note", "allowance_section",
 ]
-
-
-def _text(value):
-    if value is None or (isinstance(value, float) and pd.isna(value)):
-        return ""
-    return str(value).strip()
 
 
 _STAFF_STAMP = re.compile(r"^Staff_info_(\d{8}|\d{6})$")
@@ -79,8 +71,9 @@ def pick_staff_file(files):
 def staff_record_folders():
     """The configured staff folder, then Staff Record under the HR drive."""
     folders = []
-    if STAFF_RECORD_DIR:
-        folders.append(Path(STAFF_RECORD_DIR))
+    record_dir = staff_record_dir()
+    if record_dir:
+        folders.append(Path(record_dir))
     from payroll.core.settings import server_settings
     server = server_settings()
     root = server.get("linux_root") if os.name != "nt" else server.get("windows_root")
@@ -104,7 +97,7 @@ def latest_staff_file():
         files = list(folder.glob("Staff_info_*.xlsx"))
         if files:
             return pick_staff_file(files)
-    shown = STAFF_RECORD_DIR or "員工資料夾"
+    shown = staff_record_dir() or "員工資料夾"
     raise SystemExit(f"找不到員工檔：{shown}")
 
 
@@ -353,36 +346,6 @@ def load_staff(path=None):
     staff = _annotate(pd.concat(frames, ignore_index=True), path, grey_but_employed(path))
     _loaded[key] = (stamp, staff)
     return _copy_staff(staff)
-
-
-def _as_date(value):
-    if value is None:
-        return None
-    try:
-        if pd.isna(value):
-            return None
-    except TypeError:
-        pass
-    if hasattr(value, "date") and not isinstance(value, str):
-        try:
-            return value.date()
-        except Exception:
-            pass
-    text = str(value).strip()
-    if text.lower() in {"", "nan", "nat", "none"}:
-        return None
-    if len(text) >= 10 and text[4] == "-" and text[7] == "-" and (len(text) == 10 or text[10] in " T"):
-        try:
-            return date.fromisoformat(text[:10])
-        except ValueError:
-            pass
-    try:
-        parsed = pd.to_datetime(text)
-    except Exception:
-        return None
-    if pd.isna(parsed):
-        return None
-    return parsed.date()
 
 
 def _saved_terms(record):
