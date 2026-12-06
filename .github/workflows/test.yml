@@ -13,28 +13,24 @@ jobs:
         with:
           python-version: "3.12"
       - name: Install
-        run: pip install -r requirements.txt
+        run: pip install -r requirements.txt ruff
+      - name: Lint
+        run: ruff check app payroll tools
       - name: Run tests
+        env:
+          GRAINHR_NO_INGEST: "1"
         run: |
           set -e
-          for test in \
-            tests/test_days.py \
-            tests/test_holidays.py \
-            tests/test_rosters.py \
-            tests/test_today.py \
-            tests/test_daka_inbox.py \
-            tests/test_directory.py \
-            tests/test_lateness.py \
-            tests/test_product.py \
-            tests/test_cloud.py \
-            tests/test_access_token.py \
-            tests/test_security.py \
-            tests/test_improvements.py \
-            tests/test_part_time.py \
-            tests/test_staff_write.py
-          do
+          mkdir -p _tmp/test-data
+          for test in tests/test_*.py; do
+            name="$(basename "$test")"
+            case "$name" in
+              test_october.py|test_books.py|test_app.py)
+                echo "SKIP $name (requires private October files)"
+                continue
+                ;;
+            esac
             echo "RUN $test"
-            python "$test"
+            rm -f "_tmp/test-data/${name%.py}.db"*
+            GRAINHR_DATA="_tmp/test-data/${name%.py}.db" python "$test"
           done
-          pip install pytest
-          python -m pytest tests/test_app.py -q --tb=line

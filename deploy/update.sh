@@ -14,6 +14,19 @@ esac
 curl -fsSL -o "$archive" "https://github.com/smoky1126/GrainHR/archive/refs/tags/${ref}.tar.gz"
 tar -xzf "$archive" -C "$unpack"
 src="$(find "$unpack" -mindepth 1 -maxdepth 1 -type d | head -n 1)"
+echo "Stopping GrainHR..."
+sudo timeout 25 systemctl stop grainhr || true
+# A running update holds files open on the mount, and the mount cannot be released under it.
+# The timer would start the update again while the code is being replaced.
+sudo systemctl stop grainhr-ingest.timer 2>/dev/null || true
+sudo timeout 60 systemctl stop grainhr-ingest.service || true
+# Replace open-source code folders cleanly so moved or deleted files do not linger.
+# Company files, .venv, .streamlit, data, months, and logs are untouched.
+for dir in app payroll deploy daka_robot google tests tools; do
+  if [ -d "$src/$dir" ]; then
+    rm -rf "$ROOT/$dir"
+  fi
+done
 find "$src" -mindepth 1 -maxdepth 1 ! -name .venv ! -name .streamlit -exec cp -a {} "$ROOT"/ \;
 # A folder named pages makes Streamlit replace the Chinese menu with file names.
 rm -rf "$ROOT/app/pages"
@@ -21,12 +34,6 @@ rm -rf "$ROOT/app/pages"
 if [ -f "$ROOT/deploy/install_ingest.sh" ]; then
   bash "$ROOT/deploy/install_ingest.sh" || echo "Ingest timer was not installed."
 fi
-echo "Stopping GrainHR..."
-sudo timeout 25 systemctl stop grainhr || true
-# A running update holds files open on the mount, and the mount cannot be released under it.
-# The timer would start the update again while the code is being replaced.
-sudo systemctl stop grainhr-ingest.timer 2>/dev/null || true
-sudo timeout 60 systemctl stop grainhr-ingest.service || true
 if systemctl cat grainhr-drive.service >/dev/null 2>&1; then
   mount="${GRAINHR_DRIVE_MOUNT:-/srv/grainhr/hr}"
   drive_changed=0

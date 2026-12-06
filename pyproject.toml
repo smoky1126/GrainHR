@@ -4,3 +4,7 @@ target-version = "py311"
 
 [tool.ruff.lint]
 select = ["F401", "F841"]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
