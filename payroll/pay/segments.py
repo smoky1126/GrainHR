@@ -160,15 +160,19 @@ def _absent_memo(adj, sick_hours):
     return text
 
 
-def _bonus_reason(bonus_ok, partial, worst_late, detected, unpaid_days, sick_days, pending):
+def _bonus_reason(bonus_ok, partial, worst_late, detected, unpaid_days, sick_days, pending, early_days=None):
     if not bonus_ok:
         return "不適用（內地勞工、寫字樓或兼職）"
     if partial:
         return "不是完整月份"
     if float(worst_late or 0) > LATE_GRACE_MINUTES:
         return f"遲到超過 {LATE_GRACE_MINUTES} 分鐘（{detected.get('late_dates', '')}）"
-    if detected.get("early_mins"):
-        return f"有早退（{detected.get('early_dates', '')}）"
+    early_mins = detected.get("early_mins") if early_days is None else sum(m for _l, m in early_days)
+    if early_mins:
+        dates = detected.get("early_dates", "") if early_days is None else "、".join(
+            f"{label} {minutes}分鐘" for label, minutes in early_days
+        )
+        return f"有早退（{dates}）"
     if float(unpaid_days or 0) > 0 or float(sick_days or 0) > 0:
         return "有無薪假或病假"
     if pending:

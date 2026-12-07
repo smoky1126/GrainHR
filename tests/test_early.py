@@ -1053,7 +1053,69 @@ def test_mainland_staff_keep_four_rest_days_after_sick_leave():
         raise SystemExit((row["rest_entitlement"], row["review"]))
 
 
+def test_covered_early_leave_keeps_bonus_and_small_lates_show_on_slip():
+    import os
+
+    from payroll.attendance.days import empty_summary
+    from payroll.core.config import scratch_dir
+    from payroll.documents.breakdown import day_marks
+    from payroll.pay.pricing import blank_adjustment, price_person
+
+    home = scratch_dir("bonus-cover-and-small-late")
+    info = {
+        "key": "2026-11", "year": 2026, "month": 11, "days": 30, "book": "bg",
+        "period_text": "1/11/2026-30/11/2026",
+        "output": home, "system": home, "adjustments": home / "adjustments.xlsx",
+    }
+    person = pd.Series({
+        "employee_no": "R501", "staff_id": "243-56", "slip_name": "勤工測試", "roster_name": "勤工測試",
+        "basic_salary": 19800, "scheme": "mpf", "rent_rate": 0, "rent_base": "basic",
+        "water": 0, "electricity": 0, "bonus_eligible": 1, "rest_days_month": 6,
+        "allowance_desc": "", "allowance_amount": 0, "transport_amount": 0, "health_amount": 0,
+        "allowance_note": "", "allowance_section": "",
+    })
+    record = {"employee_no": "R501", "join_date": date(2024, 1, 1), "leave_date": None, "status": "在職", "sheet": "BG"}
+    opening = pd.DataFrame([{
+        "staff_id": "243-56", "employee_no": "R501", "opening_rest": 0,
+        "opening_ot_hours": 4.0, "al_1_label": "", "al_1_opening": 0,
+    }])
+    detected = empty_summary()
+    detected.update({
+        "ot_hours": 5.0,
+        "ot_dates": [("18/11", 5.0, "09:00", "23:30")],
+        "late_mins": 2,
+        "late_text": "11/11 1分鐘、17/11 1分鐘",
+        "late_dates": "11/11 1分鐘、17/11 1分鐘",
+        "early_mins": 58,
+        "early_text": "2/11 58分鐘",
+        "early_dates": "2/11 58分鐘",
+    })
+    adj_dict = blank_adjustment(person)
+    adj_dict.update({"cctv_early": "2/11:c", "taken_rest": 6})
+    adj = pd.Series(adj_dict)
+    old_home = os.environ.get("PAYROLL_HOME")
+    os.environ["PAYROLL_HOME"] = str(home)
+    try:
+        row, _ = price_person(
+            info, "bg", person, {"R501": record}, opening, {"243-56": adj},
+            {"勤工測試": detected}, 30, set(), set(), set(), set(),
+        )
+    finally:
+        if old_home is None:
+            os.environ.pop("PAYROLL_HOME", None)
+        else:
+            os.environ["PAYROLL_HOME"] = old_home
+    if row["bonus"] != 1000.0 or row["unpaid_amount"] != 0.0:
+        raise SystemExit((row["bonus"], row["unpaid_amount"], row["review"]))
+    if row["late_buffer_text"] != "11/11 1分鐘、17/11 1分鐘":
+        raise SystemExit(row["late_buffer_text"])
+    marks = day_marks(pd.Series(row), 11, deducted=False)
+    if "11/11 遲到1分鐘" not in marks or "17/11 遲到1分鐘" not in marks:
+        raise SystemExit(marks)
+
+
 def main():
+    test_covered_early_leave_keeps_bonus_and_small_lates_show_on_slip()
     test_mainland_staff_keep_four_rest_days_after_sick_leave()
     test_opening_ot_hours_cover_late_and_carry_forward()
     test_hk_mpf_contribution_holiday_and_60_day_rule()

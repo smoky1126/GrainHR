@@ -436,6 +436,8 @@ def price_person(
     late_buffer = []
     early_buffer = []
     still_short = []
+    raw_late_days = list(late_days)
+    raw_early_days = list(early_days)
     late_days = payable_late(late_days)
     early_days = payable_late(early_days)
     if cover_result:
@@ -447,10 +449,19 @@ def price_person(
             still_short.append(f"{label} {minutes}分鐘")
         late_days.sort(key=lambda item: _day_order(item[0]))
         early_days.sort(key=lambda item: _day_order(item[0]))
+    bonus_early_days = list(raw_early_days)
+    if cover_result:
+        for label, minutes, side, _original in cover_result["short"]:
+            if side == "early" and minutes > 0:
+                bonus_early_days.append((label, minutes))
+    bonus_early_mins = sum(minutes for _label, minutes in bonus_early_days)
     slip_late = "" if left or book != "admin" else _text(adj.get("slip_late"))
     office_marked = [] if book != "admin" or left else office_slip_lates(detected.get("late_text"))
     if slip_late == "yes":
         late_buffer = list(office_marked)
+    elif not left and book != "admin":
+        charged_late = {label for label, _minutes in late_days}
+        late_buffer = [(label, minutes) for label, minutes in raw_late_days if label not in charged_late]
     late_found = sum(minutes for _label, minutes in late_days)
     late_charged = late_found
     early_charged = sum(minutes for _label, minutes in early_days)
@@ -530,7 +541,7 @@ def price_person(
         bonus = attendance_bonus(
             bonus_ok,
             worst_late,
-            _num(detected["early_mins"]) + early_charged,
+            bonus_early_mins,
             unpaid_days + (sick_days if _is_blank(adj.unpaid_days) else 0),
             _num(adj.absent_days) + len(pending_absence),
             _override(adj.bonus_override),
@@ -646,13 +657,15 @@ def price_person(
         flags.extend(problem_lines(detected))
         reason = _bonus_reason(
             bonus_ok, partial, worst_late, detected, unpaid_days, sick_days, pending_absence,
+            early_days=bonus_early_days,
         )
         if time_choice == "forgot" and str(reason).startswith("遲到"):
             reason = _bonus_reason(
                 bonus_ok, partial, 0, detected, unpaid_days, sick_days, pending_absence,
+                early_days=bonus_early_days,
             )
             bonus = 0 if left or manual_case or (partial and _override(adj.bonus_override) is None) else attendance_bonus(
-                bonus_ok, 0, _num(detected["early_mins"]) + early_charged,
+                bonus_ok, 0, bonus_early_mins,
                 unpaid_days + (sick_days if _is_blank(adj.unpaid_days) else 0),
                 _num(adj.absent_days) + len(pending_absence),
                 _override(adj.bonus_override),
