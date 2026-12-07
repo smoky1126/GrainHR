@@ -433,7 +433,29 @@ def test_a_map_link_is_not_a_clock_out():
         raise SystemExit(found)
 
 
+def test_two_half_day_shifts_count_as_one_rest_day():
+    from payroll.documents.slip_pdf import _count
+
+    facts = pd.DataFrame([
+        {"shop": "S1", "name": "Sally", "date": "2026-11-01", "roster": "休假"},
+        {"shop": "S1", "name": "Sally", "date": "2026-11-14", "roster": "07:00-11:45"},
+        {"shop": "S1", "name": "Sally", "date": "2026-11-27", "roster": "07:00-11:45"},
+    ])
+    punches = {
+        "__names__": {"Sally"},
+        ("Sally", "2026-11-14"): {"in": "6:59", "out": "", "place": "", "code": ""},
+        ("Sally", "2026-11-27"): {"in": "6:59", "out": "12:46", "place": "", "code": ""},
+    }
+    summaries, _ = merge_days(facts, punches)
+    sally = summaries["Sally"]
+    if sally["rest_days"] != 2.0 or sally["rest_dates"] != "1/11、14/11(PM)、27/11(PM)":
+        raise SystemExit(sally)
+    if _count("1, 14(PM), 27(PM)") != 2:
+        raise SystemExit(_count("1, 14(PM), 27(PM)"))
+
+
 def main():
+    test_two_half_day_shifts_count_as_one_rest_day()
     test_second_roster_shift_counts()
     test_sick_without_punch_is_leave()
     test_rest_with_punch_is_day_off()

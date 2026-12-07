@@ -176,7 +176,13 @@ def _count(dates):
     text = str(dates or "").strip()
     if not text or text in {"無", "nan"}:
         return 0
-    return len([part for part in re.split(r"[、,，]", text) if part.strip()])
+    total = 0.0
+    for part in re.split(r"[、,，]", text):
+        part = part.strip()
+        if not part:
+            continue
+        total += 0.5 if re.search(r"\((?:AM|PM)\)", part, re.I) else 1.0
+    return int(total) if total == int(total) else total
 
 
 def _pair(pdf, left, y, label, value, extra):

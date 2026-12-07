@@ -327,7 +327,7 @@ def _clock_panel(booked, draft, row, book, staff_id, readonly):
         if 0 < int(minutes) < PAY_DEDUCT_MINUTES
     ]
     if buffered and not office:
-        lines.append(f"{'、'.join(buffered)} 不扣薪（{PAY_DEDUCT_MINUTES} 分鐘以下）。")
+        lines.append(f"{'、'.join(buffered)} 不扣薪（{PAY_DEDUCT_MINUTES - 1} 分鐘或以下）。")
     st.markdown("  \n".join(lines))
     if not office:
         _cover_blocks(booked, draft, row, book, staff_id, readonly)

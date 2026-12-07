@@ -325,6 +325,26 @@ def _join(dates):
     return "、".join(dates)
 
 
+def _half_day_rest(roster):
+    """A single half-day shift (<= 5 hours, e.g. 07:00-11:45) means the other half of the day is off."""
+    text = _text(roster)
+    if any(word in text for word, _kind in LEAVES):
+        return ""
+    match = SHIFT.search(text)
+    if not match:
+        return ""
+    start_text, end_text = match.group(0).split("-")
+    start = _minutes(start_text)
+    end = _minutes(end_text)
+    if start is None or end is None:
+        return ""
+    if end <= start:
+        end += 24 * 60
+    if not (0 < end - start <= 300):
+        return ""
+    return "(AM)" if start >= 11 * 60 + 30 else "(PM)"
+
+
 def _leave_when(label, roster):
     """12/11, or 12/11(AM) / 12/11(PM) when the roster marks half a day."""
     text = _text(roster)
@@ -591,6 +611,11 @@ def merge_days(facts, punches, assume_until=None):
                 status = STATUS["not in DAKA"]
                 roster_cell = planned[0][1]
                 described = [f"{_text(row.get('shop'))}: {cell}" for row, cell in planned]
+        if kind == "shift" and not two_shifts and (has_in or has_out or _open_shift(date, name, assume_until)):
+            half_off = _half_day_rest(chosen.get("roster"))
+            if half_off:
+                person["rest"] += 0.5
+                person["rest_dates"].append(f"{label}{half_off}")
         if jumped:
             transfer = f"轉店（{_text(morning.get('shop'))}、{_text(afternoon.get('shop'))}）"
             status = f"{status}、{transfer}" if status else transfer
