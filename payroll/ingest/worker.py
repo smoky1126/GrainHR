@@ -8,6 +8,7 @@ import os
 import sys
 import time
 import traceback
+import zipfile
 from datetime import date, datetime, timedelta
 
 from payroll.core.timing import step
@@ -368,7 +369,7 @@ def _export_saved():
             old = pd.read_excel(path, engine="openpyxl")
             frame = pd.concat([old, frame], ignore_index=True)
         save_excel(path, frame)
-    except (OSError, SystemExit):
+    except (OSError, SystemExit, zipfile.BadZipFile):
         return
     store.mark_audit([item[0] for item in pending])
 
@@ -481,7 +482,7 @@ def _copy_saved_files(info):
         try:
             store.put_frame(kind, info["key"], read_excel(path))
             store.mark_file(path, kind)
-        except (OSError, ValueError):
+        except (OSError, ValueError, zipfile.BadZipFile):
             continue
         changed = True
     return changed
@@ -574,7 +575,7 @@ def _import_rosters(info, force):
     for shop, path, sheet in to_read:
         try:
             new_rows.extend(cells_from_book(path, sheet, shop))
-        except (OSError, ValueError, KeyError):
+        except (OSError, ValueError, KeyError, zipfile.BadZipFile):
             failed.append(path.name)
             continue
         read_shops.add(shop)
@@ -683,8 +684,11 @@ def _import_leave(info, force):
         return False
     if not force and not store.file_changed(path) and store.has_leave(info["year"], info["month"]):
         return False
-    with step("leave-record"):
-        totals, through = _read_names(path, int(info["year"]), int(info["month"]))
+    try:
+        with step("leave-record"):
+            totals, through = _read_names(path, int(info["year"]), int(info["month"]))
+    except (OSError, zipfile.BadZipFile):
+        return False
     store.save_leave(info["year"], info["month"], totals, through)
     store.mark_file(path, "holiday")
     return True
@@ -711,7 +715,7 @@ def _rebuild_attendance(info, books, excel, only_names=None):
     if days_path.exists():
         try:
             store.put_frame("days", info["key"], read_excel(days_path))
-        except (OSError, ValueError):
+        except (OSError, ValueError, zipfile.BadZipFile):
             pass
     if excel and drafts:
         _write_excel(info, drafts)

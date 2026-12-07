@@ -130,9 +130,6 @@ def breakdown_lines(row, month=None, year=None, late=True):
         return []
     del year
     lines = []
-    sick_dates = dates_in_month(_text(row, "sick_dates"), month)
-    if sick_dates:
-        lines.append(f"病假 Sick leave: {sick_dates}")
     marks = day_marks(row, month) if late else []
     if marks:
         lines.append("考勤 Attendance: " + "；".join(marks))

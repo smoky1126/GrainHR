@@ -439,10 +439,47 @@ def test_new_punches_alone_rebuild_the_month_at_most_every_ten_minutes():
             setattr(worker, name, value)
 
 
+def test_mid_copy_bad_zip_roster_does_not_fail_month():
+    import zipfile
+
+    from payroll.attendance import today
+    from payroll.ingest import worker
+
+    folder = DATA / "rosters_badzip"
+    folder.mkdir(exist_ok=True)
+    good = folder / "JD.xlsx"
+    half = folder / "WC.xlsx"
+    good.write_bytes(b"good-1")
+    half.write_bytes(b"half-1")
+    real = (today.roster_files, today.cells_from_book, worker._save_roster_report, worker._mirror_roster)
+    today.roster_files = lambda day: (None, [("JD", good, "s"), ("WC", half, "s")], [])
+    worker._save_roster_report = lambda info, failed: None
+    worker._mirror_roster = lambda info, shop, path: None
+    calls = {"WC": 0}
+
+    def fake_cells(path, sheet, shop):
+        if shop == "WC":
+            calls["WC"] += 1
+            if calls["WC"] == 1:
+                raise zipfile.BadZipFile("File is not a zip file")
+        return [{"name": shop, "date": "2026-08-01", "shop": shop, "roster": "09:00-18:00"}]
+
+    today.cells_from_book = fake_cells
+    info = {"key": "2026-08", "year": 2026, "month": 8}
+    try:
+        first = worker._import_rosters(info, False)
+        second = worker._import_rosters(info, False)
+    finally:
+        today.roster_files, today.cells_from_book, worker._save_roster_report, worker._mirror_roster = real
+    if first != (True, None) or second != (True, {"WC"}):
+        _fail(("mid-copy BadZipFile should skip then retry cleanly", first, second))
+
+
 if __name__ == "__main__":
     test_only_a_changed_roster_name_is_recalculated()
     test_every_shop_saved_again_recalculates_only_the_edited_person()
     test_a_roster_saved_again_with_the_same_shifts_rebuilds_nothing()
+    test_mid_copy_bad_zip_roster_does_not_fail_month()
     test_a_save_waiting_for_export_is_not_replaced_by_the_workbook()
     test_a_newer_roster_file_is_waiting_and_this_process_is_not_stopped()
     test_roster_day_comes_from_the_database()

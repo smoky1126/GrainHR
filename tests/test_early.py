@@ -821,7 +821,130 @@ def test_unused_rest_days_are_paid_on_the_last_slip_from_november():
         raise SystemExit(payments)
 
 
+def test_local_mpf_is_five_percent_of_subtotal_from_november():
+    import os
+
+    from payroll.attendance.days import empty_summary
+    from payroll.core.config import scratch_dir
+    from payroll.pay.pricing import blank_adjustment, price_person
+
+    home = scratch_dir("local-mpf-subtotal")
+    info = {
+        "key": "2026-11", "year": 2026, "month": 11, "days": 30, "book": "bg",
+        "period_text": "1/11/2026-30/11/2026",
+        "output": home, "system": home, "adjustments": home / "adjustments.xlsx",
+    }
+    person = pd.Series({
+        "employee_no": "B500", "staff_id": "243-50", "slip_name": "陳大文", "roster_name": "陳大文",
+        "basic_salary": 20000, "scheme": "mpf", "rent_rate": 0, "rent_base": "basic",
+        "water": 0, "electricity": 0, "bonus_eligible": 0, "rest_days_month": 6,
+        "allowance_desc": "", "allowance_amount": 0, "transport_amount": 0, "health_amount": 0,
+        "allowance_note": "", "allowance_section": "",
+    })
+    record = {"employee_no": "B500", "join_date": date(2024, 1, 1), "leave_date": None, "status": "在職", "sheet": "BG"}
+    adj_dict = blank_adjustment(person)
+    adj_dict.update({
+        "unpaid_days": 1, "taken_rest": 6, "other_income": 500,
+        "ot_choice": "pay", "ot_hours_paid": 2, "manual_delta": 100,
+    })
+    adj = pd.Series(adj_dict)
+    old_home = os.environ.get("PAYROLL_HOME")
+    os.environ["PAYROLL_HOME"] = str(home)
+    try:
+        row, _name = price_person(
+            info, "bg", person, {"B500": record}, pd.DataFrame(), {"243-50": adj},
+            {"陳大文": empty_summary()}, 30, set(), set(), set(), set(),
+        )
+    finally:
+        if old_home is None:
+            os.environ.pop("PAYROLL_HOME", None)
+        else:
+            os.environ["PAYROLL_HOME"] = old_home
+    expected_unpaid = round(20000 / 30, 2)
+    expected_ot = round(20000 * 2 / (30 * 9.5), 2)
+    expected_subtotal = round(20000 + 500 + expected_ot + 100 - expected_unpaid, 2)
+    expected_mpf = round(expected_subtotal * 0.05, 2)
+    expected_net = round(expected_subtotal - expected_mpf, 2)
+    if (row["subtotal"], row["mpf_employee"], row["mpf_employer"], row["net"]) != (
+        expected_subtotal, expected_mpf, expected_mpf, expected_net,
+    ):
+        raise SystemExit((
+            (row["subtotal"], row["mpf_employee"], row["mpf_employer"], row["net"]),
+            (expected_subtotal, expected_mpf, expected_mpf, expected_net),
+        ))
+
+
+def test_hk_mpf_contribution_holiday_and_60_day_rule():
+    import os
+
+    from payroll.attendance.days import empty_summary
+    from payroll.core.config import scratch_dir
+    from payroll.core.money import employee_mpf, employee_mpf_exempt, employer_mpf, short_employment_mpf_exempt
+    from payroll.pay.pricing import blank_adjustment, price_person
+
+    # Official MPFA calendar examples
+    if not employee_mpf_exempt(date(2026, 11, 2), date(2026, 11, 1)):
+        raise SystemExit("Nov 2 joiner must be exempt in Nov")
+    if not employee_mpf_exempt(date(2026, 11, 2), date(2026, 12, 1)):
+        raise SystemExit("Nov 2 joiner day 30 is Dec 1, so Dec is an incomplete period and still exempt")
+    if employee_mpf_exempt(date(2026, 11, 2), date(2027, 1, 1)):
+        raise SystemExit("Nov 2 joiner must start employee MPF in Jan")
+    if not employee_mpf_exempt(date(2026, 11, 1), date(2026, 11, 1)):
+        raise SystemExit("Nov 1 joiner must be exempt in Nov")
+    if employee_mpf_exempt(date(2026, 11, 1), date(2026, 12, 1)):
+        raise SystemExit("Nov 1 joiner day 30 is Nov 30, so Dec is a complete month and not exempt")
+    if not employee_mpf_exempt(date(2026, 1, 16), date(2026, 2, 1)) or employee_mpf_exempt(date(2026, 1, 16), date(2026, 3, 1)):
+        raise SystemExit("Jan 16 joiner must be exempt in Feb and start in Mar")
+    if not short_employment_mpf_exempt(date(2026, 11, 18), date(2026, 11, 21)):
+        raise SystemExit("4-day employment must be exempt under 60-day rule")
+    if short_employment_mpf_exempt(date(2026, 11, 1), date(2026, 12, 30)):
+        raise SystemExit("60-day employment must not be exempt")
+    if employee_mpf(6000, "mpf") != 0.0 or employer_mpf(6000, "mpf") != 300.0:
+        raise SystemExit("under $7,100: employee MPF is 0, employer MPF is 5%")
+    if employee_mpf(35000, "mpf") != 1500.0 or employer_mpf(35000, "mpf") != 1500.0:
+        raise SystemExit("over $30,000: both employee and employer MPF cap at $1,500")
+
+    home = scratch_dir("hk-mpf-holiday")
+    info = {
+        "key": "2026-11", "year": 2026, "month": 11, "days": 30, "book": "bg",
+        "period_text": "1/11/2026-30/11/2026",
+        "output": home, "system": home, "adjustments": home / "adjustments.xlsx",
+    }
+    person = pd.Series({
+        "employee_no": "B501", "staff_id": "243-51", "slip_name": "新入職", "roster_name": "新入職",
+        "basic_salary": 15000, "scheme": "mpf", "rent_rate": 0, "rent_base": "basic",
+        "water": 0, "electricity": 0, "bonus_eligible": 0, "rest_days_month": 6,
+        "allowance_desc": "", "allowance_amount": 0, "transport_amount": 0, "health_amount": 0,
+        "allowance_note": "", "allowance_section": "",
+    })
+    record = {"employee_no": "B501", "join_date": date(2026, 11, 2), "leave_date": None, "status": "在職", "sheet": "BG"}
+    adj = pd.Series(blank_adjustment(person))
+    old_home = os.environ.get("PAYROLL_HOME")
+    os.environ["PAYROLL_HOME"] = str(home)
+    try:
+        row, _ = price_person(
+            info, "bg", person, {"B501": record}, pd.DataFrame(), {"243-51": adj},
+            {"新入職": empty_summary()}, 30, set(), set(), set(), set(),
+        )
+        short_rec = dict(record, leave_date=date(2026, 11, 20))
+        short_row, _ = price_person(
+            info, "bg", person, {"B501": short_rec}, pd.DataFrame(), {"243-51": adj},
+            {"新入職": empty_summary()}, 30, set(), set(), set(), set(),
+        )
+    finally:
+        if old_home is None:
+            os.environ.pop("PAYROLL_HOME", None)
+        else:
+            os.environ["PAYROLL_HOME"] = old_home
+    if row["basic_salary"] != 14500.0 or row["mpf_employee"] != 0.0 or row["mpf_employer"] != 725.0 or row["net"] != 14500.0:
+        raise SystemExit((row["basic_salary"], row["mpf_employee"], row["mpf_employer"], row["net"]))
+    if short_row["mpf_employee"] != 0.0 or short_row["mpf_employer"] != 0.0:
+        raise SystemExit((short_row["mpf_employee"], short_row["mpf_employer"]))
+
+
 def main():
+    test_hk_mpf_contribution_holiday_and_60_day_rule()
+    test_local_mpf_is_five_percent_of_subtotal_from_november()
     test_unused_rest_days_are_paid_on_the_last_slip_from_november()
     test_leave_date_must_fall_in_this_month()
     test_approval_blocks_early_pay()

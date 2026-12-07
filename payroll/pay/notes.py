@@ -262,11 +262,21 @@ def parse_absence_choices(text):
     return found
 
 
+def _leave_dates(roster_dates, absence_labels, absence, kind):
+    """Roster leave days, plus no-punch days confirmed as that leave kind, in date order."""
+    labels = [part.strip() for part in _text(roster_dates).split("、") if part.strip()]
+    labels += [label for label in absence_labels if absence.get(label) == kind and label not in labels]
+    return "、".join(sorted(labels, key=lambda label: _day_order(label.split("(")[0])))
+
+
 def _unpaid_dates(roster_dates, absence_labels, absence):
     """Roster NPL days, then no-punch days confirmed as unpaid, in date order."""
-    labels = [part.strip() for part in _text(roster_dates).split("、") if part.strip()]
-    labels += [label for label in absence_labels if absence.get(label) == "unpaid" and label not in labels]
-    return "、".join(sorted(labels, key=lambda label: _day_order(label.split("(")[0])))
+    return _leave_dates(roster_dates, absence_labels, absence, "unpaid")
+
+
+def _sick_dates(roster_dates, absence_labels, absence):
+    """Roster sick days, then no-punch days confirmed as sick, in date order."""
+    return _leave_dates(roster_dates, absence_labels, absence, "sick")
 
 
 def absence_text(choices):

@@ -17,14 +17,15 @@ from payroll.core.labels import (
     VARYING_PAY, chinese_note,
 )
 from payroll.core.money import (
-    BONUS_MONTHS, OFFICE_SLIP_MINUTES, annual_leave_pay, attendance_bonus, employee_mpf, employer_mpf,
+    BONUS_MONTHS, OFFICE_SLIP_MINUTES, annual_leave_pay, attendance_bonus, employee_mpf,
+    employee_mpf_exempt, employer_mpf,
     mainland_rent, minute_deduction, minutes_for_pay, net_pay, overtime_pay,
     pay_detected_overtime, rest_day_pay, rest_days_given, rest_payout_applies, round_money,
-    unpaid_amount, unused_rest,
+    short_employment_mpf_exempt, unpaid_amount, unused_rest,
 )
 from payroll.pay.notes import (
     CCTV_COVER, CCTV_UNSURE, _cctv_set_aside, _cover_ot_text, _day_order, _minute_parts,
-    _unpaid_dates, _worst_minutes, cctv_days, cctv_text, charge_worked, clock_review,
+    _sick_dates, _unpaid_dates, _worst_minutes, cctv_days, cctv_text, charge_worked, clock_review,
     cover_outcome, cover_slip_lines, early_charges, late_charges, no_overtime,
     office_slip_lates, parse_absence_choices, parse_cctv, parse_ot_refused, payable_late,
     refuse_overtime, suggest_ot, worked_hour_summary,
@@ -572,16 +573,36 @@ def price_person(
     rest_pay = rest_day_pay(full_basic, rest_pay_days)
     if rest_pay:
         other_income = round_money(float(other_income or 0) + rest_pay)
-    if not left and leaving:
-        # Payment 收入: basic salary plus the other income lines. Allowances and deductions are outside it.
-        income = float(basic or 0) + float(other_income or 0) + float(ot_pay or 0) + float(bonus_paid or 0)
-        if manual > 0:
-            income += manual
-        mpf_income = round_money(max(0, income))
-        mpf_ee = employee_mpf(mpf_income, scheme)
-        mpf_er = employer_mpf(mpf_income, scheme)
-    if not left and (leave_pay or leaving):
-        subtotal = round_money(basic + other_income + ot_pay - rent - unpaid - water - electricity)
+    if not left:
+        subtotal = round_money(
+            basic + other_income + ot_pay + bonus_paid + manual - rent - unpaid - water - electricity
+        )
+        if settled:
+            income = float(basic or 0) + float(other_income or 0) + float(ot_pay or 0) + float(bonus_paid or 0)
+            if manual > 0:
+                income += manual
+            mpf_income = round_money(max(0, income))
+            mpf_ee = employee_mpf(mpf_income, scheme)
+            mpf_er = employer_mpf(mpf_income, scheme)
+        elif (int(info["year"]), int(info["month"])) >= (2026, 11):
+            mpf_income = round_money(max(0, subtotal))
+            leave_end = _as_date(record.get("leave_date")) if record is not None else None
+            if leave_end is None:
+                leave_end = planned
+            if short_employment_mpf_exempt(joined, leave_end):
+                mpf_ee = 0.0
+                mpf_er = 0.0
+            else:
+                mpf_ee = 0.0 if employee_mpf_exempt(joined, month_start) else employee_mpf(mpf_income, scheme)
+                mpf_er = employer_mpf(mpf_income, scheme)
+        elif leaving:
+            # Payment 收入: basic salary plus the other income lines. Allowances and deductions are outside it.
+            income = float(basic or 0) + float(other_income or 0) + float(ot_pay or 0) + float(bonus_paid or 0)
+            if manual > 0:
+                income += manual
+            mpf_income = round_money(max(0, income))
+            mpf_ee = employee_mpf(mpf_income, scheme)
+            mpf_er = employer_mpf(mpf_income, scheme)
         net = net_pay(basic, other_income, ot_pay, rent, unpaid, water, mpf_ee, manual, bonus_paid, electricity)
     birthday_days = 0 if left else _picked_number(adj.birthday_days, detected["birthday_days"])
     taken_dates = "" if left else _picked_text(adj.taken_dates, detected["rest_dates"])
@@ -821,9 +842,10 @@ def price_person(
         "sick_days": sick_days,
         "annual_taken": annual_taken,
         "annual_dates": "" if left else _text(detected.get("annual_dates")),
-        "sick_dates": "" if left else _text(detected.get("sick_dates")),
+        "sick_dates": "" if left else _sick_dates(detected.get("sick_dates"), absence_labels, absence),
         "unpaid_dates": "" if left else _unpaid_dates(detected.get("unpaid_dates"), absence_labels, absence),
         "birthday_days": birthday_days,
+        "birthday_dates": "" if left else _text(detected.get("birthday_dates")),
         "al_1_label": labels[0] if len(labels) > 0 else "",
         "al_1_days": closings[0] if len(closings) > 0 else "",
         "al_2_label": labels[1] if len(labels) > 1 else "",

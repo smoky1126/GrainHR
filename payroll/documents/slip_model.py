@@ -449,6 +449,7 @@ def slip_content(row, info=None):
         "unused_label": unused_label,
         "unused_days": shown_days,
         "sick_days": _num(row, "sick_days"),
+        "sick_dates": _dates_for_month(_text(row, "sick_dates"), info.get("month")),
         "annual_taken": _num(row, "annual_taken"),
         "annual_dates": _dates_for_month(_text(row, "annual_dates"), info.get("month")),
         "rest_taken": _dates_for_month(
@@ -463,7 +464,9 @@ def slip_content(row, info=None):
         "holiday_title": "公眾假期 Public holiday" if _text(row, "book") == "admin" else "法定假期 Statutory holiday",
         "holiday_dates": _holiday_dates(row, info),
         "unpaid_days": _num(row, "unpaid_days"),
+        "unpaid_dates": _dates_for_month(_text(row, "unpaid_dates"), info.get("month")),
         "birthday_days": _num(row, "birthday_days"),
+        "birthday_dates": _dates_for_month(_text(row, "birthday_dates"), info.get("month")),
         "absent_mins": _num(row, "late_deduct_mins") or _num(row, "salary_deduct_minutes") or _num(row, "absent_mins"),
         "payments": payments,
         "deductions": deductions,

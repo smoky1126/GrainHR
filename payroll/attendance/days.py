@@ -41,6 +41,7 @@ def empty_summary():
         "annual_dates": "",
         "sick_dates": "",
         "unpaid_dates": "",
+        "birthday_dates": "",
         "rest_days": 0,
         "annual_days": 0,
         "sick_days": 0,
@@ -570,6 +571,8 @@ def merge_days(facts, punches, assume_until=None):
                 person["sick_dates"].append(stamp)
             elif detail == "unpaid":
                 person["unpaid_dates"].append(stamp)
+            elif detail == "birthday":
+                person["birthday_dates"].append(stamp)
         elif kind == "leave":
             status = STATUS["worked on day off"]
             person["worked"] += 1
@@ -646,6 +649,7 @@ def _fresh():
         "annual_dates": [],
         "sick_dates": [],
         "unpaid_dates": [],
+        "birthday_dates": [],
         "two_shift": [],
         "no_shift": [],
         "not_in_daka": False,
@@ -698,6 +702,7 @@ def _finish(person):
         "annual_dates": _join(person["annual_dates"]),
         "sick_dates": _join(person["sick_dates"]),
         "unpaid_dates": _join(person["unpaid_dates"]),
+        "birthday_dates": _join(person["birthday_dates"]),
         "rest_dates": _join(person["rest_dates"]),
         "two_shift_dates": _join(person["two_shift"]),
         "no_shift_dates": _join(person["no_shift"]),

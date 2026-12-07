@@ -1,6 +1,7 @@
 """Pay figures used by the October 2026 full-time slips."""
 
 import re
+from datetime import timedelta
 
 from payroll.core.config import ATTENDANCE_BONUS, MPF_MAX_INCOME, MPF_MIN_INCOME, MPF_RATE
 
@@ -19,7 +20,31 @@ def employee_mpf(basic, scheme):
 
 
 def employer_mpf(basic, scheme):
-    return employee_mpf(basic, scheme)
+    """HK MPFA: employer pays 5% from Day 1 (including below $7,100), capped at $1,500."""
+    if scheme != "mpf":
+        return 0.0
+    basic = float(basic or 0)
+    if basic <= 0:
+        return 0.0
+    return round_money(min(basic, MPF_MAX_INCOME) * MPF_RATE)
+
+
+def employee_mpf_exempt(join_date, month_start):
+    """HK MPFA contribution holiday for monthly-paid staff:
+    exempt during the first 30 days of employment and any incomplete calendar month
+    immediately following Day 30.
+    """
+    if join_date is None or month_start is None:
+        return False
+    day_30 = join_date + timedelta(days=29)
+    return month_start <= day_30
+
+
+def short_employment_mpf_exempt(join_date, leave_date):
+    """HK MPFA 60-day rule: regular employment lasting under 60 calendar days needs no MPF."""
+    if join_date is None or leave_date is None:
+        return False
+    return (leave_date - join_date).days + 1 < 60
 
 
 def unpaid_amount(basic, days_in_month, unpaid_days):

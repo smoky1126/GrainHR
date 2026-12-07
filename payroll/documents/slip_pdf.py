@@ -211,6 +211,9 @@ def _leave_grid(pdf, left, mid, right, y, content):
     taken = _day_numbers(content.get("rest_taken"))
     holidays = _day_numbers(content.get("holiday_dates")) or "無"
     annual = _day_numbers(content.get("annual_dates"))
+    sick = _day_numbers(content.get("sick_dates"))
+    unpaid = _day_numbers(content.get("unpaid_dates"))
+    birthday = _day_numbers(content.get("birthday_dates"))
     title = content.get("holiday_title") or "法定假期 Statutory holiday"
     unused_rest = content.get("unused_rest") or 0
     rows_left = [
@@ -228,9 +231,9 @@ def _leave_grid(pdf, left, mid, right, y, content):
     rows_right = [
         (content["unused_label"], unused if isinstance(unused, str) else _day_text(unused)),
         (f"Annual Leave 年假: {annual}" if annual else "Annual Leave 年假:", _day_text(content["annual_taken"])),
-        ("Sick Leave 病假:", _day_text(content["sick_days"])),
-        ("NPL 無薪假:", _day_text(content["unpaid_days"])),
-        ("Birthday Leave 生日假:", _day_text(content["birthday_days"])),
+        (f"Sick Leave 病假: {sick}" if sick else "Sick Leave 病假:", _day_text(content["sick_days"])),
+        (f"NPL 無薪假: {unpaid}" if unpaid else "NPL 無薪假:", _day_text(content["unpaid_days"])),
+        (f"Birthday Leave 生日假: {birthday}" if birthday else "Birthday Leave 生日假:", _day_text(content["birthday_days"])),
     ]
     top = y
     for (label_l, value_l), (label_r, value_r) in zip(rows_left, rows_right):
@@ -290,8 +293,8 @@ def _totals(pdf, left, y, right, mid, content):
     rate_left = mid - 60
     rows = [("Subtotal 小計", "", "", content["subtotal"])]
     if content["mpf_employee"] or content["mpf_employer"]:
-        rows.append(("Employee MPF 強積金僱員供款", "5%", "-", content["mpf_employee"]))
-        rows.append(("Employer MPF 強積金僱主供款", "5%", "+", content["mpf_employer"]))
+        rows.append(("Employee MPF 強積金僱員供款", "5%" if content["mpf_employee"] else "", "-", content["mpf_employee"]))
+        rows.append(("Employer MPF 強積金僱主供款", "5%" if content["mpf_employer"] else "", "+", content["mpf_employer"]))
     top = y
     for label, rate, sign, amount in rows:
         _text_at(pdf, left + 5, y, rate_left - left - 10, _ROW, label, 8, "L")

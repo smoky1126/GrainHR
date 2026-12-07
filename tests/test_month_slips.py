@@ -163,11 +163,69 @@ def test_mainland_allowance_stays_in_csv_and_off_salary_slip():
         raise SystemExit(f"allowance.csv dropped mainland staff: {by_name}")
 
 
+def test_leave_dates_appear_in_slip_grid():
+    from payroll.attendance.days import merge_days
+    from payroll.documents import slip_pdf
+    from payroll.documents.slip_model import slip_content
+
+    facts = pd.DataFrame([
+        {"shop": "S1", "name": "Lee", "date": "2026-11-02", "roster": "年假"},
+        {"shop": "S1", "name": "Lee", "date": "2026-11-05", "roster": "病假"},
+        {"shop": "S1", "name": "Lee", "date": "2026-11-09", "roster": "無薪假"},
+        {"shop": "S1", "name": "Lee", "date": "2026-11-14", "roster": "生日假"},
+    ])
+    summaries, _ = merge_days(facts, {"__names__": {"Lee"}})
+    lee = summaries["Lee"]
+    if (lee["annual_dates"], lee["sick_dates"], lee["unpaid_dates"], lee["birthday_dates"]) != (
+        "2/11", "5/11", "9/11", "14/11",
+    ):
+        raise SystemExit(lee)
+
+    row = _row("243-20", "Lee", True)
+    row.update(
+        annual_taken=1, annual_dates="2/11",
+        sick_days=1, sick_dates="5/11",
+        unpaid_days=1, unpaid_dates="9/11",
+        birthday_days=1, birthday_dates="14/11",
+    )
+    content = slip_content(pd.Series(row), {"year": 2026, "month": 11})
+    if (content["annual_dates"], content["sick_dates"], content["unpaid_dates"], content["birthday_dates"]) != (
+        "2/11", "5/11", "9/11", "14/11",
+    ):
+        raise SystemExit(content)
+
+    drawn = []
+
+    class _FakePDF:
+        def rect(self, *args, **kwargs):
+            pass
+
+        def line(self, *args, **kwargs):
+            pass
+
+    real_cell = slip_pdf._cell
+    slip_pdf._cell = lambda _pdf, _x, _y, _w, label, value: drawn.append((label, value))
+    try:
+        slip_pdf._leave_grid(_FakePDF(), 36, 297, 559, 100, content)
+    finally:
+        slip_pdf._cell = real_cell
+    labels = [label for label, _value in drawn]
+    for expected in (
+        "Annual Leave 年假: 2",
+        "Sick Leave 病假: 5",
+        "NPL 無薪假: 9",
+        "Birthday Leave 生日假: 14",
+    ):
+        if expected not in labels:
+            raise SystemExit(f"missing {expected!r} in {labels}")
+
+
 def main():
     test_early_paid_people_are_left_out_and_late_and_overtime_are_lines()
     test_overtime_spent_on_late_and_early_cover_is_shown()
     test_slips_are_numbered_without_gaps_and_zipped_one_per_person()
     test_mainland_allowance_stays_in_csv_and_off_salary_slip()
+    test_leave_dates_appear_in_slip_grid()
     print("month slips ok")
     return 0
 
