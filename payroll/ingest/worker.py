@@ -461,6 +461,8 @@ def _one_month(key, books, force, excel):
     elif need_drafts and store.has_frame("facts", key):
         _rebuild_drafts(info, books, excel=False)
         changed = True
+    if not need_attendance:
+        store.meta_set(f"roster_wait:{key}", "0")
     store.meta_set(f"checked:{key}", _now())
     return changed
 
@@ -591,6 +593,8 @@ def _import_rosters(info, force):
         )
     store.save_roster(info["key"], rows)
     _save_roster_report(info, failed)
+    if names == set():
+        store.meta_set(f"roster_wait:{info['key']}", "0")
     return True, names
 
 

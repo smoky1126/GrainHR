@@ -165,6 +165,8 @@ def test_every_shop_saved_again_recalculates_only_the_edited_person():
         today.roster_files, today.cells_from_book, worker._save_roster_report, worker._mirror_roster = real
     if first != (True, None) or edited != (True, {"甲"}) or same != (True, set()):
         _fail((first, edited, same))
+    if worker.roster_waiting("2026-10"):
+        _fail("unchanged roster left roster_wait stuck on")
 
     real = (today.roster_files, worker._save_roster_report)
     today.roster_files = lambda day: (None, [(shop, path, "s") for shop, path in files.items()], [])
@@ -217,13 +219,14 @@ def test_a_roster_saved_again_with_the_same_shifts_rebuilds_nothing():
     worker._rebuild_attendance = lambda *args, **kwargs: rebuilt.append("attendance")
     worker._rebuild_drafts = lambda *args, **kwargs: rebuilt.append("drafts")
     worker._drafts_ready = lambda key: True
+    store.meta_set(f"roster_wait:{key}", "1")
     try:
         changed = worker._one_month(key, None, False, False)
     finally:
         for name, value in real.items():
             setattr(worker, name, value)
-    if changed or rebuilt:
-        _fail((changed, rebuilt))
+    if changed or rebuilt or worker.roster_waiting(key):
+        _fail((changed, rebuilt, worker.roster_waiting(key)))
 
 
 def test_a_newer_roster_file_is_waiting_and_this_process_is_not_stopped():

@@ -44,7 +44,7 @@ def offer(month_key):
     caption()
     label = _month_label(month_key)
     if _roster_waiting(month_key):
-        st.warning("有新的更表檔案，尚未讀入。")
+        st.info("正在背景讀入新的更表檔案（約一分鐘內自動完成）。")
     if st.button("立即更新", key="ingest-now", help=f"重新讀取{label}的更表和打卡。"):
         from payroll.ingest.store import Busy
         from payroll.ingest.worker import run_attached
@@ -57,4 +57,5 @@ def offer(month_key):
         except Exception as error:
             st.error(str(error))
         else:
+            st.session_state.pop("_roster_wait", None)
             st.rerun()
