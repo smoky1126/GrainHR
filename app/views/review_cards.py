@@ -319,15 +319,19 @@ def _clock_panel(booked, draft, row, book, staff_id, readonly):
             lines.append(f"遲到 {_text(row.get('late_deduct_text'))}")
         if _text(row.get("early_deduct_text")):
             lines.append(f"早走 {_text(row.get('early_deduct_text'))}")
-    from payroll.core.money import PAY_DEDUCT_MINUTES
+    from payroll.core.money import LATE_DEDUCT_MINUTES, LATE_FREE_COUNT, LATE_GRACE_MINUTES, PAY_DEDUCT_MINUTES
     from payroll.pay.payroll import _minute_parts
+    late_parts = _minute_parts(row.get("late_text"))
+    late_count = sum(1 for _label, minutes in late_parts if int(minutes) > LATE_GRACE_MINUTES)
+    cutoff = PAY_DEDUCT_MINUTES if late_count > LATE_FREE_COUNT else (LATE_DEDUCT_MINUTES + 1)
     buffered = [
         f"{label} {minutes}分鐘"
-        for label, minutes in _minute_parts(row.get("late_text"))
-        if 0 < int(minutes) < PAY_DEDUCT_MINUTES
+        for label, minutes in late_parts
+        if 0 < int(minutes) < cutoff
     ]
     if buffered and not office:
-        lines.append(f"{'、'.join(buffered)} 不扣薪（{PAY_DEDUCT_MINUTES - 1} 分鐘或以下）。")
+        rule = f"{PAY_DEDUCT_MINUTES} 分鐘以下" if cutoff == PAY_DEDUCT_MINUTES else f"{LATE_DEDUCT_MINUTES} 分鐘或以下"
+        lines.append(f"{'、'.join(buffered)} 不扣薪（{rule}）。")
     st.markdown("  \n".join(lines))
     if not office:
         _cover_blocks(booked, draft, row, book, staff_id, readonly)

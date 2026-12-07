@@ -107,21 +107,26 @@ def test_the_form_saves_normal_minutes_or_leave_and_skips_a_blank_day():
 def test_under_ten_minutes_is_neither_listed_nor_deducted():
     from payroll.documents.breakdown import day_marks
     from payroll.pay.payroll import payable_late
-    kept = payable_late([("2/11", 2), ("3/11", 9), ("4/11", 10), ("5/11", 15), ("6/11", 16)])
-    if kept != [("6/11", 16)]:
-        raise SystemExit(kept)
+    # <= 2 lates (>5 min): only above 15 min is deducted
+    kept_few = payable_late([("2/11", 2), ("4/11", 13), ("5/11", 16)])
+    if kept_few != [("5/11", 16)]:
+        raise SystemExit(kept_few)
+    # > 2 lates (>5 min), e.g. Sally (13m, 17m, 7m): >= 10 min is deducted (twice)
+    kept_many = payable_late([("24/11", 13), ("26/11", 17), ("30/11", 7)])
+    if kept_many != [("24/11", 13), ("26/11", 17)]:
+        raise SystemExit(kept_many)
     row = pd.Series({
         "book": "bg",
         "missing_text": "",
-        "late_deduct_text": "6/11 16分鐘",
+        "late_deduct_text": "24/11 13分鐘、26/11 17分鐘",
         "early_deduct_text": "9/11 29分鐘",
-        "early_text": "3/11 15分鐘、9/11 29分鐘",
+        "early_text": "3/11 2分鐘、9/11 29分鐘",
         "salary_deduct_minutes": 0,
         "hours_only": "",
         "worked_hours": "",
     })
     marks = day_marks(row, 11)
-    if marks != ["6/11 遲到16分鐘", "9/11 早退29分鐘"]:
+    if marks != ["9/11 早退29分鐘", "24/11 遲到13分鐘", "26/11 遲到17分鐘"]:
         raise SystemExit(marks)
 
 

@@ -315,9 +315,12 @@ def update_worked_time(text, updates):
 
 
 def payable_late(days):
-    """Minutes of 10 or more are deducted from salary. Shorter days are not printed on the slip."""
-    from payroll.core.money import PAY_DEDUCT_MINUTES
-    return [(label, int(minutes)) for label, minutes in days if int(minutes) >= PAY_DEDUCT_MINUTES]
+    """Above 15 minutes is always deducted. 10–15 minutes is deducted when late (>5 min) more than twice."""
+    from payroll.core.money import LATE_DEDUCT_MINUTES, LATE_FREE_COUNT, LATE_GRACE_MINUTES, PAY_DEDUCT_MINUTES
+
+    late_count = sum(1 for _label, minutes in days if int(minutes) > LATE_GRACE_MINUTES)
+    threshold = PAY_DEDUCT_MINUTES if late_count > LATE_FREE_COUNT else (LATE_DEDUCT_MINUTES + 1)
+    return [(label, int(minutes)) for label, minutes in days if int(minutes) >= threshold]
 
 
 def worked_charges(absence, text):
