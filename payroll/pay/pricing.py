@@ -387,10 +387,7 @@ def price_person(
     unpaid_days = 0 if left else _picked_number(adj.unpaid_days, detected["unpaid_days"])
     sick_days = 0 if left else _picked_number(adj.sick_days, detected["sick_days"])
     sick_hours = 0 if left else _num(adj.get("sick_hours"))
-    charge_days = unpaid_days
-    if not left and _is_blank(adj.unpaid_days):
-        charge_days += sick_days
-    unpaid = 0 if left else unpaid_amount(full_basic, days, charge_days) + overtime_pay(full_basic, days, sick_hours)
+    unpaid = 0 if left else unpaid_amount(full_basic, days, unpaid_days)
     salary_deduct_days = 0 if left else _num(adj.get("salary_deduct_days"))
     if salary_deduct_days:
         unpaid = round_money(unpaid + unpaid_amount(full_basic, days, salary_deduct_days))

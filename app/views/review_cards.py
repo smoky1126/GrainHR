@@ -430,8 +430,10 @@ def _problem_card(info, book, staff_id, readonly):
         if badges:
             with head[1]:
                 chips(badges)
-        note = html.escape(chinese_note(row.review) or "有加班，請選擇支薪或補鐘。")
-        callout(note)
+        fallback = "有加班，請選擇支薪或補鐘。" if _number(row.get("ot_hours_detected")) > 0 else ""
+        note = html.escape(chinese_note(row.review) or fallback)
+        if note:
+            callout(note)
         _clock_panel(booked, draft, row, book, staff_id, readonly)
         from app.views.cctv import editor as cctv_editor
         if cctv_editor(

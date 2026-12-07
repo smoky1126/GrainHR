@@ -99,7 +99,11 @@ def day_marks(row, month=None, deducted=True):
         if not any(part.startswith("早退") for part in days.get(label, [])):
             days.setdefault(label, []).append(f"早退{minutes}分鐘")
     if _text(row, "book") != "admin" and not _number(row, "salary_deduct_minutes"):
+        from payroll.pay.notes import CCTV_UNSURE, parse_cctv
+        early_marks = parse_cctv(_text(row, "cctv_early"))
         for label, minutes in _day_minutes(_text(row, "early_text"), month).items():
+            if early_marks.get(label) in (0, CCTV_UNSURE):
+                continue
             if minutes < PAY_DEDUCT_MINUTES or any(part.startswith("早退") for part in days.get(label, [])):
                 continue
             days.setdefault(label, []).append(f"早退{minutes}分鐘")

@@ -288,6 +288,12 @@ def test_the_slip_lists_each_late_day_and_early_leave():
     shop = breakdown_lines(row, 11, 2026)
     if shop != ["考勤 Attendance: 2/11 遲到15分鐘；3/11 上班缺卡，遲到20分鐘；9/11 早退29分鐘；18/11 下班缺卡"]:
         raise SystemExit(shop)
+    from payroll.documents.breakdown import day_marks
+    cleared_early = pd.Series({
+        "book": "bg", "early_text": "19/11 84分鐘", "cctv_early": "19/11:0",
+    })
+    if day_marks(cleared_early, 11):
+        raise SystemExit(f"CCTV-cleared early leave leaked onto slip: {day_marks(cleared_early, 11)}")
     office = row.copy()
     office["book"] = "admin"
     office["late_deduct_text"] = ""

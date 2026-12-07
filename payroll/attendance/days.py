@@ -607,27 +607,33 @@ def merge_days(facts, punches, assume_until=None):
                 status = f"遲到 {int(late)} 分鐘、{status}"
             cctv = late >= CCTV_LATE_MINUTES
             cctv_out = STATUS["missing clock-out"]
-        elif kind == "leave" and not has_in and not has_out:
-            leave_kind = detail
-            status = LEAVE_LABEL.get(detail, STATUS["leave"])
-            person[detail] += 1
+        elif kind == "leave":
             source = next((item for item, kind in leaves if kind == detail), None)
             stamp = _leave_when(label, source.get("roster") if source is not None else "")
-            if detail == "rest":
-                person["rest_dates"].append(label)
-            elif detail == "annual":
-                person["annual_dates"].append(stamp)
-            elif detail == "sick":
-                person["sick_dates"].append(stamp)
-            elif detail == "unpaid":
-                person["unpaid_dates"].append(stamp)
-            elif detail == "birthday":
-                person["birthday_dates"].append(stamp)
-        elif kind == "leave":
-            status = STATUS["worked on day off"]
-            person["worked"] += 1
-            person["worked_shops"][chosen_shop] += 1
-            person["day_off"].append(label)
+            half_leave = stamp != label
+            if half_leave or (not has_in and not has_out):
+                leave_kind = detail
+                suffix = stamp[len(label):] if half_leave else ""
+                status = f"{LEAVE_LABEL.get(detail, STATUS['leave'])}{suffix}"
+                person[detail] += 0.5 if half_leave else 1
+                if detail == "rest":
+                    person["rest_dates"].append(stamp if half_leave else label)
+                elif detail == "annual":
+                    person["annual_dates"].append(stamp)
+                elif detail == "sick":
+                    person["sick_dates"].append(stamp)
+                elif detail == "unpaid":
+                    person["unpaid_dates"].append(stamp)
+                elif detail == "birthday":
+                    person["birthday_dates"].append(stamp)
+                if half_leave and (has_in or has_out):
+                    person["worked"] += 1
+                    person["worked_shops"][chosen_shop] += 1
+            else:
+                status = STATUS["worked on day off"]
+                person["worked"] += 1
+                person["worked_shops"][chosen_shop] += 1
+                person["day_off"].append(label)
         elif has_in or has_out:
             status = STATUS["punched with no shift"]
             person["no_shift"].append(label)

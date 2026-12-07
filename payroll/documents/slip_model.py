@@ -285,13 +285,11 @@ def _minute_formula(full, month_days, minutes):
 
 def _npl_formula(row, full, month_days, amount):
     """($16,680/30*1), the same shape as a partial basic salary."""
-    from payroll.core.config import HOUR_STANDARD
-    from payroll.core.money import overtime_pay, unpaid_amount
+    from payroll.core.money import unpaid_amount
     if not full or not month_days:
         return ""
     unpaid_days = _num(row, "unpaid_days")
     deduct_days = _num(row, "salary_deduct_days")
-    sick_hours = _num(row, "sick_hours")
     choices = []
     if unpaid_days:
         choices.append(unpaid_days)
@@ -299,20 +297,12 @@ def _npl_formula(row, full, month_days, amount):
         choices.append(unpaid_days + deduct_days)
     chosen = choices[-1] if choices else 0
     for days in choices:
-        expected = unpaid_amount(full, month_days, days)
-        if sick_hours:
-            expected = round(expected + overtime_pay(full, month_days, sick_hours), 2)
-        if abs(expected - amount) < 0.05:
+        if abs(unpaid_amount(full, month_days, days) - amount) < 0.05:
             chosen = days
             break
-    bits = []
-    if chosen:
-        bits.append(f"${_whole(full)}/{month_days}*{_days(chosen)}")
-    if sick_hours:
-        bits.append(f"${_whole(full)}/{month_days}/{_days(HOUR_STANDARD)}*{_days(sick_hours)}")
-    if not bits:
+    if not chosen:
         return ""
-    return "(" + "+".join(bits) + ")"
+    return f"(${_whole(full)}/{month_days}*{_days(chosen)})"
 
 
 def _holiday_dates(row, info):

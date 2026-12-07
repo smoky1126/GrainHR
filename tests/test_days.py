@@ -476,7 +476,28 @@ def test_early_leave_after_lunch_pair_is_early_not_missing_clock_out():
         raise SystemExit(eu)
 
 
+def test_half_day_leave_with_punch_counts_as_half_day_leave():
+    facts = pd.DataFrame([
+        {"shop": "S1", "name": "Ada", "date": "2026-11-17", "roster": "病假 (PM)"},
+        {"shop": "S1", "name": "Ada", "date": "2026-11-18", "roster": "病假"},
+    ])
+    punches = {
+        "__names__": {"Ada"},
+        ("Ada", "2026-11-17"): {"in": "7:49", "out": "", "place": "", "code": ""},
+    }
+    summaries, days = merge_days(facts, punches)
+    ada = summaries["Ada"]
+    if ada["sick_days"] != 1.5 or ada["sick_dates"] != "17/11(PM)、18/11":
+        raise SystemExit(ada)
+    if ada["day_off_dates"]:
+        raise SystemExit(f"half-day leave should not be day_off: {ada}")
+    row = days[days["Date"] == "2026-11-17"].iloc[0]
+    if row["Leave kind"] != "sick" or row["Status"] != "病假(PM)":
+        raise SystemExit(row.to_dict())
+
+
 def main():
+    test_half_day_leave_with_punch_counts_as_half_day_leave()
     test_early_leave_after_lunch_pair_is_early_not_missing_clock_out()
     test_two_half_day_shifts_count_as_one_rest_day()
     test_second_roster_shift_counts()
