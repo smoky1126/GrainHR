@@ -154,7 +154,7 @@ def _absence_editor(booked, draft, row, book, staff_id, readonly):
         st.rerun(scope="fragment")
 
 def _has_ot(row):
-    for key in ("ot_hours_detected", "ot_hours"):
+    for key in ("opening_ot_hours", "ot_hours_detected", "ot_hours"):
         try:
             if float(row.get(key) or 0) > 0:
                 return True
@@ -296,12 +296,13 @@ def _clock_panel(booked, draft, row, book, staff_id, readonly):
     if facts["compare"]:
         lines.append(facts["compare"])
     from payroll.pay.payroll import cover_outcome, cover_sentence, parse_cctv
-    pool = facts["ot_mins"]
+    opening_ot_mins = int(round(_number(row.get("opening_ot_hours")) * 60))
+    pool = opening_ot_mins + facts["ot_mins"]
     if _text(row.get("ot_hours_paid")):
         try:
-            pool = int(round(float(row.get("ot_hours_paid")) * 60))
+            pool = opening_ot_mins + int(round(float(row.get("ot_hours_paid")) * 60))
         except (TypeError, ValueError):
-            pool = facts["ot_mins"]
+            pool = opening_ot_mins + facts["ot_mins"]
     outcome = cover_outcome(
         row.get("late_text"), row.get("early_text"),
         parse_cctv(row.get("cctv_late")), parse_cctv(row.get("cctv_early")), pool,

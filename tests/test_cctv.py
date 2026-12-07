@@ -29,13 +29,13 @@ def test_cover_beyond_overtime_is_still_deducted():
     from payroll.pay.payroll import CCTV_COVER, cover_outcome, cover_sentence
     early = {"1/11": CCTV_COVER, "2/11": CCTV_COVER, "4/11": CCTV_COVER, "21/11": CCTV_COVER}
     fitted = cover_outcome("", "1/11 29分鐘、2/11 58分鐘、4/11 59分鐘、21/11 56分鐘", {}, early, 300)
-    if fitted["short"] or fitted["used"] != 202 or fitted["remaining"] != 98:
+    if fitted["short"] or fitted["used"] != 210 or fitted["remaining"] != 90:
         raise SystemExit(fitted)
     if "補完後加班剩" not in cover_sentence(fitted):
         raise SystemExit(cover_sentence(fitted))
     over = cover_outcome("", "1/11 29分鐘、2/11 58分鐘、4/11 59分鐘、21/11 56分鐘", {}, early, 150)
     gap = sum(minutes for _label, minutes, _side, _original in over["short"])
-    if over["used"] != 150 or over["remaining"] or gap != 52:
+    if over["used"] != 150 or over["remaining"] or gap != 56:
         raise SystemExit(over)
     if "尚欠" not in cover_sentence(over) or "加班費計 0" not in cover_sentence(over):
         raise SystemExit(cover_sentence(over))
@@ -57,7 +57,7 @@ def test_overtime_covers_lateness_and_early_leave_and_a_short_remainder_is_waive
     if not any(label.startswith("Overtime") for label, _amount, _note in content["payments"]):
         raise SystemExit(content["payments"])
     joined = "\n".join(content["punch_marks"])
-    if "9/11 補鐘 20 分鐘" not in joined or "21/11 補鐘 10 分鐘" not in joined or "照扣" not in joined:
+    if "9/11 補鐘 20 分鐘" not in joined or "21/11 加班已用完" not in joined or "31 分鐘照扣" not in joined:
         raise SystemExit(content["punch_marks"])
     if cover_outcome("", "21/11 31分鐘", {}, {"21/11": CCTV_COVER}, 30)["short"] != [("21/11", 1, "early", 31)]:
         raise SystemExit("the 1 minute left is still reported, pay drops it under 10 minutes")

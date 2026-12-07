@@ -491,8 +491,16 @@ def cover_items(late_text, early_text, late_marks, early_marks):
     return items
 
 
+def _cover_block(minutes):
+    """Round each 補鐘 day up to the next 30-minute (0.5 hour) block."""
+    minutes = int(minutes or 0)
+    if minutes <= 0:
+        return 0
+    return ((minutes + 29) // 30) * 30
+
+
 def spend_overtime(items, ot_minutes):
-    """Spend overtime on 補鐘 days, earliest first.
+    """Spend overtime on 補鐘 days in 0.5-hour blocks (rounded up per day), earliest first.
 
     Returns the minutes still short `(label, minutes, side, original minutes)`,
     the overtime minutes left, and the overtime minutes used.
@@ -505,12 +513,13 @@ def spend_overtime(items, ot_minutes):
         minutes = int(minutes)
         if minutes <= 0:
             continue
-        if left >= minutes:
-            left -= minutes
-            used += minutes
+        need = _cover_block(minutes)
+        if left >= need:
+            left -= need
+            used += need
             continue
         used += left
-        short.append((label, minutes - left, side, minutes))
+        short.append((label, max(0, minutes - left), side, minutes))
         left = 0
     return short, left, used
 

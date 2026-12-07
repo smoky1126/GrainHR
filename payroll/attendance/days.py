@@ -325,6 +325,27 @@ def _join(dates):
     return "、".join(dates)
 
 
+def _real_early_leave(roster, clock_out, clocks):
+    """After a lunch pair (2+ 下班 punches), leaving 61-240 min early is a real early leave, not lunch."""
+    if not clocks or sum(1 for kind, _time in clocks if kind in {"下班", "out"}) < 2:
+        return 0
+    match = SHIFT.search(_text(roster))
+    if not match:
+        return 0
+    start_text, end_text = match.group(0).split("-")
+    start = _minutes(start_text)
+    end = _minutes(end_text)
+    left = _minutes(clock_out)
+    if start is None or end is None or left is None:
+        return 0
+    if end <= start:
+        end += 24 * 60
+        if left <= start:
+            left += 24 * 60
+    gap = end - left
+    return gap if 60 < gap <= 240 else 0
+
+
 def _half_day_rest(roster):
     """A single half-day shift (<= 5 hours, e.g. 07:00-11:45) means the other half of the day is off."""
     text = _text(roster)
@@ -494,6 +515,15 @@ def merge_days(facts, punches, assume_until=None):
                 late, early, overtime, left_very_early = _split_metrics(morning, afternoon, clock_in, clock_out)
             else:
                 late, early, overtime, left_very_early = _metrics(chosen.get("roster"), clock_in, clock_out)
+            if left_very_early:
+                real_early = _real_early_leave(
+                    afternoon.get("roster") if jumped else chosen.get("roster"),
+                    clock_out,
+                    punch.get("clocks"),
+                )
+                if real_early:
+                    early = real_early
+                    left_very_early = False
             if left_very_early:
                 status = STATUS["missing clock-out"]
                 person["missing"].append(punch_label(label, "out"))

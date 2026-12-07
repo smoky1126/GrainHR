@@ -454,7 +454,30 @@ def test_two_half_day_shifts_count_as_one_rest_day():
         raise SystemExit(_count("1, 14(PM), 27(PM)"))
 
 
+def test_early_leave_after_lunch_pair_is_early_not_missing_clock_out():
+    facts = pd.DataFrame([
+        {"shop": "S1", "name": "Eudora", "date": "2026-11-15", "roster": "08:45-18:15"},
+        {"shop": "S1", "name": "Eudora", "date": "2026-11-16", "roster": "08:45-18:15"},
+    ])
+    punches = {
+        "__names__": {"Eudora"},
+        ("Eudora", "2026-11-15"): {
+            "in": "8:42", "out": "16:49", "place": "", "code": "",
+            "clocks": [("上班", "8:42"), ("下班", "13:06"), ("上班", "14:05"), ("下班", "16:49")],
+        },
+        ("Eudora", "2026-11-16"): {
+            "in": "8:42", "out": "13:06", "place": "", "code": "",
+            "clocks": [("上班", "8:42"), ("下班", "13:06")],
+        },
+    }
+    summaries, _ = merge_days(facts, punches)
+    eu = summaries["Eudora"]
+    if eu["early_text"] != "15/11 86分鐘" or eu["cctv_out_dates"] != "16/11 下班 13:06":
+        raise SystemExit(eu)
+
+
 def main():
+    test_early_leave_after_lunch_pair_is_early_not_missing_clock_out()
     test_two_half_day_shifts_count_as_one_rest_day()
     test_second_roster_shift_counts()
     test_sick_without_punch_is_leave()

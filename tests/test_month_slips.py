@@ -77,7 +77,7 @@ def test_overtime_spent_on_late_and_early_cover_is_shown():
     block = [
         "Total 補鐘 (hrs): 1.5",
         "1/11 補鐘 89 分鐘（上班 10:29，更表 09:00）",
-        "2/11 補鐘 1 分鐘（下班 17:30，更表 18:00）；加班不夠，29 分鐘照扣",
+        "2/11 加班已用完（下班 17:30，更表 18:00）；30 分鐘照扣",
     ]
     if marks[-3:] != block or any("2/11 早退" in mark or "1/11 遲到" in mark for mark in marks):
         raise SystemExit(marks)
