@@ -219,6 +219,51 @@ def test_a_long_daka_note_does_not_stop_the_inbox():
         os.environ.pop("PAYROLL_HOME", None)
 
 
+def test_english_daka_export_is_filed_and_merged():
+    home = scratch_dir("daka-english")
+    os.environ["PAYROLL_HOME"] = str(home)
+    try:
+        inbox = home / "daka_inbox"
+        inbox.mkdir()
+        english_header = (
+            "Name,Custom ID,Username,Date,Weekday,Shift Name,Scheduled In,In,In Place,In Location,Notes,"
+            "Scheduled Out,Out,Out Place,Out Location,Notes,In,In Place,Out,Out Place\n"
+        )
+        (inbox / "english_first.csv").write_text(
+            english_header
+            + '"Alex","E001","u1","2026/12/2","W","","","8:46","ShopA","","","18:00","18:10","ShopA","","","","","",""\n',
+            encoding="utf-8-sig",
+        )
+        filed = file_inbox(inbox)
+        if "2026-12" not in filed["updated"] or filed["skipped"]:
+            raise SystemExit(f"english export was not filed: {filed}")
+        december = parse_month("2026-12")["daka"]
+        first_line = december.read_text(encoding="utf-8-sig").splitlines()[0]
+        if "姓名" not in first_line or "日期" not in first_line or "编号" not in first_line:
+            raise SystemExit(f"english header was not translated: {first_line}")
+        punches = load_daka(december)
+        if punches.get(("Alex", "2026-12-02"), {}).get("in") != "8:46":
+            raise SystemExit(f"load_daka missed english punch: {punches}")
+        # Merge a Chinese export first, then an English update on top of it
+        _csv(inbox, "zh.csv", "乙,2026-11-05,09:00,North,18:00,North,,,,\n")
+        file_inbox(inbox)
+        (inbox / "en_merge.csv").write_text(
+            english_header
+            + '"乙","E002","u2","2026/11/5","T","","","9:15","North","","","18:00","18:05","North","","","","","",""\n'
+            + '"丙","E003","u3","2026/11/5","T","","","8:50","South","","","18:00","18:00","South","","","","","",""\n',
+            encoding="utf-8-sig",
+        )
+        file_inbox(inbox)
+        november = parse_month("2026-11")["daka"]
+        nov_punches = load_daka(november)
+        if nov_punches.get(("乙", "2026-11-05"), {}).get("in") != "9:15":
+            raise SystemExit(f"english merge did not update existing row: {nov_punches}")
+        if nov_punches.get(("丙", "2026-11-05"), {}).get("in") != "8:50":
+            raise SystemExit(f"english merge dropped new row: {nov_punches}")
+    finally:
+        os.environ.pop("PAYROLL_HOME", None)
+
+
 if __name__ == "__main__":
     test_split_merge_and_paid_month()
     test_old_exports_are_skipped()
@@ -227,4 +272,5 @@ if __name__ == "__main__":
     test_a_second_inbox_is_filed()
     test_empty_rows_after_leaving_are_ignored()
     test_a_long_daka_note_does_not_stop_the_inbox()
+    test_english_daka_export_is_filed_and_merged()
     print("daka inbox ok")

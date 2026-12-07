@@ -20,6 +20,31 @@ _PAID = (
     "payslips.docx", "payslips_md.docx", "payslips_admin.xlsx",
 )
 _EXPORT = re.compile(r"^daka_share_(\d{8}_\d{6})\.csv$")
+_ENGLISH_HEADER = {
+    "Name": "姓名",
+    "Custom ID": "编号",
+    "Username": "帐号",
+    "Date": "日期",
+    "Weekday": "星期",
+    "Shift Name": "班别名称",
+    "Scheduled In": "应上班",
+    "In": "上班",
+    "In Place": "上班位置",
+    "In Location": "上班地点",
+    "Notes": "备註",
+    "Scheduled Out": "应下班",
+    "Out": "下班",
+    "Out Place": "下班位置",
+    "Out Location": "下班地点",
+    "Leave": "假别",
+    "Duration": "时数",
+    "Late": "迟到",
+    "Excused": "早退",
+    "Overtime": "加班",
+    "Rest": "休息",
+    "Work": "工作",
+    "Time Zone": "时区",
+}
 
 
 def _same_folder(left, right):
@@ -102,6 +127,18 @@ def _decode(path):
     return raw.decode("utf-8", errors="replace")
 
 
+def _normalize_header(raw_header, header):
+    """Map English DAKA export headers to the Chinese columns the app expects."""
+    if not header or ("姓名" in header and "日期" in header):
+        return raw_header, header
+    mapped = [_ENGLISH_HEADER.get(str(name).strip(), name) for name in header]
+    if mapped == header:
+        return raw_header, header
+    buffer = io.StringIO()
+    csv.writer(buffer, lineterminator="").writerow(mapped)
+    return buffer.getvalue(), mapped
+
+
 def _rows(path):
     text = _decode(path)
     lines = text.splitlines()
@@ -114,7 +151,8 @@ def _rows(path):
     table = list(csv.reader(io.StringIO(text)))
     if not table:
         return raw_header, [], []
-    return raw_header, table[0], table[1:]
+    raw_header, header = _normalize_header(raw_header, table[0])
+    return raw_header, header, table[1:]
 
 
 def _date(value):
