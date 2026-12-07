@@ -254,6 +254,19 @@ def _build_draft(info, facts, book, only_names=None):
     return draft
 
 
+def _closing_ot_hours(row):
+    """Remaining OT hours to carry into next month; honors a manual `= X` edit in ot_text."""
+    import re
+
+    ot_text = _text(getattr(row, "ot_text", ""))
+    if ot_text:
+        first = ot_text.splitlines()[0]
+        match = re.search(r"=\s*(\d+(?:\.\d+)?)\b", first)
+        if match and _num(getattr(row, "ot_pay", 0)) == 0:
+            return round(float(match.group(1)), 2)
+    return round(_num(getattr(row, "closing_ot_hours", 0)), 2)
+
+
 def write_closing(info, draft):
     people = draft[draft["pay_this"].astype(bool)]
     rows = []
@@ -265,7 +278,7 @@ def write_closing(info, draft):
             "opening_rest": row.unused_rest,
             "had_sick": 0 if info.get("book") == "admin" else (1 if _num(row.sick_days) > 0 else 0),
             "bonus_earned": _num(row.bonus),
-            "opening_ot_hours": round(_num(getattr(row, "closing_ot_hours", 0)), 2),
+            "opening_ot_hours": _closing_ot_hours(row),
             "al_1_label": row.al_1_label,
             "al_1_opening": row.al_1_days,
             "al_2_label": row.al_2_label,

@@ -82,6 +82,12 @@ def test_overtime_spent_on_late_and_early_cover_is_shown():
     if marks[-3:] != block or any("2/11 早退" in mark or "1/11 遲到" in mark for mark in marks):
         raise SystemExit(marks)
 
+    edited = row.copy()
+    edited["ot_text"] = "OT (Hours): 4 + 5 – 6.75 = 2.25\n10/11 : 0.5\n18/11 : 4.5"
+    edited_marks = slip_content(edited, {"year": 2026, "month": 11})["punch_marks"]
+    if "Total 補鐘 (hrs): 6.75" not in edited_marks:
+        raise SystemExit(edited_marks)
+
     unused = row.copy()
     unused["cctv_early"] = ""
     unused["cctv_late"] = ""

@@ -218,7 +218,12 @@ def _cover_lines(row, info, outcome):
         return []
     short = {(label, side): minutes for label, minutes, side, _original in outcome["short"]}
     clocks = _day_clocks(info, _text(row, "roster_name"))
-    lines = [f"Total 補鐘 (hrs): {_days(outcome['used'] / 60)}"]
+    used_hours = outcome["used"] / 60
+    ot_first = _text(row, "ot_text").splitlines()[0] if _text(row, "ot_text").splitlines() else ""
+    edited = re.search(r"[–-]\s*(\d+(?:\.\d+)?)\s*=", ot_first)
+    if edited:
+        used_hours = float(edited.group(1))
+    lines = [f"Total 補鐘 (hrs): {_days(used_hours)}"]
     for label, minutes, side in outcome["items"]:
         still = short.get((label, side), 0)
         made = int(minutes) - still
