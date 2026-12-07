@@ -136,10 +136,38 @@ def test_slips_are_numbered_without_gaps_and_zipped_one_per_person():
         raise SystemExit(month_file_name(info, "Shop A"))
 
 
+def test_mainland_allowance_stays_in_csv_and_off_salary_slip():
+    from payroll.documents.autopay_csv import payments_from_draft
+    from payroll.documents.slip_model import allowance_rows, slip_content
+
+    mainland = _row("243-11", "Mainland Staff", True)
+    mainland.update(scheme="rent", allowance_amount=250.0, standing_transport=250.0, final_transport=250.0)
+    local = _row("243-12", "Local Staff", True)
+    local.update(scheme="mpf", allowance_amount=500.0, standing_transport=500.0, final_transport=500.0)
+
+    mainland_content = slip_content(pd.Series(mainland), {"year": 2026, "month": 11})
+    if allowance_rows(mainland_content):
+        raise SystemExit(f"mainland allowance leaked onto slip: {allowance_rows(mainland_content)}")
+    local_content = slip_content(pd.Series(local), {"year": 2026, "month": 11})
+    if len(allowance_rows(local_content)) != 1 or allowance_rows(local_content)[0][1] != 500.0:
+        raise SystemExit(f"local allowance missing from slip: {allowance_rows(local_content)}")
+
+    draft = pd.DataFrame([mainland, local])
+    staff = pd.DataFrame([
+        {"employee_no": "11", "name_en": "Mainland Staff", "bank_name": "BOC", "bank_account": "012-111"},
+        {"employee_no": "12", "name_en": "Local Staff", "bank_name": "HSBC", "bank_account": "004-222"},
+    ])
+    allowance_csv_rows = payments_from_draft(draft, staff, amount_key="allowance_amount")
+    by_name = {item["name"]: item["amount"] for item in allowance_csv_rows}
+    if by_name != {"Mainland Staff": 250.0, "Local Staff": 500.0}:
+        raise SystemExit(f"allowance.csv dropped mainland staff: {by_name}")
+
+
 def main():
     test_early_paid_people_are_left_out_and_late_and_overtime_are_lines()
     test_overtime_spent_on_late_and_early_cover_is_shown()
     test_slips_are_numbered_without_gaps_and_zipped_one_per_person()
+    test_mainland_allowance_stays_in_csv_and_off_salary_slip()
     print("month slips ok")
     return 0
 

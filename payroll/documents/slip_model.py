@@ -528,6 +528,8 @@ def bonus_breakdown(row, info):
 
 
 def _allowances(row):
+    if _text(row, "scheme") == "rent":
+        return 0.0, 0.0
     health = _num(row, "final_health")
     transport = _num(row, "final_transport")
     paid = _num(row, "allowance_amount")
