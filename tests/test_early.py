@@ -942,7 +942,75 @@ def test_hk_mpf_contribution_holiday_and_60_day_rule():
         raise SystemExit((short_row["mpf_employee"], short_row["mpf_employer"]))
 
 
+def test_opening_ot_hours_cover_late_and_carry_forward():
+    import os
+
+    from payroll.attendance.days import empty_summary
+    from payroll.core.config import scratch_dir
+    from payroll.documents.slip_model import _cover_outcome
+    from payroll.pay.draft import write_closing
+    from payroll.pay.pricing import blank_adjustment, price_person
+
+    home = scratch_dir("ot-carry-forward")
+    info = {
+        "key": "2026-11", "year": 2026, "month": 11, "days": 30, "book": "bg",
+        "period_text": "1/11/2026-30/11/2026",
+        "output": home, "system": home, "adjustments": home / "adjustments.xlsx",
+    }
+    person = pd.Series({
+        "employee_no": "R500", "staff_id": "243-52", "slip_name": "補鐘測試", "roster_name": "補鐘測試",
+        "basic_salary": 17200, "scheme": "mpf", "rent_rate": 0, "rent_base": "basic",
+        "water": 0, "electricity": 0, "bonus_eligible": 0, "rest_days_month": 6,
+        "allowance_desc": "", "allowance_amount": 0, "transport_amount": 0, "health_amount": 0,
+        "allowance_note": "", "allowance_section": "",
+    })
+    record = {"employee_no": "R500", "join_date": date(2024, 1, 1), "leave_date": None, "status": "在職", "sheet": "BG"}
+    opening = pd.DataFrame([{
+        "staff_id": "243-52", "employee_no": "R500", "opening_rest": 1,
+        "opening_ot_hours": 4.0, "al_1_label": "", "al_1_opening": 0,
+    }])
+    detected = empty_summary()
+    detected.update({
+        "ot_hours": 5.0,
+        "ot_dates": [("10/11", 0.5, "09:00", "19:00"), ("18/11", 4.5, "09:00", "23:00")],
+        "late_mins": 90,
+        "late_text": "25/11 90分鐘",
+        "late_dates": "25/11 90分鐘",
+        "early_mins": 270,
+        "early_text": "1/11 270分鐘",
+        "early_dates": "1/11 270分鐘",
+    })
+    adj_dict = blank_adjustment(person)
+    adj_dict.update({"cctv_late": "25/11:c", "cctv_early": "1/11:c", "taken_rest": 6})
+    adj = pd.Series(adj_dict)
+    old_home = os.environ.get("PAYROLL_HOME")
+    os.environ["PAYROLL_HOME"] = str(home)
+    try:
+        row, _ = price_person(
+            info, "bg", person, {"R500": record}, opening, {"243-52": adj},
+            {"補鐘測試": detected}, 30, set(), set(), set(), set(),
+        )
+        close_path = write_closing(info, pd.DataFrame([row]))
+        closed = pd.read_excel(close_path)
+    finally:
+        if old_home is None:
+            os.environ.pop("PAYROLL_HOME", None)
+        else:
+            os.environ["PAYROLL_HOME"] = old_home
+    # 4h opening + 5h this month = 9h (540 min) covers 360 min (6h) -> 0 deduction, 3h left
+    if row["unpaid_amount"] != 0.0 or row["opening_ot_hours"] != 4.0 or row["closing_ot_hours"] != 3.0:
+        raise SystemExit((row["unpaid_amount"], row["opening_ot_hours"], row["closing_ot_hours"]))
+    if not str(row["ot_suggest"]).startswith("OT (Hours): 4 + 5 – 6 = 3"):
+        raise SystemExit(row["ot_suggest"])
+    if float(closed.iloc[0]["opening_ot_hours"]) != 3.0:
+        raise SystemExit(closed.to_dict("records"))
+    slip_cover = _cover_outcome(pd.Series(row))
+    if not slip_cover or slip_cover["short"] or slip_cover["remaining"] != 180:
+        raise SystemExit(slip_cover)
+
+
 def main():
+    test_opening_ot_hours_cover_late_and_carry_forward()
     test_hk_mpf_contribution_holiday_and_60_day_rule()
     test_local_mpf_is_five_percent_of_subtotal_from_november()
     test_unused_rest_days_are_paid_on_the_last_slip_from_november()

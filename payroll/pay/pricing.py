@@ -420,8 +420,12 @@ def price_person(
                 continue
             early_days.append((label, minutes))
             seen_early.add(label)
+    opening_ot = 0.0 if left or book == "admin" else max(
+        0.0, _num(bal.get("opening_ot_hours") if hasattr(bal, "get") else 0),
+    )
+    month_ot = 0.0 if left else float(_hours_paid(adj, detected.get("ot_hours")) or 0)
     if late_rule:
-        pool = 0 if left else int(round(float(_hours_paid(adj, detected.get("ot_hours")) or 0) * 60))
+        pool = 0 if left else int(round((opening_ot + month_ot) * 60))
         extra_late = list(late_days) if time_choice == "cover" else []
         if extra_late:
             late_days = []
@@ -475,15 +479,17 @@ def price_person(
     elif cover_result and cover_result["items"]:
         paid_hours = cover_result["remaining"] / 60
     else:
-        paid_hours = _hours_paid(adj, detected["ot_hours"])
+        paid_hours = opening_ot + month_ot
     from payroll.staff.contracts import term_cutoff
     contract = term_cutoff(record, window[1]) if record is not None and window is not None else None
     contract_ends = contract is not None and window is not None and window[0] <= contract <= window[1]
     leaving = not left and _leaves_in(window, record, planned, contract_ends)
     if left or not pay_detected_overtime(adj.get("ot_choice"), leaving, office=book == "admin"):
         ot_pay = 0
+        closing_ot = 0.0 if left or book == "admin" else round(paid_hours, 2)
     else:
         ot_pay = overtime_pay(full_basic, days, paid_hours)
+        closing_ot = 0.0
     manual = 0 if left else _num(adj.manual_delta)
     subtotal = round_money(basic + other_income + ot_pay - rent - unpaid - water - electricity) if not left else 0
     # Office staff and owners have no monthly rest-day bank, so days off never carry as a debt.
@@ -722,13 +728,14 @@ def price_person(
         if note and not any("勤工獎" in flag for flag in flags):
             flags.append(note)
     suggestion = "" if left or manual_case else suggest_ot(detected)
-    if suggestion and cover_result and cover_result["items"]:
+    if (suggestion or opening_ot > 0) and cover_result and cover_result["items"]:
         suggestion = _cover_ot_text(
             suggestion,
             cover_result["pool"] / 60,
             cover_result["remaining"] / 60,
             cover_slip_lines(cover_result["items"]),
             rewrite=bool(cover_result["used"]),
+            opening_hours=opening_ot,
         )
     final_transport = 0 if left else _num(adj.get("final_transport"))
     final_health = 0 if left else _num(adj.get("final_health"))
@@ -856,6 +863,8 @@ def price_person(
         "late_mins_detected": 0 if left else detected["late_mins"],
         "early_mins_detected": 0 if left else detected["early_mins"],
         "ot_hours_detected": 0 if left else detected["ot_hours"],
+        "opening_ot_hours": opening_ot,
+        "closing_ot_hours": closing_ot,
         "ot_text": "" if left else _text(adj.ot_text),
         "ot_suggest": suggestion,
         "ot_days": all_overtime,

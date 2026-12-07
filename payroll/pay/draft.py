@@ -265,7 +265,7 @@ def write_closing(info, draft):
             "opening_rest": row.unused_rest,
             "had_sick": 0 if info.get("book") == "admin" else (1 if _num(row.sick_days) > 0 else 0),
             "bonus_earned": _num(row.bonus),
-            "opening_ot_hours": 0,
+            "opening_ot_hours": round(_num(getattr(row, "closing_ot_hours", 0)), 2),
             "al_1_label": row.al_1_label,
             "al_1_opening": row.al_1_days,
             "al_2_label": row.al_2_label,

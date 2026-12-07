@@ -550,12 +550,23 @@ def cover_slip_lines(items):
     return lines
 
 
-def _cover_ot_text(text, gross_hours, net_hours, cover_lines=(), rewrite=True):
+def _cover_ot_text(text, gross_hours, net_hours, cover_lines=(), rewrite=True, opening_hours=0):
     """Show the overtime the payslip pays after 補鐘 has spent some of it."""
     lines = [line for line in _text(text).splitlines() if line.strip()]
     if rewrite:
         spent = max(0.0, float(gross_hours or 0) - float(net_hours or 0))
-        first = f"OT (Hours): {_hour_text(gross_hours)} – {_hour_text(spent)} = {_hour_text(net_hours)}"
+        opening = max(0.0, float(opening_hours or 0))
+        if opening > 0:
+            month_hours = max(0.0, float(gross_hours or 0) - opening)
+            if month_hours > 0:
+                first = (
+                    f"OT (Hours): {_hour_text(opening)} + {_hour_text(month_hours)}"
+                    f" – {_hour_text(spent)} = {_hour_text(net_hours)}"
+                )
+            else:
+                first = f"OT (Hours): {_hour_text(opening)} – {_hour_text(spent)} = {_hour_text(net_hours)}"
+        else:
+            first = f"OT (Hours): {_hour_text(gross_hours)} – {_hour_text(spent)} = {_hour_text(net_hours)}"
         if not lines:
             lines = [first]
         else:
