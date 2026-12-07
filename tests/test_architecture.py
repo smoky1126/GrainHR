@@ -59,10 +59,10 @@ def test_config_getters_pick_up_company_toml_changes():
         assert config.daka_server() == "host-a"
         assert config.DAKA_REMOTE == "/srv/a"
 
-        toml_path.write_text('[daka]\nserver = "host-b"\nremote = "/srv/b"\n', encoding="utf-8")
+        toml_path.write_text('[daka]\nserver = "host-b-updated"\nremote = "/srv/b/out"\n', encoding="utf-8")
         settings._stat_hold["at"] = 0.0
-        assert config.daka_server() == "host-b"
-        assert config.DAKA_REMOTE == "/srv/b"
+        assert config.daka_server() == "host-b-updated"
+        assert config.DAKA_REMOTE == "/srv/b/out"
     finally:
         if old_env is None:
             os.environ.pop("PAYROLL_COMPANY", None)

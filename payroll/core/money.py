@@ -37,6 +37,14 @@ def annual_leave_pay(monthly_basic, unused_days):
     return round_money(float(monthly_basic or 0) * 12 / 365 * days)
 
 
+def rest_day_pay(monthly_basic, unused_days):
+    """Unused rest day on a last payment: full monthly salary / 30 × unused days."""
+    days = float(unused_days or 0)
+    if days == 0:
+        return 0.0
+    return round_money(float(monthly_basic or 0) / 30 * days)
+
+
 def pay_detected_overtime(choice, leaving, office=False):
     """Pay detected overtime unless it was saved as time off.
 

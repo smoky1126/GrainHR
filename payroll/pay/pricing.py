@@ -19,7 +19,7 @@ from payroll.core.labels import (
 from payroll.core.money import (
     BONUS_MONTHS, OFFICE_SLIP_MINUTES, annual_leave_pay, attendance_bonus, employee_mpf, employer_mpf,
     mainland_rent, minute_deduction, minutes_for_pay, net_pay, overtime_pay,
-    pay_detected_overtime, rest_days_given, rest_payout_applies, round_money,
+    pay_detected_overtime, rest_day_pay, rest_days_given, rest_payout_applies, round_money,
     unpaid_amount, unused_rest,
 )
 from payroll.pay.notes import (
@@ -569,7 +569,7 @@ def price_person(
     rest_pay_days = (
         float(unused) if banked and leaving and unused > 0 and rest_payout_applies(info) and not settled else 0.0
     )
-    rest_pay = annual_leave_pay(full_basic, rest_pay_days)
+    rest_pay = rest_day_pay(full_basic, rest_pay_days)
     if rest_pay:
         other_income = round_money(float(other_income or 0) + rest_pay)
     if not left and leaving:
