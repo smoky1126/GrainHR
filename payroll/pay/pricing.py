@@ -501,7 +501,8 @@ def price_person(
     month_start, month_end = _month_bounds(info)
     new_joiner = joined is not None and month_start <= joined <= month_end
     if banked and new_joiner:
-        entitlement = float(math.floor(_num(detected.get("days_worked")) / 5))
+        employed_days = 0 if window is None else (window[1] - window[0]).days + 1
+        entitlement = min(entitlement, float(math.floor(employed_days / 5)))
     fewer_rest = False
     if banked and _num(bal.get("had_sick") if hasattr(bal, "get") else 0):
         entitlement = max(0, entitlement - 1)

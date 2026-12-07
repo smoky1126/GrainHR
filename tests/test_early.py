@@ -938,6 +938,8 @@ def test_hk_mpf_contribution_holiday_and_60_day_rule():
             os.environ["PAYROLL_HOME"] = old_home
     if row["basic_salary"] != 14500.0 or row["mpf_employee"] != 0.0 or row["mpf_employer"] != 725.0 or row["net"] != 14500.0:
         raise SystemExit((row["basic_salary"], row["mpf_employee"], row["mpf_employer"], row["net"]))
+    if row["rest_entitlement"] != 5.0:
+        raise SystemExit(f"29 employed days should grant floor(29/5)=5 rest days: {row['rest_entitlement']}")
     if short_row["mpf_employee"] != 0.0 or short_row["mpf_employer"] != 0.0:
         raise SystemExit((short_row["mpf_employee"], short_row["mpf_employer"]))
 
