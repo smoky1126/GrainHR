@@ -220,12 +220,29 @@ def test_leave_dates_appear_in_slip_grid():
             raise SystemExit(f"missing {expected!r} in {labels}")
 
 
+def test_mainland_contract_year_al_label_follows_join_date():
+    from payroll.documents.slip_model import slip_content
+
+    year2 = _row("243-17", "Mainland Y2", True)
+    year2.update(scheme="rent", join_date="2025-07-29", al_1_label="第一年合約未使用年假:", al_1_days=7)
+    c2 = slip_content(pd.Series(year2), {"year": 2026, "month": 11})
+    if c2["unused_label"] != "第2年合約未使用年假:" or c2["unused_days"] != 7:
+        raise SystemExit((c2["unused_label"], c2["unused_days"]))
+
+    year1 = _row("243-21", "Mainland Y1", True)
+    year1.update(scheme="rent", join_date="2026-01-06", al_1_label="第一年合約未使用年假:", al_1_days=5)
+    c1 = slip_content(pd.Series(year1), {"year": 2026, "month": 11})
+    if c1["unused_label"] != "第1年合約未使用年假:" or c1["unused_days"] != 5:
+        raise SystemExit((c1["unused_label"], c1["unused_days"]))
+
+
 def main():
     test_early_paid_people_are_left_out_and_late_and_overtime_are_lines()
     test_overtime_spent_on_late_and_early_cover_is_shown()
     test_slips_are_numbered_without_gaps_and_zipped_one_per_person()
     test_mainland_allowance_stays_in_csv_and_off_salary_slip()
     test_leave_dates_appear_in_slip_grid()
+    test_mainland_contract_year_al_label_follows_join_date()
     print("month slips ok")
     return 0
 

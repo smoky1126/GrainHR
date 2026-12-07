@@ -340,6 +340,34 @@ def _plain(value):
     return "" if text.lower() == "nan" else text
 
 
+def _contract_year(join_value, year, month):
+    """Contract year for mainland staff: 1 in the first year from join_date, 2 after the 1st anniversary, etc."""
+    from datetime import date, datetime
+
+    if not year or not month or not join_value:
+        return None
+    if isinstance(join_value, datetime):
+        joined = join_value.date()
+    elif isinstance(join_value, date):
+        joined = join_value
+    else:
+        text = str(join_value).strip()
+        if not text or text.lower() in {"nan", "nat", "none"}:
+            return None
+        joined = None
+        for fmt in ("%Y-%m-%d", "%Y/%m/%d", "%Y.%m.%d", "%d/%m/%Y", "%d %b %Y", "%d %B %Y"):
+            try:
+                joined = datetime.strptime(text[:10] if fmt[0] == "%" and fmt[1] == "Y" else text, fmt).date()
+                break
+            except ValueError:
+                continue
+        if joined is None:
+            return None
+    ref = date(int(year), int(month), 1)
+    completed = ref.year - joined.year - int((ref.month, ref.day) < (joined.month, joined.day))
+    return max(1, completed + 1)
+
+
 def slip_content(row, info=None):
     """The lines on an office slip. Full monthly salary is shown, then the amount actually paid."""
     info = info or {}
@@ -434,7 +462,12 @@ def slip_content(row, info=None):
     transport_note = _prorate_note(row, "standing_transport", transport, partial, month_days, counted)
     health_note = _prorate_note(row, "standing_health", health, partial, month_days, counted)
     year = int(info.get("year") or 0) or None
+    month = int(info.get("month") or 0) or None
     unused_label = _text(row, "al_1_label")
+    if _text(row, "scheme") == "rent":
+        contract_year = _contract_year(row.get("join_date") if hasattr(row, "get") else "", year, month)
+        if contract_year is not None:
+            unused_label = f"第{contract_year}年合約未使用年假:"
     if "未使用" not in unused_label:
         unused_label = f"{year} Unused Annual Leave {year}未使用年假" if year else "Unused Annual Leave 未使用年假"
     shown_days = leave_days if leave_days else _num(row, "al_1_days") + _num(row, "al_2_days")

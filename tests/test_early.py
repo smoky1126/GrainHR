@@ -1011,7 +1011,50 @@ def test_opening_ot_hours_cover_late_and_carry_forward():
         raise SystemExit(slip_cover)
 
 
+def test_mainland_staff_keep_four_rest_days_after_sick_leave():
+    import os
+
+    from payroll.attendance.days import empty_summary
+    from payroll.core.config import scratch_dir
+    from payroll.pay.pricing import blank_adjustment, price_person
+
+    home = scratch_dir("mainland-sick-rest")
+    info = {
+        "key": "2026-11", "year": 2026, "month": 11, "days": 30, "book": "bg",
+        "period_text": "1/11/2026-30/11/2026",
+        "output": home, "system": home, "adjustments": home / "adjustments.xlsx",
+    }
+    person = pd.Series({
+        "employee_no": "M500", "staff_id": "243-55", "slip_name": "內地測試", "roster_name": "內地測試",
+        "basic_salary": 15609, "scheme": "rent", "rent_rate": 0.1, "rent_base": "after_unpaid",
+        "water": 0, "electricity": 0, "bonus_eligible": 0, "rest_days_month": 4,
+        "allowance_desc": "", "allowance_amount": 0, "transport_amount": 0, "health_amount": 0,
+        "allowance_note": "", "allowance_section": "",
+    })
+    record = {"employee_no": "M500", "join_date": date(2025, 7, 29), "leave_date": None, "status": "在職", "sheet": "內地勞工"}
+    opening = pd.DataFrame([{
+        "staff_id": "243-55", "employee_no": "M500", "opening_rest": 0, "had_sick": 1,
+        "al_1_label": "第2年合約未使用年假:", "al_1_opening": 4.0,
+    }])
+    adj = pd.Series(blank_adjustment(person))
+    old_home = os.environ.get("PAYROLL_HOME")
+    os.environ["PAYROLL_HOME"] = str(home)
+    try:
+        row, _ = price_person(
+            info, "bg", person, {"M500": record}, opening, {"243-55": adj},
+            {"內地測試": empty_summary()}, 30, set(), set(), set(), set(),
+        )
+    finally:
+        if old_home is None:
+            os.environ.pop("PAYROLL_HOME", None)
+        else:
+            os.environ["PAYROLL_HOME"] = old_home
+    if row["rest_entitlement"] != 4.0 or "本月休假少一天" in str(row["review"]):
+        raise SystemExit((row["rest_entitlement"], row["review"]))
+
+
 def main():
+    test_mainland_staff_keep_four_rest_days_after_sick_leave()
     test_opening_ot_hours_cover_late_and_carry_forward()
     test_hk_mpf_contribution_holiday_and_60_day_rule()
     test_local_mpf_is_five_percent_of_subtotal_from_november()

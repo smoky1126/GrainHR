@@ -504,7 +504,7 @@ def price_person(
         employed_days = 0 if window is None else (window[1] - window[0]).days + 1
         entitlement = min(entitlement, float(math.floor(employed_days / 5)))
     fewer_rest = False
-    if banked and _num(bal.get("had_sick") if hasattr(bal, "get") else 0):
+    if banked and scheme != "rent" and _num(bal.get("had_sick") if hasattr(bal, "get") else 0):
         entitlement = max(0, entitlement - 1)
         fewer_rest = True
     statutory = 0 if left or owner else _picked_number(adj.statutory_days, holiday_count(info, book))
