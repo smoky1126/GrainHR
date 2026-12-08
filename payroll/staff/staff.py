@@ -757,6 +757,7 @@ def blank_adjustment(person):
         "final_transport": 0,
         "final_health": 0,
         "bonus_override": "",
+        "basic_override": "",
         "rest_override": "",
         "water_override": "",
         "electricity_override": "",

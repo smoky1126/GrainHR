@@ -150,8 +150,36 @@ def test_saved_rate_is_kept():
         os.environ.pop("PAYROLL_HOME", None)
 
 
+def test_summary_print_layout_and_totals():
+    info = parse_month("2026-11")
+    sample = [
+        {"company": "bg", "name_en": f"PERSON {i}", "name_zh": f"員{i}", "hint": "", "shop": "S1",
+         "join_date": datetime(2025, 1, 5).date(), "pay_this": "Y", "days": {1: 8.5, 30: 4.0},
+         "extra_hours": 0, "extra_note": "", "hours": 12.5, "total_hours": 12.5, "rate": 65,
+         "salary": 812.5, "employer_mpf": 40.63, "employee_mpf": 0, "transfer": 812.5,
+         "bank": "HSBC", "account": f"001-123456-{i:03d}"}
+        for i in range(1, 13)
+    ]
+    book = load_workbook(pd.io.common.BytesIO(summary_book(info, "bg", sample, "NB-NOV")))
+    ws = book.active
+    if ws.page_setup.orientation != ws.ORIENTATION_LANDSCAPE or not ws.sheet_properties.pageSetUpPr.fitToPage:
+        raise SystemExit("PT summary should default to landscape fit-to-page")
+    if ws.page_setup.fitToHeight != 1 or ws.page_setup.fitToWidth != 2:
+        raise SystemExit(f"12 staff + total should split 2 pages wide x 1 tall: {ws.page_setup.fitToWidth}x{ws.page_setup.fitToHeight}")
+    if ws.print_title_cols != "$A:$A" or ws.print_title_rows != "$1:$3":
+        raise SystemExit(f"missing print titles: {ws.print_title_cols} / {ws.print_title_rows}")
+    # November has 30 days: row 33 is day 30, row 34 is 其他時數, row 41 is 過數金額
+    if ws.cell(33, 1).value != 30 or ws.cell(34, 1).value != "其他時數":
+        raise SystemExit(f"November should have 30 day rows: R33={ws.cell(33, 1).value}, R34={ws.cell(34, 1).value}")
+    total_col = 14
+    if ws.cell(41, 1).value != "過數金額" or abs(float(ws.cell(41, total_col).value) - 812.5 * 12) > 0.01:
+        raise SystemExit(f"total transfer mismatch: {ws.cell(41, 1).value} / {ws.cell(41, total_col).value}")
+    book.close()
+
+
 if __name__ == "__main__":
     test_hours_rate_and_mpf()
     test_summary_keeps_the_companies_apart()
+    test_summary_print_layout_and_totals()
     test_saved_rate_is_kept()
     print("part-time ok")

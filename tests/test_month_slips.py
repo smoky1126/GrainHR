@@ -242,6 +242,27 @@ def test_mainland_contract_year_al_label_follows_join_date():
         raise SystemExit((c1["unused_label"], c1["unused_days"]))
 
 
+def test_basic_override_recalculates_salary_mpf_and_net():
+    from payroll.core.config import book_info, parse_month
+    from payroll.pay.pricing import price_person
+    from payroll.staff.staff import blank_adjustment
+
+    info = book_info(parse_month("2026-11"), "admin")
+    person = pd.Series({
+        "employee_no": "A001", "staff_id": "197-1", "slip_name": "Boss A", "roster_name": "",
+        "basic_salary": 11000, "scheme": "mpf", "rent_rate": 0, "rent_base": "basic",
+        "water": 0, "electricity": 0, "bonus_eligible": 0, "rest_days_month": 0,
+        "allowance_desc": "", "allowance_amount": 0, "transport_amount": 0, "health_amount": 0,
+        "allowance_section": "", "allowance_note": "",
+    })
+    adj = pd.Series({**blank_adjustment(person), "basic_override": 25000})
+    row, _ = price_person(
+        info, "admin", person, {}, None, {"197-1": adj}, {}, 30, set(), set(), set(), set(),
+    )
+    if row["basic_salary"] != 25000 or row["mpf_employee"] != 1250 or row["net"] != 23750:
+        raise SystemExit((row["basic_salary"], row["mpf_employee"], row["net"]))
+
+
 def main():
     test_early_paid_people_are_left_out_and_late_and_overtime_are_lines()
     test_overtime_spent_on_late_and_early_cover_is_shown()
@@ -249,6 +270,7 @@ def main():
     test_mainland_allowance_stays_in_csv_and_off_salary_slip()
     test_leave_dates_appear_in_slip_grid()
     test_mainland_contract_year_al_label_follows_join_date()
+    test_basic_override_recalculates_salary_mpf_and_net()
     print("month slips ok")
     return 0
 

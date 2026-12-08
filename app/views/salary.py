@@ -55,6 +55,64 @@ def step_joiners(info, status, staff, table, readonly):
                     st.toast(f"已加入，糧單編號 {staff_id}")
                     st.rerun()
 
+def _owner_pay_editor(info, draft, readonly):
+    from app.access import books as visible_books
+    from app.components.format import hk
+    from payroll.core.coerce import as_float as _number
+    from payroll.pay.payroll import owner_rows
+    from payroll.pay.review import save_one
+
+    shown = visible_books()
+    if "admin" not in shown or draft is None or not len(draft) or "owner_pay" not in draft.columns:
+        return
+    mask = owner_rows(draft)
+    if "pay_this" in draft.columns:
+        mask = mask & draft["pay_this"].astype(bool)
+    if "book" in draft.columns:
+        mask = mask & draft["book"].astype(str).isin(shown)
+    owners = draft[mask].copy()
+    if owners.empty:
+        return
+    owners = owners.sort_values(by=["book", "staff_id"] if "book" in owners.columns else ["staff_id"])
+    with st.container(border=True):
+        st.markdown("**本月老闆薪金**（只套用於這個月，不改下月預設）")
+        with st.form(f"owner-pay-{info['key']}"):
+            picks = []
+            for _, row in owners.iterrows():
+                book = _text(row.get("book")) or "admin"
+                staff_id = _text(row.get("staff_id"))
+                name = _text(row.get("slip_name")) or staff_id
+                current = _number(row.get("basic_salary"))
+                cols = st.columns([2.4, 1.8, 2.2])
+                with cols[0]:
+                    st.markdown(f"**{name}**")
+                    st.caption(f"{BOOKS.get(book, book)} · {staff_id}")
+                with cols[1]:
+                    entered = st.number_input(
+                        "基本月薪", min_value=0.0, step=500.0, value=float(current),
+                        key=f"owner-basic-{info['key']}-{book}-{staff_id}",
+                        disabled=readonly, label_visibility="collapsed",
+                    )
+                with cols[2]:
+                    st.caption(
+                        f"MPF 僱員 {hk(_number(row.get('mpf_employee')))} ｜ 淨薪金 **{hk(_number(row.get('net')))}**"
+                    )
+                picks.append((book, staff_id, current, entered))
+            if st.form_submit_button("儲存本月老闆薪金", disabled=readonly):
+                saved = 0
+                for book, staff_id, current, entered in picks:
+                    if abs(entered - current) > 0.005:
+                        save_one(book_info(info, book), staff_id, {"basic_override": round(entered, 2)})
+                        saved += 1
+                if saved:
+                    st.session_state.pop("draft", None)
+                    st.session_state["dirty"] = True
+                    st.toast("已儲存本月老闆薪金")
+                    st.rerun()
+                else:
+                    st.toast("沒有改動")
+
+
 def page_salary():
     from payroll.core.history import is_issued
     info, readonly, draft, staff, table = _context(steps=True, edit=True)
@@ -72,4 +130,5 @@ def page_salary():
     elif section == "兼職":
         _pt_editor(info, readonly)
     else:
+        _owner_pay_editor(info, draft, readonly)
         _salary_editor(info, readonly)

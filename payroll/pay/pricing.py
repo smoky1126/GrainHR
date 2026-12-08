@@ -171,6 +171,7 @@ def _blank_row(name, shops, problem, roster_name=""):
         "ot_choice": "",
         "ot_hours_paid": "",
         "bonus_override": "",
+        "basic_override": "",
         "note": "",
         "missing_days": 0,
         "roster_days": "",
@@ -347,11 +348,12 @@ def price_person(
     all_overtime = "" if left or manual_case else suggest_ot(detected)
     ot_refused = [] if left else parse_ot_refused(adj.get("ot_refused"))
     detected = refuse_overtime(detected, set(ot_refused))
-    full_basic = _num(person.basic_salary)
-    partial = (not left) and _partial(window, info)
+    basic_override = None if left else _override(adj.get("basic_override"))
+    full_basic = basic_override if basic_override is not None else _num(person.basic_salary)
+    partial = (not left) and (basic_override is None) and _partial(window, info)
     basic = 0 if left else (full_basic if not partial else round_money(full_basic / days * ((window[1] - window[0]).days + 1)))
     salary_split = ""
-    if not left and window is not None:
+    if not left and basic_override is None and window is not None:
         from payroll.staff.staff_write import dated_salary_changes
         segments = salary_segments(
             full_basic, dated_salary_changes().get(employee_no, []), _month_bounds(info)[0], *window,
@@ -893,6 +895,7 @@ def price_person(
         ),
         "ot_hours_paid": "" if left or _is_blank(adj.get("ot_hours_paid")) else _num(adj.get("ot_hours_paid")),
         "bonus_override": "" if left or _is_blank(adj.bonus_override) else _num(adj.bonus_override),
+        "basic_override": "" if left or basic_override is None else basic_override,
         "note": "" if left else _text(adj.note),
         "missing_days": 0 if left else detected["missing_days"],
         "wrong_site_days": 0 if left else detected["wrong_days"],

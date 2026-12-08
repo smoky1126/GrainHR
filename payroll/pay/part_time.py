@@ -6,15 +6,18 @@ and the first 60 days. Employee MPF starts once 60 days are complete, and only
 when pay is at least $7,100. Overtime is not added. A day of 休假 is not a shift.
 """
 
+import calendar
 from datetime import date
 from decimal import Decimal, ROUND_HALF_UP
 from io import BytesIO
+import math
 import os
 import re
 
 import pandas as pd
 from openpyxl import Workbook
-from openpyxl.styles import Alignment, Font
+from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
+from openpyxl.utils import get_column_letter
 
 from payroll.core.config import MPF_MAX_INCOME, MPF_MIN_INCOME, MPF_RATE
 from payroll.core.labels import SCHEME_STORED
@@ -383,46 +386,217 @@ def _header(row):
     return first
 
 
+def _header_lines(text, width=15):
+    total = 0
+    for line in str(text or "").splitlines() or [""]:
+        units = sum(1.8 if ord(ch) > 127 else 1.0 for ch in line)
+        total += max(1, math.ceil(units / max(1, width - 1)))
+    return total
+
+
 def summary_book(info, company, rows, reference):
-    """The same shape as the October #244 summary: one column per person."""
+    """Printable A4-landscape PT summary: one column per person plus a totals column."""
     book = Workbook()
     sheet = book.active
     sheet.title = "PT"
     title = "BG Part-time" if company == "bg" else "MD Part-time"
     people = [row for row in rows if row["company"] == company]
-    sheet["A1"] = title
-    sheet["A1"].font = Font(bold=True, size=14)
+    month_days = calendar.monthrange(int(info["year"]), int(info["month"]))[1]
+
+    font_name = "Microsoft JhengHei"
+    title_font = Font(name=font_name, bold=True, size=14)
+    sub_font = Font(name=font_name, size=11)
+    header_font = Font(name=font_name, bold=True, size=10)
+    body_font = Font(name=font_name, size=11)
+    label_font = Font(name=font_name, bold=True, size=11)
+    total_font = Font(name=font_name, bold=True, size=11)
+    note_font = Font(name=font_name, size=10)
+
+    header_fill = PatternFill("solid", fgColor="D9E1F2")
+    zebra_fill = PatternFill("solid", fgColor="F7F9FC")
+    summary_fill = PatternFill("solid", fgColor="F2F2F2")
+    transfer_fill = PatternFill("solid", fgColor="E2EFDA")
+    total_col_fill = PatternFill("solid", fgColor="FFF2CC")
+
+    thin = Side(style="thin", color="BFBFBF")
+    med = Side(style="medium", color="595959")
+    grid = Border(left=thin, right=thin, top=thin, bottom=thin)
+    header_border = Border(left=thin, right=thin, top=med, bottom=med)
+    summary_top = Border(left=thin, right=thin, top=med, bottom=thin)
+    transfer_border = Border(left=thin, right=thin, top=thin, bottom=med)
+
+    center = Alignment(horizontal="center", vertical="center")
+    center_wrap = Alignment(horizontal="center", vertical="center", wrap_text=True)
+    left_mid = Alignment(horizontal="left", vertical="center")
+    right_mid = Alignment(horizontal="right", vertical="center")
+
+    sheet["A1"] = f"{title} ({info['month']}月份/{info['year']})"
+    sheet["A1"].font = title_font
+    sheet["A1"].alignment = left_mid
     sheet["A2"] = f"交易編號：{reference}" if reference else "交易編號："
-    sheet.cell(3, 3, f"{info['month']}月份/{info['year']}")
+    sheet["A2"].font = sub_font
+    sheet["A2"].alignment = left_mid
+
+    total_col = 2 + len(people)
+    hdr_a = sheet.cell(3, 1, f"{info['month']}月/{info['year']}")
+    hdr_a.font = header_font
+    hdr_a.fill = header_fill
+    hdr_a.alignment = center_wrap
+    hdr_a.border = header_border
+
+    max_lines = 3
     for index, row in enumerate(people):
-        cell = sheet.cell(3, 4 + index, _header(row))
-        cell.alignment = Alignment(wrap_text=True, vertical="top")
-        for day in range(1, 32):
-            sheet.cell(3 + day, 3, day)
+        col = 2 + index
+        text = _header(row)
+        max_lines = max(max_lines, _header_lines(text, width=15))
+        cell = sheet.cell(3, col, text)
+        cell.font = header_font
+        cell.fill = header_fill
+        cell.alignment = center_wrap
+        cell.border = header_border
+
+    hdr_total = sheet.cell(3, total_col, "總計\nTotal")
+    hdr_total.font = header_font
+    hdr_total.fill = total_col_fill
+    hdr_total.alignment = center_wrap
+    hdr_total.border = header_border
+
+    for day in range(1, month_days + 1):
+        excel_row = 3 + day
+        fill = zebra_fill if day % 2 == 0 else None
+        day_cell = sheet.cell(excel_row, 1, day)
+        day_cell.font = body_font
+        day_cell.alignment = center
+        day_cell.border = grid
+        if fill:
+            day_cell.fill = fill
+        day_sum = 0.0
+        for index, row in enumerate(people):
+            col = 2 + index
             amount = row["days"].get(day)
+            cell = sheet.cell(excel_row, col, amount if amount else None)
+            cell.font = body_font
+            cell.alignment = center
+            cell.border = grid
             if amount:
-                sheet.cell(3 + day, 4 + index, amount)
-        sheet.cell(35, 4 + index, row["extra_hours"] or None)
-        sheet.cell(36, 4 + index, row["extra_note"] or None)
-        sheet.cell(37, 4 + index, row["total_hours"])
-        sheet.cell(38, 4 + index, row["rate"])
-        sheet.cell(39, 4 + index, row["salary"])
-        sheet.cell(40, 4 + index, row["employer_mpf"])
-        sheet.cell(41, 4 + index, row["employee_mpf"])
-        sheet.cell(42, 4 + index, row["transfer"])
-        sheet.cell(43, 4 + index, row["bank"] or None)
-        sheet.cell(44, 4 + index, row["account"] or None)
-    labels = {
-        35: "其他時數", 36: "備註", 37: "總時數", 38: "時薪", 39: "薪金",
-        40: "僱主強積金(5%)", 41: "僱員強積金(5%)", 42: "過數金額", 43: "銀行", 44: "戶口",
-    }
-    for excel_row, label in labels.items():
-        sheet.cell(excel_row, 3, label)
-    sheet.column_dimensions["C"].width = 18
-    for index in range(len(people)):
-        sheet.column_dimensions[sheet.cell(3, 4 + index).column_letter].width = 22
-    sheet.row_dimensions[3].height = 48
-    sheet.freeze_panes = "D4"
+                cell.number_format = "0.#"
+                day_sum += float(amount)
+            if fill:
+                cell.fill = fill
+        tot_cell = sheet.cell(excel_row, total_col, round(day_sum, 2) if day_sum else None)
+        tot_cell.font = body_font
+        tot_cell.alignment = center
+        tot_cell.border = grid
+        tot_cell.fill = total_col_fill
+        if day_sum:
+            tot_cell.number_format = "0.#"
+        sheet.row_dimensions[excel_row].height = 15
+
+    base = 4 + month_days
+    summary_rows = [
+        (0, "其他時數", "extra_hours", "hours", True),
+        (1, "備註", "extra_note", "text", False),
+        (2, "總時數", "total_hours", "hours", True),
+        (3, "時薪", "rate", "money", False),
+        (4, "薪金", "salary", "money", True),
+        (5, "僱主強積金(5%)", "employer_mpf", "money", True),
+        (6, "僱員強積金(5%)", "employee_mpf", "money", True),
+        (7, "過數金額", "transfer", "money", True),
+        (8, "銀行", "bank", "text", False),
+        (9, "戶口", "account", "account", False),
+    ]
+    for offset, label, key, kind, has_total in summary_rows:
+        excel_row = base + offset
+        is_transfer = key == "transfer"
+        is_bold = key in {"total_hours", "salary", "transfer"}
+        row_border = summary_top if offset == 0 else (transfer_border if is_transfer else grid)
+        row_fill = transfer_fill if is_transfer else (summary_fill if key in {"total_hours", "salary"} else None)
+
+        lbl = sheet.cell(excel_row, 1, label)
+        lbl.font = label_font if is_bold else body_font
+        lbl.alignment = left_mid
+        lbl.border = row_border
+        if row_fill:
+            lbl.fill = row_fill
+
+        total_val = 0.0
+        for index, row in enumerate(people):
+            col = 2 + index
+            raw = row[key]
+            if kind == "text":
+                val = raw or None
+            elif kind == "account":
+                val = str(raw) if raw else None
+            elif key == "extra_hours":
+                val = raw or None
+            else:
+                val = raw
+            cell = sheet.cell(excel_row, col, val)
+            cell.border = row_border
+            if row_fill:
+                cell.fill = row_fill
+            if kind == "money":
+                cell.font = total_font if is_bold else body_font
+                cell.alignment = right_mid
+                cell.number_format = "#,##0.00"
+                if val is not None:
+                    total_val += float(val)
+            elif kind == "hours":
+                cell.font = total_font if is_bold else body_font
+                cell.alignment = center
+                if val is not None:
+                    cell.number_format = "0.#"
+                    total_val += float(val)
+            else:
+                cell.font = note_font
+                cell.alignment = center_wrap
+                if kind == "account":
+                    cell.number_format = "@"
+
+        tot = sheet.cell(excel_row, total_col, round(total_val, 2) if has_total else None)
+        tot.border = row_border
+        tot.fill = transfer_fill if is_transfer else total_col_fill
+        tot.font = total_font if is_bold else body_font
+        if has_total and kind == "money":
+            tot.alignment = right_mid
+            tot.number_format = "#,##0.00"
+        elif has_total and kind == "hours":
+            tot.alignment = center
+            tot.number_format = "0.#"
+        else:
+            tot.alignment = center
+
+        sheet.row_dimensions[excel_row].height = 24 if key in {"extra_note", "account"} else (19 if is_transfer else 16.5)
+
+    last_row = base + len(summary_rows) - 1
+    last_col_letter = get_column_letter(total_col)
+
+    sheet.column_dimensions["A"].width = 16
+    for col in range(2, total_col + 1):
+        sheet.column_dimensions[get_column_letter(col)].width = 15
+    sheet.row_dimensions[1].height = 24
+    sheet.row_dimensions[2].height = 18
+    sheet.row_dimensions[3].height = max(56, max_lines * 14 + 8)
+    sheet.freeze_panes = "B4"
+
+    # Page setup: A4 landscape, 1 page tall, paginated across ~8 staff per page so fonts stay large & readable.
+    pages_wide = max(1, math.ceil((len(people) + 1) / 9))
+    sheet.page_setup.orientation = sheet.ORIENTATION_LANDSCAPE
+    sheet.page_setup.paperSize = sheet.PAPERSIZE_A4
+    sheet.sheet_properties.pageSetUpPr.fitToPage = True
+    sheet.page_setup.fitToWidth = pages_wide
+    sheet.page_setup.fitToHeight = 1
+    sheet.page_margins.left = 0.25
+    sheet.page_margins.right = 0.25
+    sheet.page_margins.top = 0.3
+    sheet.page_margins.bottom = 0.3
+    sheet.page_margins.header = 0.15
+    sheet.page_margins.footer = 0.15
+    sheet.print_options.horizontalCentered = True
+    sheet.print_title_cols = "A:A"
+    sheet.print_title_rows = "1:3"
+    sheet.print_area = f"A1:{last_col_letter}{last_row}"
+
     buffer = BytesIO()
     book.save(buffer)
     return buffer.getvalue()
