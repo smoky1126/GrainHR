@@ -475,7 +475,38 @@ def test_mid_copy_bad_zip_roster_does_not_fail_month():
         _fail(("mid-copy BadZipFile should skip then retry cleanly", first, second))
 
 
+def test_cells_from_book_reads_staff_after_blank_row():
+    import datetime as _dt
+    import openpyxl
+    from payroll.attendance.today import cells_from_book
+
+    folder = DATA / "rosters_blank_row"
+    folder.mkdir(exist_ok=True)
+    path = folder / "S1.xlsx"
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "11月"
+    ws.append(["SHOP", "營業時間：09:00-18:00"])
+    ws.append([None, _dt.date(2026, 11, 23), None, _dt.date(2026, 11, 25)])
+    ws.append(["Name", "Monday", None, "Wednesday"])
+    ws.append(["Ada", "09:00-18:00", 9, "09:00-18:00"])
+    ws.append([None, None, 0, None])
+    ws.append(["Ben", "09:00-18:00", 9, "生日假"])
+    ws.append(["SHOP", "營業時間：09:00-18:00"])
+    ws.append([None, _dt.date(2026, 11, 30)])
+    ws.append(["Name", "Monday"])
+    ws.append(["Ben", "09:00-18:00"])
+    wb.save(path)
+    rows = cells_from_book(path, "11月", "S1")
+    found = {(r["name"], r["date"]): r["roster"] for r in rows}
+    if found.get(("Ben", "2026-11-25")) != "生日假" or found.get(("Ben", "2026-11-30")) != "09:00-18:00":
+        _fail(("staff after a blank row should still be read", found))
+    if any(name == "SHOP" for name, _day in found):
+        _fail(("shop banner should not be read as a person", found))
+
+
 if __name__ == "__main__":
+    test_cells_from_book_reads_staff_after_blank_row()
     test_only_a_changed_roster_name_is_recalculated()
     test_every_shop_saved_again_recalculates_only_the_edited_person()
     test_a_roster_saved_again_with_the_same_shifts_rebuilds_nothing()

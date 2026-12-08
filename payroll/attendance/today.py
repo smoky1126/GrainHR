@@ -110,7 +110,7 @@ def cells_from_book(path, sheet, shop, day=None):
     with step(f"roster-read {shop}"):
         frame = read_excel(path, sheet_name=sheet, header=None)
     records = frame.values.tolist()
-    rows = []
+    blocks = []
     for index, row in enumerate(records):
         columns = []
         for column, value in enumerate(row):
@@ -123,12 +123,16 @@ def cells_from_book(path, sheet, shop, day=None):
         nxt = records[index + 1] if index + 1 < len(records) else []
         if _text(nxt[0] if nxt else "") != "Name":
             continue
-        for person in records[index + 2:]:
+        blocks.append((index, columns))
+    rows = []
+    for pos, (index, columns) in enumerate(blocks):
+        stop = blocks[pos + 1][0] if pos + 1 < len(blocks) else len(records)
+        for person in records[index + 2:stop]:
             name = _text(person[0] if person else "")
-            if not name:
-                break
-            if name == "Name":
+            if not name or name == "Name":
                 continue
+            if any("營業時間" in _text(cell) for cell in person[1:4]):
+                break
             for column, found in columns:
                 if column >= len(person):
                     continue
