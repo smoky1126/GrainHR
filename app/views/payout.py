@@ -319,8 +319,20 @@ def _pt_payout(info, readonly):
                 people = [row for row in rows if row["company"] == company and row["pay_this"] == "Y"]
                 transfer = sum(row["transfer"] for row in people)
                 employer = sum(row["employer_mpf"] for row in people)
+                unverified = [
+                    (row["name_zh"] or row["name_en"] or row["employee_no"], check)
+                    for row in people
+                    for check in (row.get("checks") or [])
+                    if not check["verified"]
+                ]
                 st.markdown(f"**{label}**")
-                chips([(f"{len(people)} 人", "info"), (f"過數 {hk(transfer)}", "ok"), (f"僱主強積金 {hk(employer)}", "muted")])
+                status_chip = (f"{len(unverified)} 筆工時未核對", "block") if unverified else ("工時已核對", "ok")
+                chips([
+                    (f"{len(people)} 人", "info"),
+                    (f"過數 {hk(transfer)}", "ok"),
+                    (f"僱主強積金 {hk(employer)}", "muted"),
+                    status_chip,
+                ])
                 stored = pt_reference(info, company)
                 typed = st.text_input(
                     f"{label}交易編號", value=stored, disabled=readonly, key=f"ptref-{info['key']}-{company}",
@@ -348,15 +360,24 @@ def _pt_payout(info, readonly):
                     )
                 else:
                     st.caption(f"按「準備{label}總表」後才可以下載。")
-                from payroll.documents.autopay_csv import payments_from_part_time
-                from payroll.pay.early import early_employee_nos
-                offer_autopay(
-                    payments_from_part_time(people, staff, early_employee_nos(info)),
-                    stored,
-                    f"autopay_pt_{company}_{info['key']}.csv",
-                    f"autopay-pt-{company}",
-                    "下載過數 CSV",
-                )
+                if unverified:
+                    sample = "、".join(
+                        f"{name} {item['date']}（{item['reason']}）"
+                        for name, item in unverified[:5]
+                    )
+                    more = f" 等共 {len(unverified)} 筆" if len(unverified) > 5 else ""
+                    st.warning(f"請先到「薪金表 → 兼職」核對打卡工時，完成後才能下載過數 CSV：{sample}{more}。")
+                    st.page_link("screens/salary.py", label="前往薪金表核對兼職工時")
+                else:
+                    from payroll.documents.autopay_csv import payments_from_part_time
+                    from payroll.pay.early import early_employee_nos
+                    offer_autopay(
+                        payments_from_part_time(people, staff, early_employee_nos(info)),
+                        stored,
+                        f"autopay_pt_{company}_{info['key']}.csv",
+                        f"autopay-pt-{company}",
+                        "下載過數 CSV",
+                    )
 
 def page_payout():
     from app.components.cards import empty_state, first_tip

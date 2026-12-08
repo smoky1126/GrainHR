@@ -3,7 +3,7 @@ import streamlit as st
 
 from app.context import _show_choice, _text
 from payroll.core.labels import NEW_JOINER, PAY_HEADINGS, SCHEME, SCHEME_STORED, SECTION, YES
-from payroll.pay.part_time import PT_BOOKS, build_pt, save_pt_lines
+from payroll.pay.part_time import PT_BOOKS, build_pt, save_pt_checks, save_pt_lines
 from payroll.pay.payroll import pay_sheet_rows
 from payroll.pay.review import apply_pay
 from payroll.staff.staff import ensure_pay_table, load_staff
@@ -28,11 +28,106 @@ def _pt_frame(rows):
     } for row in rows])
     return frame, scheme_options
 
+def _pt_verify_panel(info, company, shown, readonly):
+    items = []
+    for row in shown:
+        if row["pay_this"] != "Y":
+            continue
+        name = row["name_zh"] or row["name_en"] or row["employee_no"]
+        for check in row.get("checks") or []:
+            items.append({**check, "name": name})
+    if not items:
+        st.success("本月所有兼職打卡時間與更表一致，無需核對。")
+        return
+    unverified = sum(1 for item in items if not item["verified"])
+    with st.container(border=True):
+        if unverified:
+            st.warning(f"有 **{unverified} 筆**兼職打卡與更表不符尚未核對（共 {len(items)} 筆）。核對完成後才能下載過數 CSV。")
+        else:
+            st.success(f"共 {len(items)} 筆打卡異常已全部核對，可以下載過數 CSV。")
+        table = pd.DataFrame([{
+            "employee_no": item["employee_no"],
+            "day": item["day"],
+            "name": item["name"],
+            "date": item["date"],
+            "roster": item["roster"],
+            "punch": item["punch"],
+            "reason": item["reason"],
+            "roster_hours": item["roster_hours"],
+            "punch_hours": item["punch_hours"],
+            "chosen_hours": item["chosen_hours"],
+            "verified": item["verified"],
+        } for item in items])
+        with st.form(f"pt-verify-form-{info['key']}-{company}"):
+            edited = st.data_editor(
+                table,
+                column_config={
+                    "employee_no": None,
+                    "day": None,
+                    "name": st.column_config.TextColumn("姓名", disabled=True, pinned=True),
+                    "date": st.column_config.TextColumn("日期", disabled=True),
+                    "roster": st.column_config.TextColumn("更表", disabled=True),
+                    "punch": st.column_config.TextColumn("打卡", disabled=True),
+                    "reason": st.column_config.TextColumn("異常", disabled=True),
+                    "roster_hours": st.column_config.NumberColumn("更表時數", disabled=True, format="%.2f"),
+                    "punch_hours": st.column_config.NumberColumn("打卡時數", disabled=True, format="%.2f"),
+                    "chosen_hours": st.column_config.NumberColumn(
+                        "計薪時數", disabled=readonly, format="%.2f", min_value=0.0, max_value=24.0, step=0.25,
+                    ),
+                    "verified": st.column_config.CheckboxColumn("已核對", disabled=readonly),
+                },
+                column_order=[
+                    "name", "date", "roster", "punch", "reason",
+                    "roster_hours", "punch_hours", "chosen_hours", "verified",
+                ],
+                hide_index=True,
+                key=f"pt-verify-grid-{info['key']}-{company}",
+            )
+            cols = st.columns([1.4, 2.0, 2.0])
+            with cols[0]:
+                save_btn = st.form_submit_button("儲存核對結果", type="primary", disabled=readonly)
+            with cols[1]:
+                bulk_btn = st.form_submit_button(
+                    "一鍵確認全部完整打卡（按打卡時數）",
+                    disabled=readonly or not any(item["complete"] and not item["verified"] for item in items),
+                )
+        if readonly:
+            return
+        if save_btn:
+            updates = [
+                {
+                    "employee_no": row["employee_no"],
+                    "day": int(row["day"]),
+                    "hours": row["chosen_hours"],
+                    "verified": bool(row["verified"]),
+                }
+                for row in edited.to_dict("records")
+            ]
+            save_pt_checks(info, updates)
+            st.toast("已儲存兼職核對結果")
+            st.rerun()
+        elif bulk_btn:
+            updates = [
+                {
+                    "employee_no": item["employee_no"],
+                    "day": int(item["day"]),
+                    "hours": item["punch_hours"],
+                    "verified": True,
+                }
+                for item in items
+                if item["complete"] and not item["verified"] and item["punch_hours"] is not None
+            ]
+            if updates:
+                save_pt_checks(info, updates)
+                st.toast(f"已按打卡時數確認 {len(updates)} 筆（缺卡紀錄請逐筆核對）")
+                st.rerun()
+
+
 def _pt_editor(info, readonly):
     st.markdown("**兼職薪金**")
     st.caption(
         f"兼職不計入全職糧單。{PT_BOOKS['bg']}和 {PT_BOOKS['md']}各有自己的交易編號。"
-        "時數是更表的上班時間，加班不會加進去，休假也不計。"
+        "工時按實際打卡計算，以 0.25 小時（15 分鐘）為單位；早於更表時間上班不加時，打卡與更表不符須先核對。"
         "未滿 60 日，或薪金不足 $7,100，僱員強積金是 0。僱主強積金仍是薪金的 5%，除非選了不扣強積金。"
         "其他時數用來加減工時，例如無薪休息。"
     )
@@ -48,6 +143,7 @@ def _pt_editor(info, readonly):
     if not shown:
         st.caption("這份兼職這個月沒有人。")
         return
+    _pt_verify_panel(info, company, shown, readonly)
     frame, scheme_options = _pt_frame(shown)
     locked = ["employee_no", "name", "hours", "salary", "employer_mpf", "employee_mpf", "transfer"]
     with st.form(f"pt-form-{info['key']}-{company}"):
@@ -56,7 +152,7 @@ def _pt_editor(info, readonly):
             column_config={
             "employee_no": st.column_config.TextColumn("員工編號", disabled=True, pinned=True),
             "name": st.column_config.TextColumn("姓名", disabled=True, pinned=True),
-            "hours": st.column_config.NumberColumn("更表時數", disabled=True, format="%.2f"),
+            "hours": st.column_config.NumberColumn("工時", disabled=True, format="%.2f"),
             "extra_hours": st.column_config.NumberColumn(
                 "其他時數", disabled=readonly, format="%.2f", min_value=-400, max_value=400,
             ),

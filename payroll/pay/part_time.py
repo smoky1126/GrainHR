@@ -171,17 +171,108 @@ def load_pt(info):
     return lines, meta
 
 
-def _write_pt(info, lines, meta):
+def _load_checks_frame(path):
+    from payroll.pay.pt_verify import CHECK_COLUMNS
+
+    if not path.exists():
+        return pd.DataFrame(columns=CHECK_COLUMNS)
+    try:
+        frame = pd.read_excel(path, sheet_name="checks", engine="openpyxl")
+    except ValueError:
+        return pd.DataFrame(columns=CHECK_COLUMNS)
+    for col in CHECK_COLUMNS:
+        if col not in frame.columns:
+            frame[col] = ""
+    return frame[CHECK_COLUMNS]
+
+
+def load_pt_checks(info):
+    """{(employee_no, int(day)): {'hours': float|None, 'verified': 'Y'|'N', 'note': str}}."""
     path = pt_path(info)
+    if not path.exists():
+        return {}
+    try:
+        stat = path.stat()
+        key = (str(path), stat.st_mtime_ns, stat.st_size)
+    except OSError:
+        key = None
+    if key is not None and _PT.get("key") == key and "checks" in _PT:
+        return dict(_PT["checks"])
+    frame = _load_checks_frame(path)
+    out = {}
+    for row in frame.to_dict("records"):
+        emp = _text(row.get("employee_no"))
+        try:
+            day = int(float(row.get("day")))
+        except (TypeError, ValueError):
+            continue
+        if not emp:
+            continue
+        raw_h = row.get("hours")
+        hours = None
+        if raw_h is not None and not pd.isna(raw_h) and _text(raw_h) != "":
+            try:
+                hours = float(raw_h)
+            except (TypeError, ValueError):
+                hours = None
+        out[(emp, day)] = {
+            "hours": hours,
+            "verified": "Y" if _text(row.get("verified")).upper() in {"Y", "是", "TRUE", "1"} else "N",
+            "note": _text(row.get("note")),
+        }
+    if key is not None and _PT.get("key") == key:
+        _PT["checks"] = dict(out)
+    return out
+
+
+def _write_pt(info, lines, meta, checks=None):
+    from payroll.pay.pt_verify import CHECK_COLUMNS
+
+    path = pt_path(info)
+    if checks is None:
+        checks = _load_checks_frame(path)
+    elif not isinstance(checks, pd.DataFrame):
+        checks = pd.DataFrame(checks, columns=CHECK_COLUMNS)
     path.parent.mkdir(parents=True, exist_ok=True)
     temp = path.with_name(path.stem + "._new.xlsx")
     with pd.ExcelWriter(temp, engine="openpyxl") as writer:
         lines.to_excel(writer, sheet_name="lines", index=False)
         meta.to_excel(writer, sheet_name="meta", index=False)
+        checks.to_excel(writer, sheet_name="checks", index=False)
     try:
         os.replace(temp, path)
     except PermissionError as error:
         raise SystemExit(f"請先關閉 Excel 中的 {path.name}，然後再儲存。") from error
+    _PT.clear()
+
+
+def save_pt_checks(info, updates):
+    """Save per-day PT verification hours/flags in pay_table_pt.xlsx."""
+    from payroll.pay.pt_verify import CHECK_COLUMNS, quantize_quarter
+
+    lines, meta = load_pt(info)
+    existing = load_pt_checks(info)
+    for item in updates:
+        emp = _text(item.get("employee_no"))
+        try:
+            day = int(item.get("day"))
+        except (TypeError, ValueError):
+            continue
+        if not emp:
+            continue
+        raw_h = item.get("hours")
+        hours = float(quantize_quarter(raw_h)) if raw_h is not None and not pd.isna(raw_h) and _text(raw_h) != "" else None
+        verified = "Y" if (item.get("verified") is True or _text(item.get("verified")).upper() in {"Y", "是", "TRUE", "1"}) else "N"
+        existing[(emp, day)] = {
+            "hours": hours,
+            "verified": verified,
+            "note": _text(item.get("note")),
+        }
+    rows = [
+        {"employee_no": emp, "day": day, **data}
+        for (emp, day), data in sorted(existing.items())
+    ]
+    _write_pt(info, lines, meta, checks=pd.DataFrame(rows, columns=CHECK_COLUMNS))
 
 
 def save_pt_lines(info, records):
@@ -261,6 +352,22 @@ def _load_facts(info, facts):
     return pd.read_excel(path, engine="openpyxl")
 
 
+def _load_days(info, days):
+    if days is not None:
+        return days
+    from payroll.ingest.store import cached_frame
+    stored = cached_frame("days", info["key"])
+    if stored is not None:
+        return stored
+    path = info["system"] / "days.xlsx"
+    if not path.exists():
+        return None
+    try:
+        return pd.read_excel(path, engine="openpyxl")
+    except Exception:
+        return None
+
+
 def _hours_by_day(facts, names, year, month):
     days = {}
     if facts is None or facts.empty or not names or "name" not in facts.columns:
@@ -338,14 +445,25 @@ def _shop_label(department, company):
     return text.split("-")[0].strip().split()[0]
 
 
-def build_pt(info, staff, facts=None, lines=None):
+def build_pt(info, staff, facts=None, lines=None, days=None):
     """One row per part-time person employed this month."""
+    from payroll.pay.pt_verify import pt_days_and_checks
+
+    use_days = days is not None or facts is None
     facts = _load_facts(info, facts)
+    days_frame = _load_days(info, days) if use_days else None
     if lines is None:
         lines, _meta = load_pt(info)
+    saved_checks = load_pt_checks(info) if days_frame is not None else {}
     saved = {_text(row.get("employee_no")): row for row in lines.to_dict("records")}
     people = staff[employed_in(staff, info) & staff["part_time"]].to_dict("records")
-    fact_names = [] if facts is None or facts.empty or "name" not in facts.columns else facts["name"].astype(str).unique()
+    fact_names = [] if facts is None or facts.empty or "name" not in facts.columns else list(facts["name"].astype(str).unique())
+    if days_frame is not None and not days_frame.empty and "Name" in days_frame.columns:
+        seen = set(fact_names)
+        for name in days_frame["Name"].astype(str).unique():
+            if name not in seen:
+                fact_names.append(name)
+                seen.add(name)
     fact_shops = {}
     if facts is not None and not facts.empty and {"name", "shop"} <= set(facts.columns):
         for fname, group in facts.groupby(facts["name"].astype(str)):
@@ -364,8 +482,15 @@ def build_pt(info, staff, facts=None, lines=None):
         rate = Decimal(str(_num(stored.get("rate"), 60)))
         extra = Decimal(str(_num(stored.get("extra_hours"), 0)))
         pay = _text(stored.get("pay_this")) != "N" and number not in paid_early
-        days = _hours_by_day(facts, linked.get(number, []), info["year"], info["month"])
-        hours = sum(days.values(), Decimal("0"))
+        if days_frame is not None and not days_frame.empty:
+            day_map, checks = pt_days_and_checks(
+                days_frame, linked.get(number, []), info["year"], info["month"],
+                number, saved_checks, shift_hours,
+            )
+        else:
+            day_map = _hours_by_day(facts, linked.get(number, []), info["year"], info["month"])
+            checks = []
+        hours = sum(day_map.values(), Decimal("0"))
         total_hours = hours + extra
         if total_hours < 0:
             total_hours = Decimal("0")
@@ -394,7 +519,9 @@ def build_pt(info, staff, facts=None, lines=None):
             "transfer": transfer,
             "bank": _text(stored.get("bank")),
             "account": _text(stored.get("account")),
-            "days": {day: float(amount) for day, amount in days.items()},
+            "days": {day: float(amount) for day, amount in day_map.items()},
+            "checks": checks,
+            "unverified": sum(1 for item in checks if not item["verified"]),
         })
     rows.sort(key=lambda row: (row["company"], row["name_en"] or row["name_zh"], row["employee_no"]))
     return rows
@@ -513,7 +640,7 @@ def summary_book(info, company, rows, reference):
             cell.alignment = center
             cell.border = grid
             if amount:
-                cell.number_format = "0.#"
+                cell.number_format = "0.##"
                 day_sum += float(amount)
             if fill:
                 cell.fill = fill
@@ -523,7 +650,7 @@ def summary_book(info, company, rows, reference):
         tot_cell.border = grid
         tot_cell.fill = total_col_fill
         if day_sum:
-            tot_cell.number_format = "0.#"
+            tot_cell.number_format = "0.##"
         sheet.row_dimensions[excel_row].height = 15
 
     base = 4 + month_days
@@ -579,7 +706,7 @@ def summary_book(info, company, rows, reference):
                 cell.font = total_font if is_bold else body_font
                 cell.alignment = center
                 if val is not None:
-                    cell.number_format = "0.#"
+                    cell.number_format = "0.##"
                     total_val += float(val)
             else:
                 cell.font = note_font
@@ -596,7 +723,7 @@ def summary_book(info, company, rows, reference):
             tot.number_format = "#,##0.00"
         elif has_total and kind == "hours":
             tot.alignment = center
-            tot.number_format = "0.#"
+            tot.number_format = "0.##"
         else:
             tot.alignment = center
 

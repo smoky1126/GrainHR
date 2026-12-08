@@ -195,10 +195,68 @@ def test_duplicate_nickname_links_after_chinese_name_match():
         raise SystemExit(f"second Kelly hours wrong: {rows['SPKPT030']}")
 
 
+def test_pt_actual_punch_quarter_hour_and_verification():
+    from payroll.pay.part_time import save_pt_checks
+
+    home = scratch_dir("pt-verify")
+    os.environ["PAYROLL_HOME"] = str(home)
+    try:
+        info = parse_month("2026-11")
+        info["system"].mkdir(parents=True, exist_ok=True)
+        staff = pd.DataFrame([
+            _staff_row("R1", "甲", "PERSON A", "Kelly", "S1 - Retail", "兼職", datetime(2020, 1, 5)),
+        ])
+        facts = pd.DataFrame([
+            {"shop": "S1_Retail", "name": "Kelly (PT)", "date": "2026-11-01", "roster": "08:30-17:00"},
+            {"shop": "S1_Retail", "name": "Kelly (PT)", "date": "2026-11-02", "roster": "15:45-21:45"},
+            {"shop": "S1_Retail", "name": "Kelly (PT)", "date": "2026-11-03", "roster": "07:30-17:00"},
+            {"shop": "S1_Retail", "name": "Kelly (PT)", "date": "2026-11-04", "roster": "07:30-17:00"},
+            {"shop": "S1_Retail", "name": "Kelly (PT)", "date": "2026-11-05", "roster": "08:30-21:15"},
+        ])
+        days = pd.DataFrame([
+            # Early arrival + 2m after end -> exact 8.5h, no flag
+            {"Name": "Kelly (PT)", "Date": "2026-11-01", "Roster cell": "08:30-17:00",
+             "DAKA in": "8:06", "DAKA out": "17:02", "Status": "正常"},
+            # Late 37m -> 5h23m -> 5.25h, flagged
+            {"Name": "Kelly (PT)", "Date": "2026-11-02", "Roster cell": "15:45-21:45",
+             "DAKA in": "16:22", "DAKA out": "21:45", "Status": "遲到 37 分鐘"},
+            # Out 17:06 on 17:00 -> 9.5h, no flag
+            {"Name": "Kelly (PT)", "Date": "2026-11-03", "Roster cell": "07:30-17:00",
+             "DAKA in": "7:30", "DAKA out": "17:06", "Status": "正常"},
+            # Out 17:15 on 17:00 -> +15m OT -> 9.75h, flagged
+            {"Name": "Kelly (PT)", "Date": "2026-11-04", "Roster cell": "07:30-17:00",
+             "DAKA in": "7:28", "DAKA out": "17:15", "Status": "正常"},
+            # Missing clock-out flagged in status -> incomplete, defaults to roster 12.75h
+            {"Name": "Kelly (PT)", "Date": "2026-11-05", "Roster cell": "08:30-21:15",
+             "DAKA in": "8:25", "DAKA out": "13:58", "Status": "下班缺卡"},
+        ])
+        row = build_pt(info, staff, facts, days=days)[0]
+        if row["days"] != {1: 8.5, 2: 5.25, 3: 9.5, 4: 9.75, 5: 12.75}:
+            raise SystemExit(f"unexpected PT day hours: {row['days']}")
+        if row["unverified"] != 3 or [c["day"] for c in row["checks"]] != [2, 4, 5]:
+            raise SystemExit(f"unexpected checks: {row['checks']}")
+        if row["checks"][2]["complete"] or row["checks"][2]["punch_hours"] is not None:
+            raise SystemExit(f"missing clock-out should be incomplete: {row['checks'][2]}")
+
+        save_pt_checks(info, [
+            {"employee_no": "R1", "day": 2, "hours": 5.25, "verified": True},
+            {"employee_no": "R1", "day": 4, "hours": 9.5, "verified": True},
+            {"employee_no": "R1", "day": 5, "hours": 12.75, "verified": True},
+        ])
+        # Saving PT rate/lines must preserve checks!
+        save_pt_lines(info, [{"employee_no": "R1", "rate": 70, "scheme": "mpf", "pay_this": "Y"}])
+        after = build_pt(info, staff, facts, days=days)[0]
+        if after["unverified"] != 0 or after["days"][4] != 9.5 or after["rate"] != 70:
+            raise SystemExit(f"checks were not kept after saving lines: {after}")
+    finally:
+        os.environ.pop("PAYROLL_HOME", None)
+
+
 if __name__ == "__main__":
     test_hours_rate_and_mpf()
     test_summary_keeps_the_companies_apart()
     test_summary_print_layout_and_totals()
     test_duplicate_nickname_links_after_chinese_name_match()
+    test_pt_actual_punch_quarter_hour_and_verification()
     test_saved_rate_is_kept()
     print("part-time ok")
