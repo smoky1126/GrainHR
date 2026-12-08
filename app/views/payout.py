@@ -383,12 +383,32 @@ def _pt_payout(info, readonly):
                 stored = pt_reference(info, company)
                 if stored:
                     st.text_input(
-                        f"{label}交易編號（已鎖定）",
+                        f"{label}交易編號",
                         value=stored,
                         disabled=True,
                         key=f"ptref-locked-{info['key']}-{company}-{stored}",
                     )
-                    st.caption("✓ 交易編號已永久儲存並鎖定。")
+                    st.caption("✓ 交易編號已儲存並鎖定。")
+                    if not readonly and st.toggle("修改交易編號", key=f"ptref-unlock-{info['key']}-{company}"):
+                        updated_ref = st.text_input(
+                            f"新的{label}交易編號",
+                            value=stored,
+                            key=f"ptref-edit-{info['key']}-{company}",
+                        )
+                        if st.button(
+                            f"更新{label}交易編號",
+                            key=f"update-ptref-{company}",
+                            disabled=not _text(updated_ref) or _text(updated_ref) == stored,
+                        ):
+                            try:
+                                set_pt_reference(info, company, updated_ref, force=True)
+                                clear_pt_cache()
+                            except SystemExit as error:
+                                st.error(str(error))
+                            else:
+                                st.session_state.pop(f"ptref-unlock-{info['key']}-{company}", None)
+                                st.toast("交易編號已更新")
+                                st.rerun()
                 else:
                     typed = st.text_input(
                         f"{label}交易編號",
@@ -407,9 +427,9 @@ def _pt_payout(info, readonly):
                         except SystemExit as error:
                             st.error(str(error))
                         else:
-                            st.toast("交易編號已永久儲存並鎖定")
+                            st.toast("交易編號已儲存")
                             st.rerun()
-                    st.warning(f"{label}未填交易編號。儲存後會永久鎖定。")
+                    st.warning(f"{label}未填交易編號。總表上的交易編號會是空白。")
                 ready_key = f"pt-summary-{info['key']}-{company}-{stored}"
                 if st.button(f"準備{label}總表", icon=":material/table_view:", key=f"pt-prep-{company}", width="stretch"):
                     payload = summary_book(info, company, rows, stored)
