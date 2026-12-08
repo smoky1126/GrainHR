@@ -7,7 +7,6 @@ from pathlib import Path
 import streamlit as st
 
 from app.components.cards import empty_state, page_header
-from app.components.theme import inject, show_logo
 from app.context import _context, _month_label
 from payroll.core.excel_io import read_excel
 from payroll.core.history import attendance_workbook, is_issued, saved_files, slip_folders
@@ -91,7 +90,23 @@ def _size(paths):
     return f"{total} B"
 
 
+def _dedupe_paths(paths):
+    seen = set()
+    unique = []
+    for item in paths:
+        if not item:
+            continue
+        path = Path(item)
+        key = str(path.resolve()) if path.exists() else str(path)
+        if key in seen:
+            continue
+        seen.add(key)
+        unique.append(path)
+    return unique
+
+
 def _file_card(title, paths, key):
+    paths = _dedupe_paths(paths)
     if not paths:
         return
     with st.container(border=True):
@@ -100,14 +115,14 @@ def _file_card(title, paths, key):
         documents = [path for path in paths if path.suffix.lower() in {".docx", ".xlsx"}]
         pdfs = [path for path in paths if path.suffix.lower() == ".pdf"]
         others = [path for path in paths if path not in documents and path not in pdfs]
-        for path in documents + others:
-            _download(path, f"{key}-{path.name}")
+        for index, path in enumerate(documents + others):
+            _download(path, f"{key}-{index}-{path.name}")
         if pdfs:
             box = st.expander(f"個別糧單（{len(pdfs)}）", on_change="rerun")
             if box.open:
                 with box:
-                    for path in pdfs:
-                        _download(path, f"{key}-pdf-{path.name}")
+                    for index, path in enumerate(pdfs):
+                        _download(path, f"{key}-pdf-{index}-{path.name}")
         if len(paths) > 1:
             _zip_button(paths, f"{key}-zip", title)
 
@@ -144,8 +159,6 @@ def page_records():
     from app.access import current_role, see_pay
     from payroll.core.access import hide_office_file
 
-    inject()
-    show_logo()
     info, _readonly, _draft, _staff, _table = _context(payroll=False)
     issued = is_issued(info["key"])
     page_header(
@@ -163,7 +176,9 @@ def page_records():
         path for path in saved_files(info)
         if not hide_office_file(path.name, role)
     ]
-    _file_card("考勤和計算檔", ([check] if check else []) + kept, f"kept-{info['key']}")
+    kept_names = {path.name for path in kept}
+    extra = [check] if check and check.name not in kept_names else []
+    _file_card("考勤和計算檔", extra + kept, f"kept-{info['key']}")
     folders = slip_folders(info["year"], info["month"])
     shown = False
     for label, folder in folders:
