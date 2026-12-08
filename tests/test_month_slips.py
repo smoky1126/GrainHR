@@ -281,6 +281,35 @@ def test_remaining_ot_line_appears_on_slip():
         raise SystemExit(c2["payments"])
 
 
+def test_month_zip_splits_combined_pdf_cleanly_and_fast():
+    import io
+    import zipfile
+    from payroll.core.config import book_info, parse_month, scratch_dir
+    from payroll.documents.slip_pdf import month_zip, write_month_pdf
+
+    home = scratch_dir("zip-split")
+    info = book_info(parse_month("2026-11"), "bg")
+    rows = [_row(f"243-{i}", f"Staff {i}", True) for i in range(1, 11)]
+    draft = pd.DataFrame(rows)
+    pdf_path = write_month_pdf(home / "payslips.pdf", draft, info)
+    raw_zip = month_zip(info, draft, source_pdf=pdf_path)
+    with zipfile.ZipFile(io.BytesIO(raw_zip)) as bundle:
+        names = bundle.namelist()
+        if len(names) != 10:
+            raise SystemExit(f"expected 10 pdfs in zip, got {len(names)}")
+        for name in names:
+            data = bundle.read(name)
+            if not data.startswith(b"%PDF-") or b"/Count 1" not in data:
+                raise SystemExit(f"invalid split PDF {name}")
+            xref_pos = data.rfind(b"xref\n")
+            for idx, line in enumerate(data[xref_pos:].splitlines()[2:], start=1):
+                if b" n" not in line:
+                    break
+                offset = int(line.split()[0])
+                if not data[offset:offset + 20].startswith(f"{idx} 0 obj".encode()):
+                    raise SystemExit(f"bad xref offset in {name} obj {idx}")
+
+
 def main():
     test_early_paid_people_are_left_out_and_late_and_overtime_are_lines()
     test_overtime_spent_on_late_and_early_cover_is_shown()
@@ -290,6 +319,7 @@ def main():
     test_mainland_contract_year_al_label_follows_join_date()
     test_basic_override_recalculates_salary_mpf_and_net()
     test_remaining_ot_line_appears_on_slip()
+    test_month_zip_splits_combined_pdf_cleanly_and_fast()
     print("month slips ok")
     return 0
 

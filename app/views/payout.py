@@ -209,7 +209,7 @@ def step_pay(info, status, draft, readonly):
                     st.caption(f"已提前出糧，不在這份糧單：{'、'.join(paid_early)}")
                 slips = made_slips(booked)
                 if slips is not None:
-                    from payroll.documents.slip_pdf import month_file_name, write_month_zip
+                    from payroll.documents.slip_pdf import month_file_name, month_zip
                     slip_path = slips
                     pdf = slips.suffix.lower() == ".pdf"
 
@@ -224,25 +224,15 @@ def step_pay(info, status, draft, readonly):
                     )
                     if pdf and draft is not None and "book" in getattr(draft, "columns", []):
                         mine = draft[draft["book"].astype(str).eq(book)]
-                        zip_path = slip_path.with_suffix(".zip")
-                        zip_fresh = (
-                            zip_path.exists()
-                            and zip_path.stat().st_mtime >= slip_path.stat().st_mtime - 1
-                        )
-                        if zip_fresh:
-                            def _zip_bytes(target=zip_path):
-                                return target.read_bytes()
 
-                            st.download_button(
-                                f"下載{label}個人糧單（zip）", data=_zip_bytes,
-                                file_name=month_file_name(info, label, "zip"), mime="application/zip",
-                                key=f"zip-{book}", on_click="ignore",
-                            )
-                        elif st.button(f"準備{label}個人糧單（zip）", key=f"prep-zip-{book}"):
-                            with st.spinner(f"正在打包{label}個人糧單（zip）…"):
-                                write_month_zip(zip_path, mine, booked)
-                            st.toast(f"{label}個人糧單（zip）已準備好")
-                            st.rerun()
+                        def _zip_bytes(rows=mine, target=booked, src=slip_path):
+                            return month_zip(target, rows, source_pdf=src)
+
+                        st.download_button(
+                            f"下載{label}個人糧單（zip）", data=_zip_bytes,
+                            file_name=month_file_name(info, label, "zip"), mime="application/zip",
+                            key=f"zip-{book}", on_click="ignore",
+                        )
                 if book == "bg":
                     summary = info["output"] / "allowance_summary.xlsx"
                     if summary.exists():
