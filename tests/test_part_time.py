@@ -177,9 +177,28 @@ def test_summary_print_layout_and_totals():
     book.close()
 
 
+def test_duplicate_nickname_links_after_chinese_name_match():
+    info = parse_month("2026-11")
+    staff = pd.DataFrame([
+        _staff_row("RPT001", "甲一", "PERSON ONE", "Kelly", "S1 - Retail", "兼職", datetime(2020, 1, 5)),
+        _staff_row("SPKPT030", "甲二", "PERSON TWO", "Kelly", "S2 - Bread", "兼職", datetime(2026, 11, 16)),
+    ])
+    facts = pd.DataFrame([
+        {"shop": "S1_Retail", "name": "Kelly (PT)", "date": datetime(2026, 11, 1), "roster": "07:30-17:00"},
+        {"shop": "S1_Retail", "name": "Kelly (PT)", "date": datetime(2026, 11, 7), "roster": "07:30-17:00"},
+        {"shop": "S2_Bread", "name": "甲二 (PT)", "date": datetime(2026, 11, 16), "roster": "07:00-16:00"},
+    ])
+    rows = _by_number(build_pt(info, staff, facts, pd.DataFrame(columns=["employee_no"])))
+    if abs(rows["RPT001"]["hours"] - 19.0) > 0.001:
+        raise SystemExit(f"first Kelly lost her hours: {rows['RPT001']}")
+    if abs(rows["SPKPT030"]["hours"] - 9.0) > 0.001:
+        raise SystemExit(f"second Kelly hours wrong: {rows['SPKPT030']}")
+
+
 if __name__ == "__main__":
     test_hours_rate_and_mpf()
     test_summary_keeps_the_companies_apart()
     test_summary_print_layout_and_totals()
+    test_duplicate_nickname_links_after_chinese_name_match()
     test_saved_rate_is_kept()
     print("part-time ok")

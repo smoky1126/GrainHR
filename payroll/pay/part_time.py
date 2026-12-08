@@ -71,9 +71,29 @@ def _strip_pt(name):
     return _PT_TAIL.sub("", _text(name)).strip()
 
 
-def link_facts(people, fact_names):
-    """Which roster names belong to each part-time employee."""
+def _shop_matches(department, shops):
+    dept = _text(department).upper()
+    if not dept or not shops:
+        return False
+    from payroll.attendance.days import shop_code
+    dept_token = re.split(r"[\s\-–/]+", dept)[0]
+    codes = {shop_code(s).upper() for s in shops if _text(s)} | {
+        re.split(r"[_\s\-–/]+", _text(s).upper())[0] for s in shops if _text(s)
+    }
+    codes.discard("")
+    return bool(dept_token and dept_token in codes)
+
+
+def link_facts(people, fact_names, fact_shops=None):
+    """Which roster names belong to each part-time employee.
+
+    Match Chinese names first, then nickname hints. When two PT staff share a
+    nickname (e.g. two Kellys), prefer the one not already linked by Chinese
+    name, then the one whose department matches the roster shop, then the one
+    with a department filled in.
+    """
     assigned = {_text(person.get("employee_no")): [] for person in people}
+    pending = []
     for fact in fact_names:
         key = _strip_pt(fact)
         if not key:
@@ -84,14 +104,24 @@ def link_facts(people, fact_names):
             continue
         if len(zh_hits) > 1:
             continue
-        hint_hits = []
-        for person in people:
-            hint = _text(person.get("roster_hint"))
-            if hint and hint.lower() == key.lower():
-                hint_hits.append(person)
+        pending.append((fact, key))
+    for fact, key in pending:
+        hint_hits = [
+            person for person in people
+            if _text(person.get("roster_hint")).lower() == key.lower()
+        ]
         chosen = hint_hits
-        if len(hint_hits) > 1:
-            named = [person for person in hint_hits if _text(person.get("department"))]
+        if len(chosen) > 1:
+            unmatched = [person for person in chosen if not assigned.get(_text(person.get("employee_no")))]
+            if unmatched:
+                chosen = unmatched
+        if len(chosen) > 1 and fact_shops:
+            shops = fact_shops.get(str(fact))
+            by_shop = [person for person in chosen if _shop_matches(person.get("department"), shops)]
+            if len(by_shop) == 1:
+                chosen = by_shop
+        if len(chosen) > 1:
+            named = [person for person in chosen if _text(person.get("department"))]
             chosen = named if len(named) == 1 else []
         if len(chosen) == 1:
             assigned[_text(chosen[0].get("employee_no"))].append(str(fact))
@@ -316,7 +346,11 @@ def build_pt(info, staff, facts=None, lines=None):
     saved = {_text(row.get("employee_no")): row for row in lines.to_dict("records")}
     people = staff[employed_in(staff, info) & staff["part_time"]].to_dict("records")
     fact_names = [] if facts is None or facts.empty or "name" not in facts.columns else facts["name"].astype(str).unique()
-    linked = link_facts(people, fact_names)
+    fact_shops = {}
+    if facts is not None and not facts.empty and {"name", "shop"} <= set(facts.columns):
+        for fname, group in facts.groupby(facts["name"].astype(str)):
+            fact_shops[fname] = {_text(s) for s in group["shop"].dropna().unique() if _text(s)}
+    linked = link_facts(people, fact_names, fact_shops=fact_shops)
     from payroll.pay.early import early_employee_nos
     paid_early = early_employee_nos(info)
     rows = []
