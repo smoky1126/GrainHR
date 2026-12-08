@@ -54,15 +54,15 @@ def step_problems(info, status, draft, readonly):
     people = status.get("people")
     if people is None:
         people = problem_people(draft)
-    pt_rows = []
+    pt_rows_list = []
     try:
-        from payroll.pay.part_time import PT_BOOKS, build_pt
-        from payroll.staff.staff import load_staff
-        pt_rows = build_pt(info, load_staff())
+        from app.context import pt_rows
+        from payroll.pay.part_time import PT_BOOKS
+        pt_rows_list = pt_rows(info)
     except SystemExit:
         PT_BOOKS = {}
-    pt_unverified = sum(row.get("unverified", 0) for row in pt_rows if row.get("pay_this") == "Y")
-    pt_has_checks = any(row.get("checks") for row in pt_rows if row.get("pay_this") == "Y")
+    pt_unverified = sum(row.get("unverified", 0) for row in pt_rows_list if row.get("pay_this") == "Y")
+    pt_has_checks = any(row.get("checks") for row in pt_rows_list if row.get("pay_this") == "Y")
     if (people is None or len(people) == 0) and not pt_has_checks:
         _mark("4. 審核", "done", "沒有需要處理的問題。")
         return draft
@@ -91,7 +91,7 @@ def step_problems(info, status, draft, readonly):
     ready = waiting.drop(index=pending.index) if wait_count else waiting
     if pending is not None and len(pending):
         st.warning(f"有 {len(pending)} 人的加班備註、缺勤、CCTV 或寫字樓遲到未確認，全部批准會跳過他們。")
-    if not readonly and ready is not None and len(ready) and st.button("全部批准"):
+    if not readonly and ready is not None and len(ready) and st.button("全部批准", icon=":material/done_all:"):
         pairs = []
         from app.access import books as visible_books
         for book in visible_books():
@@ -107,37 +107,56 @@ def step_problems(info, status, draft, readonly):
         for book, label in visible_books().items():
             group = people[people["book"].astype(str).eq(book)] if "book" in people.columns else people.iloc[0:0]
             if len(group):
-                chosen.append((book, label, group))
+                left_n = int((~group["approved"].astype(str).str.strip().str.upper().isin(["Y", "是"])).sum())
+                chosen.append((book, f"{label} ({left_n})" if left_n else label, group))
         if not chosen and "book" not in people.columns:
-            chosen = [("bg", BOOKS["bg"], people)]
-    tab_labels = [label for _book, label, _group in chosen]
-    show_pt_tab = bool(pt_rows)
+            left_n = int((~people["approved"].astype(str).str.strip().str.upper().isin(["Y", "是"])).sum())
+            chosen = [("bg", f"{BOOKS['bg']} ({left_n})" if left_n else BOOKS["bg"], people)]
+    show_pt_tab = bool(pt_rows_list)
+    section_keys = [book for book, _label, _group in chosen] + (["pt"] if show_pt_tab else [])
+    section_labels = {book: label for book, label, _group in chosen}
     if show_pt_tab:
-        tab_labels.append(f"兼職（{pt_unverified} 未核對）" if pt_unverified else "兼職")
-    if tab_labels:
-        tabs = st.tabs(tab_labels)
-        for tab, (book, _label, group) in zip(tabs[:len(chosen)], chosen):
-            with tab:
-                view = st.segmented_control(
-                    "顯示", ["未批准", "全部", "已批准"], default="未批准", key=f"review-view-{book}",
-                ) or "未批准"
-                approved_mask = group["approved"].astype(str).str.strip().str.upper().isin(["Y", "是"])
-                pending_rows = group[~approved_mask]
-                done_rows = group[approved_mask]
-                shown = pending_rows if view == "未批准" else done_rows if view == "已批准" else group
-                if view == "全部":
-                    st.caption("要再改已批准的人，先關掉批准。")
-                _review_one(info, book, shown, readonly)
-        if show_pt_tab:
+        section_labels["pt"] = f"兼職 ({pt_unverified})" if pt_unverified else "兼職"
+    if section_keys:
+        active_key = st.segmented_control(
+            "審核範圍",
+            section_keys,
+            format_func=lambda k: section_labels[k],
+            default=section_keys[0],
+            key=f"review-book-{info['key']}",
+            label_visibility="collapsed",
+        ) or section_keys[0]
+        if active_key == "pt":
             from app.views.salary_editor import _pt_verify_panel
-            with tabs[-1]:
-                st.caption("工時按實際打卡計算，以 0.25 小時（15 分鐘）為單位；核對完成後才能在「出糧」下載兼職過數 CSV。")
-                for company, comp_label in PT_BOOKS.items():
-                    comp_rows = [row for row in pt_rows if row["company"] == company]
-                    if not comp_rows:
-                        continue
-                    st.markdown(f"**{comp_label}**")
-                    _pt_verify_panel(info, company, comp_rows, readonly, key_prefix="review")
+            st.caption("工時按實際打卡計算，以 0.25 小時（15 分鐘）為單位；核對完成後才能在「出糧」下載兼職過數 CSV。")
+            for company, comp_label in PT_BOOKS.items():
+                comp_rows = [row for row in pt_rows_list if row["company"] == company]
+                if not comp_rows:
+                    continue
+                st.markdown(f"**{comp_label}**")
+                _pt_verify_panel(info, company, comp_rows, readonly, key_prefix="review")
+        else:
+            book, _label, group = next(item for item in chosen if item[0] == active_key)
+            approved_mask = group["approved"].astype(str).str.strip().str.upper().isin(["Y", "是"])
+            pending_rows = group[~approved_mask]
+            done_rows = group[approved_mask]
+            view_labels = {
+                "pending": f"未批准 ({len(pending_rows)})",
+                "all": f"全部 ({len(group)})",
+                "done": f"已批准 ({len(done_rows)})",
+            }
+            view = st.segmented_control(
+                "顯示",
+                ["pending", "all", "done"],
+                format_func=lambda k: view_labels[k],
+                default="pending",
+                key=f"review-view-{book}",
+                label_visibility="collapsed",
+            ) or "pending"
+            shown = pending_rows if view == "pending" else done_rows if view == "done" else group
+            if view == "all":
+                st.caption("要再改已批准的人，先關掉批准。")
+            _review_one(info, book, shown, readonly)
     return draft
 
 

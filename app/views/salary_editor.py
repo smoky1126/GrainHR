@@ -1,9 +1,9 @@
 import pandas as pd
 import streamlit as st
 
-from app.context import _show_choice, _text
+from app.context import _show_choice, _text, clear_pt_cache, pt_rows
 from payroll.core.labels import NEW_JOINER, PAY_HEADINGS, SCHEME, SCHEME_STORED, SECTION, YES
-from payroll.pay.part_time import PT_BOOKS, build_pt, save_pt_checks, save_pt_lines
+from payroll.pay.part_time import PT_BOOKS, save_pt_checks, save_pt_lines
 from payroll.pay.payroll import pay_sheet_rows
 from payroll.pay.review import apply_pay
 from payroll.staff.staff import ensure_pay_table, load_staff
@@ -104,6 +104,7 @@ def _pt_verify_panel(info, company, shown, readonly, key_prefix="salary"):
                 for row in edited.to_dict("records")
             ]
             save_pt_checks(info, updates)
+            clear_pt_cache()
             st.toast("已儲存兼職核對結果")
             st.rerun()
         elif bulk_btn:
@@ -119,6 +120,7 @@ def _pt_verify_panel(info, company, shown, readonly, key_prefix="salary"):
             ]
             if updates:
                 save_pt_checks(info, updates)
+                clear_pt_cache()
                 st.toast(f"已按打卡時數確認 {len(updates)} 筆（缺卡紀錄請逐筆核對）")
                 st.rerun()
 
@@ -132,8 +134,7 @@ def _pt_editor(info, readonly):
         "其他時數用來加減工時，例如無薪休息。"
     )
     try:
-        staff = load_staff()
-        rows = build_pt(info, staff)
+        rows = pt_rows(info)
     except SystemExit as error:
         st.error(str(error))
         return
@@ -187,6 +188,7 @@ def _pt_editor(info, readonly):
         row["pay_this"] = "N" if _text(row.get("pay_this")) == "否" else "Y"
     try:
         save_pt_lines(info, payload)
+        clear_pt_cache()
     except SystemExit as error:
         st.error(str(error))
         return

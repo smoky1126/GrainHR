@@ -11,7 +11,7 @@ from app.state import format_pay_date, parse_pay_date, step_status
 from payroll.core.config import book_info, made_slips, parse_month
 from payroll.core.money import bonus_rule_text
 from payroll.pay.part_time import (
-    PT_BOOKS, build_pt, pt_reference, set_pt_reference, summary_book, summary_name,
+    PT_BOOKS, pt_reference, set_pt_reference, summary_book, summary_name,
 )
 from payroll.pay.review import apply_pay_date
 from payroll.pay.run import _pay_date, run_slips
@@ -202,7 +202,7 @@ def step_pay(info, status, draft, readonly):
                 if waiting:
                     names = "、".join(_text(name) for name in blocked["slip_name"].head(8))
                     st.caption(f"還有 {waiting} 人未批准（{names}），未能製作這份糧單。")
-                if not readonly and st.button(f"製作{label}糧單", disabled=waiting > 0):
+                if not readonly and st.button(f"製作{label}糧單", icon=":material/receipt_long:", disabled=waiting > 0):
                     _confirm_make_one(info["key"], book, label, format_pay_date(picked), tuple(present))
                 paid_early = _paid_early(draft, book, early_ids, early_numbers)
                 if paid_early:
@@ -220,6 +220,7 @@ def step_pay(info, status, draft, readonly):
                         f"下載{label}糧單", data=_slip_bytes,
                         file_name=month_file_name(info, label) if pdf else slips.name,
                         mime="application/pdf" if pdf else None,
+                        icon=":material/download:",
                         key=f"down-{book}", on_click="ignore",
                     )
                     if pdf and draft is not None and "book" in getattr(draft, "columns", []):
@@ -231,6 +232,7 @@ def step_pay(info, status, draft, readonly):
                         st.download_button(
                             f"下載{label}個人糧單（zip）", data=_zip_bytes,
                             file_name=month_file_name(info, label, "zip"), mime="application/zip",
+                            icon=":material/folder_zip:",
                             key=f"zip-{book}", on_click="ignore",
                         )
                 if book == "bg":
@@ -243,6 +245,7 @@ def step_pay(info, status, draft, readonly):
 
                         st.download_button(
                             "下載津貼表", data=_summary_bytes, file_name=summary.name,
+                            icon=":material/table_view:",
                             on_click="ignore",
                         )
                 if draft is not None and "book" in getattr(draft, "columns", []):
@@ -304,11 +307,12 @@ def step_pay(info, status, draft, readonly):
     return draft
 
 def _pt_payout(info, readonly):
+    from app.context import clear_pt_cache, pt_rows
     st.markdown("**兼職（另一次過數）**")
     st.caption(f"{PT_BOOKS['bg']}和 {PT_BOOKS['md']}是兩次過數，交易編號不要和全職薪金用同一個。")
     try:
         staff = load_staff()
-        rows = build_pt(info, staff)
+        rows = pt_rows(info)
     except SystemExit as error:
         st.error(str(error))
         return
@@ -340,6 +344,7 @@ def _pt_payout(info, readonly):
                 if not readonly and st.button(f"儲存{label}交易編號", key=f"save-ptref-{company}"):
                     try:
                         set_pt_reference(info, company, typed)
+                        clear_pt_cache()
                     except SystemExit as error:
                         st.error(str(error))
                     else:
@@ -348,7 +353,7 @@ def _pt_payout(info, readonly):
                 if not stored:
                     st.warning(f"{label}未填交易編號。總表上的交易編號會是空白。")
                 ready_key = f"pt-summary-{info['key']}-{company}-{stored}"
-                if st.button(f"準備{label}總表", key=f"pt-prep-{company}"):
+                if st.button(f"準備{label}總表", icon=":material/table_view:", key=f"pt-prep-{company}"):
                     st.session_state[ready_key] = summary_book(info, company, rows, stored)
                 data = st.session_state.get(ready_key)
                 if data:
@@ -356,6 +361,7 @@ def _pt_payout(info, readonly):
                         f"下載{label}總表",
                         data,
                         file_name=summary_name(info, company),
+                        icon=":material/download:",
                         key=f"pt-down-{company}",
                     )
                 else:
@@ -367,7 +373,7 @@ def _pt_payout(info, readonly):
                     )
                     more = f" 等共 {len(unverified)} 筆" if len(unverified) > 5 else ""
                     st.warning(f"請先到「審核 → 兼職」核對打卡工時，完成後才能下載過數 CSV：{sample}{more}。")
-                    st.page_link("screens/review.py", label="前往審核核對兼職工時")
+                    st.page_link("screens/review.py", label="前往審核核對兼職工時", icon=":material/fact_check:")
                 else:
                     from payroll.documents.autopay_csv import payments_from_part_time
                     from payroll.pay.early import early_employee_nos

@@ -45,7 +45,7 @@ def offer(month_key):
     label = _month_label(month_key)
     if _roster_waiting(month_key):
         st.info("正在背景讀入新的更表檔案（約一分鐘內自動完成）。")
-    if st.button("立即更新", key="ingest-now", help=f"重新讀取{label}的更表和打卡。"):
+    if st.button("立即更新", key="ingest-now", icon=":material/sync:", help=f"重新讀取{label}的更表和打卡。", width="stretch"):
         from payroll.ingest.store import Busy
         from payroll.ingest.worker import run_attached
 

@@ -142,6 +142,39 @@ def _draft(info):
         _remember(info, draft, stamp)
     return draft
 
+@st.cache_data(ttl="5m", max_entries=12, show_spinner=False)
+def _cached_pt(month_key, staff_rev, ingest_rev, pt_stamp, early_stamp):
+    del staff_rev, ingest_rev, pt_stamp, early_stamp
+    from payroll.pay.part_time import build_pt
+
+    info = parse_month(month_key)
+    return build_pt(info, load_staff())
+
+
+def pt_rows(info):
+    """Cached part-time pay rows; invalidates automatically on staff, attendance, PT, or early-pay edits."""
+    from payroll.core.excel_io import file_stamp
+    from payroll.ingest.store import revision as ingest_rev
+    from payroll.pay.part_time import pt_path
+    from payroll.staff.store import revision as staff_rev
+
+    pt_file = pt_path(info)
+    early_file = info["system"] / "early_paid.xlsx"
+    try:
+        pt_stamp = file_stamp(pt_file) if pt_file.exists() else None
+    except OSError:
+        pt_stamp = None
+    try:
+        early_stamp = file_stamp(early_file) if early_file.exists() else None
+    except OSError:
+        early_stamp = None
+    return _cached_pt(info["key"], staff_rev(), ingest_rev(), pt_stamp, early_stamp)
+
+
+def clear_pt_cache():
+    _cached_pt.clear()
+
+
 def _drafts(info):
     frames = []
     for book in BOOKS:
@@ -203,6 +236,9 @@ def refresh_rosters(info):
     st.session_state.pop("days_frame", None)
     st.session_state.pop("day_join", None)
     st.session_state.pop("draft", None)
+    st.session_state.pop("drafts", None)
+    st.session_state.pop("draft_stamps", None)
+    clear_pt_cache()
     stamp = info["daka"].stat().st_mtime if info["daka"].exists() else None
     st.session_state["auto_checked"] = stamp
     st.toast("更表已更新")
@@ -310,9 +346,14 @@ def _context(steps=False, edit=False, payroll=True, build=True):
         )
     from payroll.core.timing import step
     if not DEMO:
-        with step("ensure"):
-            from payroll.ingest.worker import ensure
-            ensure(info["key"])
+        import time as _time
+        now_t = _time.monotonic()
+        last_ensured = st.session_state.get("_ensured_month")
+        if not last_ensured or last_ensured[0] != info["key"] or now_t - last_ensured[1] > 30:
+            with step("ensure"):
+                from payroll.ingest.worker import ensure
+                ensure(info["key"])
+            st.session_state["_ensured_month"] = (info["key"], now_t)
     with step("staff"):
         staff = load_staff()
     if payroll:
@@ -367,6 +408,9 @@ def _context(steps=False, edit=False, payroll=True, build=True):
                     st.error(str(error))
                 else:
                     st.session_state.pop("draft", None)
+                    st.session_state.pop("drafts", None)
+                    st.session_state.pop("draft_stamps", None)
+                    clear_pt_cache()
                     st.session_state["dirty"] = True
                     st.rerun()
             if DEMO and st.button("重設示範"):

@@ -13,4 +13,7 @@ def offer_autopay(payments, reference, file_name, key, label):
         st.caption(f"未寫進過數檔：{listed}")
     if not text:
         return
-    st.download_button(label, text.encode("utf-8"), file_name=file_name, mime="text/csv", key=key)
+    st.download_button(
+        label, text.encode("utf-8"), file_name=file_name, mime="text/csv",
+        icon=":material/account_balance:", key=key, on_click="ignore",
+    )

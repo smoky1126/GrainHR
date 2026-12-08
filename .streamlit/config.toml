@@ -7,7 +7,7 @@ gatherUsageStats = false
 [server]
 headless = true
 address = "127.0.0.1"
-fileWatcherType = "poll"
+fileWatcherType = "none"
 
 [client]
 toolbarMode = "minimal"
@@ -15,8 +15,25 @@ showErrorDetails = "none"
 
 [theme]
 base = "light"
-primaryColor = "#C8963E"
+primaryColor = "#B88228"
 backgroundColor = "#FAF7F2"
 secondaryBackgroundColor = "#FFFFFF"
-textColor = "#3A3A3A"
+textColor = "#2B2B2B"
+linkColor = "#8A6420"
+borderColor = "#E6DFD5"
+dataframeHeaderBackgroundColor = "#F3ECE1"
+dataframeHeaderTextColor = "#2B2B2B"
+dataframeBorderColor = "#E6DFD5"
+baseRadius = "10px"
+buttonRadius = "8px"
+showWidgetBorder = true
+showSidebarBorder = true
 font = "sans serif"
+
+[theme.sidebar]
+backgroundColor = "#FFFFFF"
+secondaryBackgroundColor = "#F6F1E8"
+textColor = "#2B2B2B"
+borderColor = "#E6DFD5"
+primaryColor = "#B88228"
+linkColor = "#8A6420"

@@ -679,14 +679,27 @@ def _match_person(person, staff):
     return None
 
 
+_pay_table_cache = {}
+
+
 def ensure_pay_table(staff=None, book="bg"):
     path = pay_table_path(book)
     if path.exists():
-        from payroll.core.excel_io import read_excel
+        from payroll.core.excel_io import file_stamp, read_excel
+        try:
+            stamp = file_stamp(path)
+        except OSError:
+            stamp = None
+        key = str(path)
+        cached = _pay_table_cache.get(key)
+        if stamp is not None and cached is not None and cached[0] == stamp:
+            return cached[1].copy()
         table = read_excel(path, dtype={"employee_no": str, "staff_id": str})
         table["employee_no"] = table["employee_no"].map(_text)
         table["staff_id"] = table["staff_id"].map(_text)
-        return table
+        if stamp is not None:
+            _pay_table_cache[key] = (stamp, table)
+        return table.copy()
     if book != "bg":
         from payroll.core.labels import BOOKS
         raise SystemExit(f"找不到{BOOKS.get(book, book)}薪金表：{path}")

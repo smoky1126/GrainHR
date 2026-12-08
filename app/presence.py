@@ -10,10 +10,17 @@ KEEP = timedelta(days=1)
 
 
 def _folder():
-    from payroll.core.config import home
-    folder = home() / "presence"
-    folder.mkdir(parents=True, exist_ok=True)
-    return folder
+    """Store presence on local SSD next to the database instead of the slow Drive mount."""
+    try:
+        from payroll.ingest.store import db_path
+        folder = db_path().parent / "presence"
+        folder.mkdir(parents=True, exist_ok=True)
+        return folder
+    except Exception:
+        from payroll.core.config import home
+        folder = home() / "presence"
+        folder.mkdir(parents=True, exist_ok=True)
+        return folder
 
 
 def _safe(user):
