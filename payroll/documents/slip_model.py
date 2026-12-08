@@ -611,11 +611,13 @@ def _nickname(row):
 def _file_parts(row, info):
     """(batch, number) for the slip. A month's slips are numbered 1, 2, 3 in slip order."""
     shown = _text(row, "staff_id")
-    try:
-        from payroll.staff.staff import read_batch
-        batch = read_batch(info) if info else None
-    except (OSError, KeyError, TypeError, ValueError):
-        batch = None
+    batch = info.get("batch_override") if isinstance(info, dict) else None
+    if not batch:
+        try:
+            from payroll.staff.staff import read_batch
+            batch = read_batch(info) if info else None
+        except (OSError, KeyError, TypeError, ValueError):
+            batch = None
     if "-" not in shown:
         return "", shown
     prefix, suffix = shown.split("-", 1)
@@ -670,6 +672,8 @@ def _book_header(info):
 
 
 def _company_name(info):
+    if isinstance(info, dict) and info.get("company_override"):
+        return str(info["company_override"])
     company = _plain(_book_header(info)[0].get("company"))
     if company:
         return company

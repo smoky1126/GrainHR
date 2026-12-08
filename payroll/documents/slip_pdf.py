@@ -50,12 +50,18 @@ def write_office_pdf(path, row, info=None):
 def month_rows(info, draft):
     """People on this month's slips, each with the transaction numbers and pay date to print.
     Anyone already paid early (pay_this False) has had their slip and is left out."""
-    from payroll.staff.staff import read_refs
+    from payroll.documents.slip_model import _company_name
+    from payroll.staff.staff import read_batch, read_refs
 
     rows = draft[draft["pay_this"].astype(bool)] if "pay_this" in draft.columns else draft
     salary_ref, allowance_ref = read_refs(info)
     booked = dict(info)
     booked["pay_date_override"] = _saved_pay_date(info)
+    try:
+        booked["batch_override"] = read_batch(info)
+    except (OSError, KeyError, TypeError, ValueError):
+        booked["batch_override"] = None
+    booked["company_override"] = _company_name(info)
     shown = []
     for _, row in rows.iterrows():
         if not _text(row, "staff_id"):
@@ -71,7 +77,7 @@ def month_rows(info, draft):
 
 
 def write_month_pdf(path, draft, info):
-    """Every slip in this payroll, one page each, in the same layout as an early payment."""
+    """Every slip in this payroll, one page each, plus a sibling zip of individual PDFs."""
     from fpdf import FPDF
 
     booked, rows = month_rows(info, draft)
@@ -86,6 +92,10 @@ def write_month_pdf(path, draft, info):
     target = Path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
     pdf.output(str(target))
+    try:
+        write_month_zip(target.with_suffix(".zip"), draft, booked, prebuilt=(booked, rows))
+    except OSError:
+        pass
     return target
 
 
@@ -102,17 +112,17 @@ def write_person_pdf(info, draft, staff_id):
     return write_office_pdf(info["output"] / "個別" / slip_file_name(row, booked), row, booked)
 
 
-def month_zip(info, draft):
+def month_zip(info, draft, prebuilt=None):
     """Every slip in this payroll as its own PDF, in one zip file."""
     import io
     import zipfile
 
-    booked, rows = month_rows(info, draft)
+    booked, rows = prebuilt if prebuilt is not None else month_rows(info, draft)
     if not rows:
         raise SystemExit("這份糧單沒有要出糧的同事。")
     buffer = io.BytesIO()
     used = set()
-    with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as bundle:
+    with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED, compresslevel=1) as bundle:
         for row in rows:
             name = slip_file_name(row, booked)
             if name in used:
@@ -120,6 +130,19 @@ def month_zip(info, draft):
             used.add(name)
             bundle.writestr(name, bytes(_document(row, booked).output()))
     return buffer.getvalue()
+
+
+def write_month_zip(path, draft, info, prebuilt=None):
+    """Build and atomically save the individual-slips zip on disk for instant downloads."""
+    import os
+
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    data = month_zip(info, draft, prebuilt=prebuilt)
+    temp = target.with_name(target.stem + "._new.zip")
+    temp.write_bytes(data)
+    os.replace(temp, target)
+    return target
 
 
 _GREY = (90, 90, 90)
