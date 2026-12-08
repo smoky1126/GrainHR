@@ -505,8 +505,51 @@ def test_cells_from_book_reads_staff_after_blank_row():
         _fail(("shop banner should not be read as a person", found))
 
 
+def test_ui_only_version_bump_does_not_rebuild_attendance():
+    import pandas as pd
+    from payroll.core.config import parse_month
+    from payroll.ingest import store, worker
+
+    key = "2026-09"
+    info = parse_month(key)
+    info["rosters"].mkdir(parents=True, exist_ok=True)
+    info["daka"].write_text("姓名,日期\n", encoding="utf-8")
+    store.put_frame("facts", key, pd.DataFrame([{"name": "Ada", "date": "2026-09-01", "roster": "09:00-18:00"}]))
+    store.put_frame("draft", key, pd.DataFrame([{"staff_id": "1"}]), "bg")
+    store.meta_set(f"att_code:{key}", worker._code_digest(worker._ATTENDANCE_CODE_PATHS))
+    store.meta_set(f"pay_code:{key}", worker._code_digest(worker._PRICING_CODE_PATHS))
+    store.meta_set(f"built_with:{key}", "0.0.0-old")
+    calls = {"att": 0, "drafts": 0}
+    real = (
+        worker._import_daka, worker._import_rosters, worker._import_pay, worker._import_leave,
+        worker._rebuild_attendance, worker._rebuild_drafts, worker._drafts_ready,
+    )
+    worker._import_daka = lambda i, f: False
+    worker._import_rosters = lambda i, f: (False, set())
+    worker._import_pay = lambda i, f: False
+    worker._import_leave = lambda i, f: False
+    worker._rebuild_attendance = lambda i, b, e, only_names=None: calls.__setitem__("att", calls["att"] + 1)
+    worker._rebuild_drafts = lambda i, b, excel=False: calls.__setitem__("drafts", calls["drafts"] + 1)
+    worker._drafts_ready = lambda k: True
+    try:
+        worker._one_month(key, None, False, False)
+        if calls["att"] != 0 or calls["drafts"] != 0:
+            _fail(("unchanged attendance/pricing code should skip rebuild", calls))
+        # Pricing code change rebuilds drafts only, not attendance.
+        store.meta_set(f"pay_code:{key}", "different-pay-hash")
+        worker._one_month(key, None, False, False)
+        if calls["att"] != 0 or calls["drafts"] != 1:
+            _fail(("pricing-only code change should rebuild drafts only", calls))
+    finally:
+        (
+            worker._import_daka, worker._import_rosters, worker._import_pay, worker._import_leave,
+            worker._rebuild_attendance, worker._rebuild_drafts, worker._drafts_ready,
+        ) = real
+
+
 if __name__ == "__main__":
     test_cells_from_book_reads_staff_after_blank_row()
+    test_ui_only_version_bump_does_not_rebuild_attendance()
     test_only_a_changed_roster_name_is_recalculated()
     test_every_shop_saved_again_recalculates_only_the_edited_person()
     test_a_roster_saved_again_with_the_same_shifts_rebuilds_nothing()

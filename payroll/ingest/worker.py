@@ -422,6 +422,36 @@ def _file_inbox():
         store.meta_set("last_error", f"DAKA 檔案：{error}")
 
 
+_ATTENDANCE_CODE_PATHS = ("payroll/attendance",)
+_PRICING_CODE_PATHS = (
+    "payroll/pay/pricing.py",
+    "payroll/pay/notes.py",
+    "payroll/pay/segments.py",
+    "payroll/pay/draft.py",
+    "payroll/core/money.py",
+    "payroll/core/holidays.py",
+)
+
+
+def _code_digest(paths):
+    import hashlib
+    from payroll.core.config import CODE_ROOT
+
+    digest = hashlib.sha256()
+    for rel in sorted(paths):
+        path = CODE_ROOT / rel
+        if path.is_dir():
+            files = sorted(path.glob("*.py"))
+        elif path.is_file():
+            files = [path]
+        else:
+            continue
+        for item in files:
+            digest.update(str(item.relative_to(CODE_ROOT)).encode())
+            digest.update(item.read_bytes())
+    return digest.hexdigest()[:16]
+
+
 def _one_month(key, books, force, excel):
     from payroll.core.config import parse_month
     from payroll.core.history import is_issued
@@ -437,23 +467,32 @@ def _one_month(key, books, force, excel):
     roster_changed, changed_names = _import_rosters(info, force)
     pay_changed = _import_pay(info, force)
     leave_changed = _import_leave(info, force)
-    from payroll.core.settings import app_version
-    version = app_version()
     inputs = info["daka"].exists() and info["rosters"].exists()
-    new_code = inputs and store.meta_get(f"built_with:{key}") != version
+    has_facts = store.has_frame("facts", key)
+    att_code = _code_digest(_ATTENDANCE_CODE_PATHS)
+    pay_code = _code_digest(_PRICING_CODE_PATHS)
+    stored_att = store.meta_get(f"att_code:{key}")
+    stored_pay = store.meta_get(f"pay_code:{key}")
+    if has_facts and not stored_att and store.meta_get(f"built_with:{key}"):
+        # First pass after switching from VERSION-based checks: adopt current code hashes without a redundant rebuild.
+        store.meta_set(f"att_code:{key}", att_code)
+        store.meta_set(f"pay_code:{key}", pay_code)
+        stored_att, stored_pay = att_code, pay_code
+    new_att_code = inputs and stored_att != att_code
+    new_pay_code = inputs and stored_pay != pay_code
     roster_changed = roster_changed and changed_names != set()
     changed = daka_changed or roster_changed or pay_changed or leave_changed
-    has_facts = store.has_frame("facts", key)
     daka_due = inputs and store.meta_get(f"daka_pending:{key}") == "1" and (
         force or not _recent(store.meta_get(f"attendance_at:{key}"), DAKA_REBUILD_SECONDS)
     )
-    need_attendance = new_code or daka_due or roster_changed or not has_facts
-    need_drafts = need_attendance or pay_changed or not _drafts_ready(key)
+    need_attendance = new_att_code or daka_due or roster_changed or not has_facts
+    need_drafts = need_attendance or new_pay_code or pay_changed or not _drafts_ready(key)
     if need_attendance and inputs:
         punches_too = daka_due or store.meta_get(f"daka_pending:{key}") == "1"
-        partial = roster_changed and changed_names is not None and has_facts and not (punches_too or new_code)
+        partial = roster_changed and changed_names is not None and has_facts and not (punches_too or new_att_code)
         _rebuild_attendance(info, books, excel, only_names=changed_names if partial else None)
-        store.meta_set(f"built_with:{key}", version)
+        store.meta_set(f"att_code:{key}", att_code)
+        store.meta_set(f"pay_code:{key}", pay_code)
         store.meta_set(f"attendance_at:{key}", _now())
         if not partial:
             store.meta_set(f"daka_pending:{key}", "0")
@@ -461,6 +500,7 @@ def _one_month(key, books, force, excel):
         changed = True
     elif need_drafts and store.has_frame("facts", key):
         _rebuild_drafts(info, books, excel=False)
+        store.meta_set(f"pay_code:{key}", pay_code)
         changed = True
     if not need_attendance:
         store.meta_set(f"roster_wait:{key}", "0")
