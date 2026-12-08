@@ -59,6 +59,7 @@ def _owner_pay_editor(info, draft, readonly):
     from app.access import books as visible_books
     from app.components.format import hk
     from payroll.core.coerce import as_float as _number
+    from payroll.core.money import employee_mpf, employer_mpf
     from payroll.pay.payroll import owner_rows
     from payroll.pay.review import save_one
 
@@ -83,7 +84,8 @@ def _owner_pay_editor(info, draft, readonly):
                 staff_id = _text(row.get("staff_id"))
                 name = _text(row.get("slip_name")) or staff_id
                 current = _number(row.get("basic_salary"))
-                cols = st.columns([2.4, 1.8, 2.2])
+                scheme = _text(row.get("scheme")) or "mpf"
+                cols = st.columns([2.4, 1.8, 2.4])
                 with cols[0]:
                     st.markdown(f"**{name}**")
                     st.caption(f"{BOOKS.get(book, book)} · {staff_id}")
@@ -94,9 +96,15 @@ def _owner_pay_editor(info, draft, readonly):
                         disabled=readonly, label_visibility="collapsed",
                     )
                 with cols[2]:
-                    st.caption(
-                        f"MPF 僱員 {hk(_number(row.get('mpf_employee')))} ｜ 淨薪金 **{hk(_number(row.get('net')))}**"
-                    )
+                    if abs(entered - current) > 0.005:
+                        ee = employee_mpf(entered, scheme)
+                        er = employer_mpf(entered, scheme)
+                        net = round(entered - ee, 2)
+                    else:
+                        ee = _number(row.get("mpf_employee"))
+                        er = _number(row.get("mpf_employer"))
+                        net = _number(row.get("net"))
+                    st.caption(f"MPF 僱員 {hk(ee)} · 僱主 {hk(er)} ｜ 淨薪金 **{hk(net)}**")
                 picks.append((book, staff_id, current, entered))
             if st.form_submit_button("儲存本月老闆薪金", disabled=readonly):
                 saved = 0
@@ -105,7 +113,8 @@ def _owner_pay_editor(info, draft, readonly):
                         save_one(book_info(info, book), staff_id, {"basic_override": round(entered, 2)})
                         saved += 1
                 if saved:
-                    st.session_state.pop("draft", None)
+                    st.session_state.pop("drafts", None)
+                    st.session_state.pop("draft_stamps", None)
                     st.session_state["dirty"] = True
                     st.toast("已儲存本月老闆薪金")
                     st.rerun()
