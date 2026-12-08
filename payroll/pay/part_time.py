@@ -572,9 +572,11 @@ def summary_book(info, company, rows, reference):
     label_font = Font(name=font_name, bold=True, size=11)
     total_font = Font(name=font_name, bold=True, size=11)
     note_font = Font(name=font_name, size=10)
+    alert_font = Font(name=font_name, size=8.5)
 
     header_fill = PatternFill("solid", fgColor="D9E1F2")
     zebra_fill = PatternFill("solid", fgColor="F7F9FC")
+    alert_fill = PatternFill("solid", fgColor="FCE4D6")
     summary_fill = PatternFill("solid", fgColor="F2F2F2")
     transfer_fill = PatternFill("solid", fgColor="E2EFDA")
     total_col_fill = PatternFill("solid", fgColor="FFF2CC")
@@ -622,6 +624,10 @@ def summary_book(info, company, rows, reference):
     hdr_total.alignment = center_wrap
     hdr_total.border = header_border
 
+    missing_by_person = [
+        {c["day"]: c for c in (row.get("checks") or []) if not c.get("complete", True)}
+        for row in people
+    ]
     for day in range(1, month_days + 1):
         excel_row = 3 + day
         fill = zebra_fill if day % 2 == 0 else None
@@ -632,18 +638,34 @@ def summary_book(info, company, rows, reference):
         if fill:
             day_cell.fill = fill
         day_sum = 0.0
+        row_has_alert = False
         for index, row in enumerate(people):
             col = 2 + index
             amount = row["days"].get(day)
-            cell = sheet.cell(excel_row, col, amount if amount else None)
-            cell.font = body_font
-            cell.alignment = center
-            cell.border = grid
-            if amount:
-                cell.number_format = "0.##"
-                day_sum += float(amount)
-            if fill:
-                cell.fill = fill
+            miss = missing_by_person[index].get(day)
+            if miss is not None:
+                row_has_alert = True
+                hrs_text = f"{float(amount or 0):g}"
+                reason = miss.get("reason") or "缺卡"
+                has_any = bool(miss.get("clock_in") or miss.get("clock_out"))
+                detail = f"{miss.get('punch')}, {reason}" if has_any else reason
+                cell = sheet.cell(excel_row, col, f"{hrs_text}\n({detail})")
+                cell.font = alert_font
+                cell.alignment = center_wrap
+                cell.border = grid
+                cell.fill = alert_fill
+                if amount:
+                    day_sum += float(amount)
+            else:
+                cell = sheet.cell(excel_row, col, amount if amount else None)
+                cell.font = body_font
+                cell.alignment = center
+                cell.border = grid
+                if amount:
+                    cell.number_format = "0.##"
+                    day_sum += float(amount)
+                if fill:
+                    cell.fill = fill
         tot_cell = sheet.cell(excel_row, total_col, round(day_sum, 2) if day_sum else None)
         tot_cell.font = body_font
         tot_cell.alignment = center
@@ -651,7 +673,7 @@ def summary_book(info, company, rows, reference):
         tot_cell.fill = total_col_fill
         if day_sum:
             tot_cell.number_format = "0.##"
-        sheet.row_dimensions[excel_row].height = 15
+        sheet.row_dimensions[excel_row].height = 28 if row_has_alert else 15
 
     base = 4 + month_days
     summary_rows = [

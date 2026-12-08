@@ -248,6 +248,11 @@ def test_pt_actual_punch_quarter_hour_and_verification():
         after = build_pt(info, staff, facts, days=days)[0]
         if after["unverified"] != 0 or after["days"][4] != 9.5 or after["rate"] != 70:
             raise SystemExit(f"checks were not kept after saving lines: {after}")
+        wb = load_workbook(pd.io.common.BytesIO(summary_book(info, "bg", [after], "NB-PT")))
+        day5_text = str(wb.active.cell(3 + 5, 2).value or "")
+        if "12.75" not in day5_text or "8:25 – 13:58" not in day5_text or "下班缺卡" not in day5_text:
+            raise SystemExit(f"missing punch note should print on summary cell: {day5_text!r}")
+        wb.close()
     finally:
         os.environ.pop("PAYROLL_HOME", None)
 
