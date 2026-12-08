@@ -263,6 +263,24 @@ def test_basic_override_recalculates_salary_mpf_and_net():
         raise SystemExit((row["basic_salary"], row["mpf_employee"], row["net"]))
 
 
+def test_remaining_ot_line_appears_on_slip():
+    from payroll.documents.slip_model import slip_content
+
+    row = _row("243-23", "Staff OT", True)
+    row.update(ot_pay=0, closing_ot_hours=10.5, ot_suggest="OT (Hours): 13 + 9 – 11.5 = 10.5\n2/11 : 1.5")
+    content = slip_content(pd.Series(row), {"year": 2026, "month": 11})
+    ot_items = [item for item in content["payments"] if item[0] == "Overtime 加班費"]
+    if not ot_items or "Remaining OT 剩餘加班時數: 10.5 hr(s)" not in ot_items[0][2]:
+        raise SystemExit(content["payments"])
+
+    edited = _row("243-24", "Staff Edited", True)
+    edited.update(ot_pay=0, closing_ot_hours=2.0, ot_text="OT (Hours): 4 + 5 – 6.75 = 2.25\n10/11 : 0.5")
+    c2 = slip_content(pd.Series(edited), {"year": 2026, "month": 11})
+    ot2 = [item for item in c2["payments"] if item[0] == "Overtime 加班費"]
+    if not ot2 or "Remaining OT 剩餘加班時數: 2.25 hr(s)" not in ot2[0][2]:
+        raise SystemExit(c2["payments"])
+
+
 def main():
     test_early_paid_people_are_left_out_and_late_and_overtime_are_lines()
     test_overtime_spent_on_late_and_early_cover_is_shown()
@@ -271,6 +289,7 @@ def main():
     test_leave_dates_appear_in_slip_grid()
     test_mainland_contract_year_al_label_follows_join_date()
     test_basic_override_recalculates_salary_mpf_and_net()
+    test_remaining_ot_line_appears_on_slip()
     print("month slips ok")
     return 0
 

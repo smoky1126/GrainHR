@@ -134,6 +134,19 @@ def _minute_lines(row, info, late_pay):
     return parts
 
 
+def _remaining_ot(row):
+    """Remaining OT hours carried to next month (0 when paid out or office)."""
+    if _text(row, "book") == "admin" or _num(row, "ot_pay") > 0.009:
+        return 0.0
+    ot_text = _text(row, "ot_text")
+    if ot_text:
+        first = ot_text.splitlines()[0]
+        match = re.search(r"=\s*(\d+(?:\.\d+)?)\b", first)
+        if match:
+            return round(float(match.group(1)), 2)
+    return round(_num(row, "closing_ot_hours"), 2)
+
+
 def _overtime_lines(row, full, month_days):
     """The overtime hours for the payment column, then the pay formula when overtime is paid.
     An approval without a saved 加班備註 was paid on the system's suggestion, so that is shown.
@@ -154,6 +167,9 @@ def _overtime_lines(row, full, month_days):
         hours = round(paid * month_days * float(HOUR_STANDARD) / full * 4) / 4
         if hours and abs(overtime_pay(full, month_days, hours) - paid) < 0.05:
             lines.append(f"(${_whole(full)}/{month_days}/{_days(HOUR_STANDARD)}*{_days(hours)})")
+    remaining = _remaining_ot(row)
+    if remaining > 0:
+        lines.append(f"Remaining OT 剩餘加班時數: {_days(remaining)} hr(s)")
     return lines
 
 
@@ -403,7 +419,8 @@ def slip_content(row, info=None):
         included += other
     covered = _cover_outcome(row)
     overtime = _overtime_lines(row, full, month_days)
-    if _num(row, "ot_pay") > 0.009 or (covered and covered["used"]):
+    remaining_ot = _remaining_ot(row)
+    if _num(row, "ot_pay") > 0.009 or (covered and covered["used"]) or remaining_ot > 0:
         payments.append(("Overtime 加班費", _num(row, "ot_pay"), "\n".join(overtime)))
         included += _num(row, "ot_pay")
     paid_bonus = _num(row, "bonus_paid")
