@@ -103,11 +103,12 @@ def evaluate_pt_day(roster, clock_in, clock_out, status="", roster_hours=Decimal
 
 
 def pt_days_and_checks(days_frame, names, year, month, employee_no, saved_checks, shift_hours_fn):
-    """Compute payable day hours and verification items for one PT person from days.xlsx."""
+    """Compute payable day hours, punch times, and verification items for one PT person."""
     day_hours = {}
+    day_punches = {}
     checks = []
     if days_frame is None or days_frame.empty or not names or "Name" not in days_frame.columns:
-        return day_hours, checks
+        return day_hours, checks, day_punches
     wanted = set(names)
     subset = days_frame[days_frame["Name"].astype(str).isin(wanted)]
     today = date.today()
@@ -122,6 +123,8 @@ def pt_days_and_checks(days_frame, names, year, month, employee_no, saved_checks
         roster_h = shift_hours_fn(roster)
         if roster_h == 0 and not clock_in and not clock_out:
             continue
+        if clock_in or clock_out:
+            day_punches[when.day] = (clock_in, clock_out)
         if when > today and not clock_in and not clock_out:
             if roster_h > 0:
                 day_hours[when.day] = day_hours.get(when.day, Decimal("0")) + roster_h
@@ -155,4 +158,4 @@ def pt_days_and_checks(days_frame, names, year, month, employee_no, saved_checks
                 "note": _text(saved.get("note")) if saved else "",
             })
     checks.sort(key=lambda item: item["day"])
-    return day_hours, checks
+    return day_hours, checks, day_punches

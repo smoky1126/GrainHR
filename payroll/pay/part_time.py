@@ -483,13 +483,14 @@ def build_pt(info, staff, facts=None, lines=None, days=None):
         extra = Decimal(str(_num(stored.get("extra_hours"), 0)))
         pay = _text(stored.get("pay_this")) != "N" and number not in paid_early
         if days_frame is not None and not days_frame.empty:
-            day_map, checks = pt_days_and_checks(
+            day_map, checks, day_punches = pt_days_and_checks(
                 days_frame, linked.get(number, []), info["year"], info["month"],
                 number, saved_checks, shift_hours,
             )
         else:
             day_map = _hours_by_day(facts, linked.get(number, []), info["year"], info["month"])
             checks = []
+            day_punches = {}
         hours = sum(day_map.values(), Decimal("0"))
         total_hours = hours + extra
         if total_hours < 0:
@@ -520,6 +521,7 @@ def build_pt(info, staff, facts=None, lines=None, days=None):
             "bank": _text(stored.get("bank")),
             "account": _text(stored.get("account")),
             "days": {day: float(amount) for day, amount in day_map.items()},
+            "day_punches": day_punches,
             "checks": checks,
             "unverified": sum(1 for item in checks if not item["verified"]),
         })
@@ -572,6 +574,7 @@ def summary_book(info, company, rows, reference):
     label_font = Font(name=font_name, bold=True, size=11)
     total_font = Font(name=font_name, bold=True, size=11)
     note_font = Font(name=font_name, size=10)
+    punch_font = Font(name=font_name, size=9.5)
     alert_font = Font(name=font_name, size=8.5)
 
     header_fill = PatternFill("solid", fgColor="D9E1F2")
@@ -643,19 +646,33 @@ def summary_book(info, company, rows, reference):
             col = 2 + index
             amount = row["days"].get(day)
             miss = missing_by_person[index].get(day)
+            punches = (row.get("day_punches") or {}).get(day)
             if miss is not None:
                 row_has_alert = True
                 hrs_text = f"{float(amount or 0):g}"
                 reason = miss.get("reason") or "缺卡"
-                has_any = bool(miss.get("clock_in") or miss.get("clock_out"))
-                detail = f"{miss.get('punch')}, {reason}" if has_any else reason
-                cell = sheet.cell(excel_row, col, f"{hrs_text}\n({detail})")
+                ci, co = miss.get("clock_in") or "", miss.get("clock_out") or ""
+                if ci or co:
+                    text = f"({ci or '缺'}-{co or '缺'}) {hrs_text}\n{reason}"
+                else:
+                    text = f"{hrs_text} ({reason})"
+                cell = sheet.cell(excel_row, col, text)
                 cell.font = alert_font
                 cell.alignment = center_wrap
                 cell.border = grid
                 cell.fill = alert_fill
                 if amount:
                     day_sum += float(amount)
+            elif amount and punches and (punches[0] or punches[1]):
+                ci, co = punches[0] or "缺", punches[1] or "缺"
+                hrs_text = f"{float(amount):g}"
+                cell = sheet.cell(excel_row, col, f"({ci}-{co}) {hrs_text}")
+                cell.font = punch_font
+                cell.alignment = center
+                cell.border = grid
+                day_sum += float(amount)
+                if fill:
+                    cell.fill = fill
             else:
                 cell = sheet.cell(excel_row, col, amount if amount else None)
                 cell.font = body_font
@@ -755,15 +772,16 @@ def summary_book(info, company, rows, reference):
     last_col_letter = get_column_letter(total_col)
 
     sheet.column_dimensions["A"].width = 16
-    for col in range(2, total_col + 1):
-        sheet.column_dimensions[get_column_letter(col)].width = 15
+    for col in range(2, total_col):
+        sheet.column_dimensions[get_column_letter(col)].width = 18
+    sheet.column_dimensions[get_column_letter(total_col)].width = 14
     sheet.row_dimensions[1].height = 24
     sheet.row_dimensions[2].height = 18
     sheet.row_dimensions[3].height = max(56, max_lines * 14 + 8)
     sheet.freeze_panes = "B4"
 
-    # Page setup: A4 landscape, 1 page tall, paginated across ~8 staff per page so fonts stay large & readable.
-    pages_wide = max(1, math.ceil((len(people) + 1) / 9))
+    # Page setup: A4 landscape, 1 page tall, paginated across ~7 staff per page so fonts stay large & readable.
+    pages_wide = max(1, math.ceil((len(people) + 1) / 8))
     sheet.page_setup.orientation = sheet.ORIENTATION_LANDSCAPE
     sheet.page_setup.paperSize = sheet.PAPERSIZE_A4
     sheet.sheet_properties.pageSetUpPr.fitToPage = True
