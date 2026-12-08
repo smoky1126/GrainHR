@@ -74,13 +74,17 @@ def _restore_backup(readonly):
         except SystemExit as error:
             st.error(str(error))
             return
+        from app.context import clear_directory_cache
+        clear_directory_cache()
         st.toast("已還原員工資料。")
         st.rerun()
 
 
 def _save(action):
+    from app.context import clear_directory_cache
     with st.spinner("正在儲存…"):
         action()
+    clear_directory_cache()
     st.toast("已儲存。")
     st.rerun()
 
@@ -463,6 +467,9 @@ def _salary_dialog(row, info):
                 else:
                     set_monthly_salary(row["book_key"], row["employee_no"], amount, info=info, effective=effective)
             st.session_state.pop("draft", None)
+            from app.context import clear_directory_cache, clear_pt_cache
+            clear_directory_cache()
+            clear_pt_cache()
             st.toast("已更新薪金。")
             st.rerun()
         except SystemExit as error:
@@ -624,7 +631,8 @@ def render(info, readonly, staff, demo, month_label, salary_locked=None):
         "剩餘年假和剩餘休假來自結餘。本年已用年假來自假期紀錄。"
     )
     try:
-        rows = staff_directory(info, staff)
+        from app.context import cached_directory
+        rows = cached_directory(info)
     except SystemExit as error:
         st.error(str(error))
         return
@@ -639,19 +647,30 @@ def render(info, readonly, staff, demo, month_label, salary_locked=None):
     options = [f"{labels[key]} {counts[key]}" for key, _label in GROUPS]
     if any(not row["group"] for row in rows):
         options.append("未分類")
-    picked = st.segmented_control("組別", options, default=options[0], key="staff-group") or options[0]
+    picked = st.segmented_control(
+        "組別", options, default=options[0], required=True, key="staff-group", label_visibility="collapsed",
+    ) or options[0]
     group_key = ""
     for key, _label in GROUPS:
         if picked.startswith(labels[key]):
             group_key = key
             break
-    filters = st.columns([1, 2, 1])
+    filters = st.columns([1.15, 2.0, 0.85], vertical_alignment="bottom")
     with filters[0]:
-        status = st.segmented_control("狀況", ["全部", "在職", "已離職"], default="在職", key="staff-status") or "在職"
+        status = st.segmented_control(
+            "狀況", ["全部", "在職", "已離職"], default="在職", required=True, key="staff-status", label_visibility="collapsed",
+        ) or "在職"
     with filters[1]:
-        query = st.text_input("搜尋姓名或員工編號", key="staff-query")
+        query = st.text_input(
+            "搜尋姓名或員工編號",
+            key="staff-query",
+            type="search",
+            live=True,
+            placeholder="輸入姓名或員工編號即時搜尋…",
+            label_visibility="collapsed",
+        )
     with filters[2]:
-        add_clicked = st.button("新增員工", type="primary", disabled=locked, key="staff-add")
+        add_clicked = st.button("新增員工", type="primary", icon=":material/person_add:", disabled=locked, key="staff-add", width="stretch")
     needle = _text(query).lower()
     shown = [
         row for row in rows
@@ -681,6 +700,7 @@ def render(info, readonly, staff, demo, month_label, salary_locked=None):
         st.dataframe(
             view, hide_index=True, width="stretch",
             column_order=order,
+            alt="員工總表",
         )
     if rows:
         _export(info, staff)

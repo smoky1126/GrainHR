@@ -2,12 +2,12 @@
 
 from datetime import date
 
+import pandas as pd
 import streamlit as st
 
 from app.components.cards import page_header
-from app.components.theme import inject, show_logo
-from app.context import _context, _month_label
-from payroll.staff.directory import GROUPS, staff_directory
+from app.context import _context, _month_label, cached_directory, cached_rest
+from payroll.staff.directory import GROUPS
 from payroll.staff.staff import _as_date
 
 
@@ -25,19 +25,16 @@ def leave_visible(row, year, month):
 
 
 def page_leave():
-    inject()
-    show_logo()
-    info, _readonly, _draft, staff, _table = _context(payroll=False)
+    info, _readonly, _draft, _staff, _table = _context(payroll=False)
     page_header("假期", _month_label(info["key"]), "年假和休假餘額。這頁只供查看。")
     from payroll.staff.carry import carry_note
-    from payroll.staff.rest_month import known_rest
-    rests = known_rest(info)
+    rests = cached_rest(info)
     note = carry_note(info)
     st.caption("休假是這個月更表已經寫上的休假日。還沒排的日子不算。")
     if note:
         st.caption(note)
     try:
-        rows = staff_directory(info, staff)
+        rows = cached_directory(info)
     except SystemExit as error:
         st.error(str(error))
         return
@@ -61,7 +58,20 @@ def _leave_groups(visible, rests):
     options = [f"{labels[key]} {counts[key]}" for key, _label in GROUPS]
     if any(not row["group"] for row, _kind in visible):
         options.append(f"未分類 {sum(not row['group'] for row, _kind in visible)}")
-    picked = st.segmented_control("組別", options, default=options[0], key="leave-group") or options[0]
+    picked = st.segmented_control(
+        "組別", options, default=options[0], required=True, key="leave-group", label_visibility="collapsed",
+    ) or options[0]
+    query = (
+        st.text_input(
+            "搜尋姓名或編號",
+            key="leave-query",
+            type="search",
+            live=True,
+            placeholder="輸入姓名或員工編號即時篩選…",
+            label_visibility="collapsed",
+        )
+        or ""
+    ).strip().lower()
     group_key = ""
     for key, _label in GROUPS:
         if picked.startswith(f"{labels[key]} "):
@@ -71,20 +81,40 @@ def _leave_groups(visible, rests):
     for row, kind in visible:
         if row.get("group") != group_key:
             continue
+        emp_no = str(row.get("employee_no", "") or "")
+        name = str(row.get("name", "") or "")
+        if query and query not in emp_no.lower() and query not in name.lower():
+            continue
         status = ""
         if kind == "leaving":
             status = "本月離職"
         elif row.get("status") == "已離職":
             status = "已離職"
+        annual_val = row.get("annual", "")
+        rest_val = rests.get(emp_no, "")
         shown.append({
-            "員工編號": row.get("employee_no", ""),
-            "姓名": row.get("name", ""),
-            "年假": row.get("annual", ""),
-            "休假": rests.get(row.get("employee_no"), ""),
-            "年資": row.get("service", ""),
+            "員工編號": emp_no,
+            "姓名": name,
+            "年假": "" if annual_val is None else str(annual_val),
+            "休假": "" if rest_val is None else str(rest_val),
+            "年資": "" if row.get("service") is None else str(row.get("service")),
             "狀況": status,
         })
     if not shown:
-        st.info("這個組別沒有員工。")
+        st.info("這個組別沒有符合的員工。")
         return
-    st.dataframe(shown, hide_index=True, width="stretch")
+    frame = pd.DataFrame(shown)
+    st.dataframe(
+        frame,
+        hide_index=True,
+        width="stretch",
+        alt="員工年假與休假餘額",
+        column_config={
+            "員工編號": st.column_config.TextColumn("員工編號", width="small", pinned=True),
+            "姓名": st.column_config.TextColumn("姓名", width="medium", pinned=True),
+            "年假": st.column_config.TextColumn("剩餘年假", width="small"),
+            "休假": st.column_config.TextColumn("已排休假", width="medium"),
+            "年資": st.column_config.TextColumn("年資", width="small"),
+            "狀況": st.column_config.TextColumn("狀況", width="small"),
+        },
+    )

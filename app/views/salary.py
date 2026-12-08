@@ -131,8 +131,20 @@ def page_salary():
         from app.views.overview import _issued_view
         _issued_view(info)
         return
+    joiner_n = int(status.get("joiner_count") or 0)
+    section_labels = {
+        "新同事": f"新同事 ({joiner_n})" if joiner_n else "新同事",
+        "全職": "全職薪金",
+        "兼職": "兼職薪金",
+    }
     section = st.segmented_control(
-        "薪金", ["新同事", "全職", "兼職"], default="新同事" if status["joiner_count"] else "全職", key="salary-section",
+        "薪金",
+        ["新同事", "全職", "兼職"],
+        format_func=lambda k: section_labels[k],
+        default="新同事" if joiner_n else "全職",
+        required=True,
+        key="salary-section",
+        label_visibility="collapsed",
     ) or "全職"
     if section == "新同事":
         step_joiners(info, status, staff, table, readonly)

@@ -216,7 +216,14 @@ def _evidence_table(people):
     return pd.DataFrame(rows)
 
 
-def _show_bucket(people):
+_WEEKDAYS = ("一", "二", "三", "四", "五", "六", "日")
+
+
+def _chinese_date(day):
+    return f"{day.year}年{day.month}月{day.day}日（星期{_WEEKDAYS[day.weekday()]}）"
+
+
+def _show_bucket(people, label=""):
     if people is None or not len(people):
         st.info("這個分類沒有人。")
         return
@@ -224,6 +231,7 @@ def _show_bucket(people):
         _evidence_table(people),
         hide_index=True,
         width="stretch",
+        alt=f"{label or '今日出勤'}名單",
         column_config={
             "姓名": st.column_config.TextColumn("姓名", width="medium", pinned=True),
             "更表": st.column_config.TextColumn("更表", width="large"),
@@ -253,7 +261,22 @@ def _kpi_tabs(frame, day):
                 if st.button(label, key=f"today-kpi-{code}", width="stretch") and choice != code:
                     st.session_state["today-bucket"] = code
                     st.rerun()
-    return next(people for code, _label, people, _tone in buckets if code == choice)
+    return next((label, people) for code, label, people, _tone in buckets if code == choice)
+
+
+def _shop_breakdown(frame, day):
+    rows = []
+    for label, _codes in location_rows():
+        people = _rows(frame, label)
+        if not len(people):
+            continue
+        due, late, _ot, absent = _counts(people, day)
+        if not due:
+            continue
+        arrived = max(due - absent, 0)
+        on_time = max(arrived - late, 0)
+        rows.append({"地點": label, "準時": on_time, "遲到": late, "缺勤": absent})
+    return pd.DataFrame(rows)
 
 
 def _greeting():
@@ -363,24 +386,116 @@ def _month_progress():
     except (OSError, SystemExit):
         return
     year, month = key.split("-")
-    with st.container(border=True):
-        st.markdown(f"**本月出糧進度** · {year}年{int(month)}月")
-        st.dataframe(
-            pd.DataFrame([{"項目": label, "狀態": "完成" if done else "未做"} for label, done in rows]),
-            hide_index=True,
-            width="stretch",
-            alt="本月出糧進度",
+    parts = [f'<span class="gh-ribbon-title">{year}年{int(month)}月 出糧進度</span>']
+    found_todo = False
+    for index, (label, done) in enumerate(rows):
+        if index:
+            parts.append('<span class="gh-step-sep">›</span>')
+        if done:
+            cls, mark = "gh-step-done", "✓"
+        elif not found_todo:
+            cls, mark = "gh-step-todo", "●"
+            found_todo = True
+        else:
+            cls, mark = "gh-step-wait", "○"
+        parts.append(f'<span class="gh-step {cls}">{mark} {html.escape(str(label))}</span>')
+    st.markdown(f'<div class="gh-ribbon">{"".join(parts)}</div>', unsafe_allow_html=True)
+
+
+@st.fragment
+def _board_explorer(frame, missing, picked):
+    """Interactive KPI cards, ECharts visual row, live search, and per-shop roster tables."""
+    from app.components.charts import attendance_ring, shop_attendance_bars
+
+    _due, late, overtime, absent = _counts(frame, picked)
+    arrived = max(_due - absent, 0)
+    on_time = max(arrived - late, 0)
+
+    bucket_label, selected = _kpi_tabs(frame, picked)
+
+    if _due:
+        st.write("")
+        charts = st.columns([1.0, 1.55], gap="medium")
+        with charts[0]:
+            with st.container(border=True):
+                st.markdown("**今日準時率**")
+                attendance_ring(on_time, late, absent, height=225)
+                st.caption(f"準時 {on_time} 人 · 遲到 {late} 人 · 缺勤 {absent} 人 · 加班 {overtime} 人")
+        with charts[1]:
+            with st.container(border=True):
+                st.markdown("**各地點出勤分佈**")
+                shop_df = _shop_breakdown(frame, picked)
+                if len(shop_df):
+                    shop_attendance_bars(shop_df, height=225)
+                else:
+                    st.info("各地點未有應出勤紀錄。")
+
+    st.write("")
+    search_col, count_col = st.columns([2.2, 1.0], vertical_alignment="center")
+    with search_col:
+        query = (
+            st.text_input(
+                "搜尋姓名",
+                key="today-query",
+                type="search",
+                live=True,
+                placeholder="輸入同事姓名即時篩選…",
+                label_visibility="collapsed",
+            )
+            or ""
+        ).strip()
+    filtered = frame
+    if query and len(frame):
+        filtered = frame[frame["Name"].astype(str).str.contains(query, case=False, regex=False)]
+        if selected is not None and len(selected):
+            selected = selected[selected["Name"].astype(str).str.contains(query, case=False, regex=False)]
+    shown_count = 0 if selected is None else len(selected)
+    with count_col:
+        st.caption(f"目前分類：**{bucket_label}**（{shown_count} 人）")
+
+    _show_bucket(selected, bucket_label)
+
+    none_found = len(missing) == len(roster_sources())
+    if none_found and google_sheets_present(picked):
+        st.info(
+            f"{picked.month}月的更表在 Google 試算表裡。程式只能讀 Excel 副本，所以還不能判斷誰缺勤。"
+            "請到 script.google.com 執行一次 copyRosters，等 Drive 同步後再打開這一頁。"
         )
+    elif none_found:
+        st.info("更表副本還沒有，不能判斷誰缺勤。")
+
+    places = []
+    for label, _codes in location_rows():
+        people = _rows(filtered, label)
+        absent_files = [] if none_found else [name for name in missing if _file_place(name) == label]
+        if not len(people) and not absent_files:
+            continue
+        if query and not len(people):
+            continue
+        places.append((label, people, absent_files))
+    if places:
+        st.markdown("**各地點出勤名單**")
+        options = [f"{label} ({len(people)})" for label, people, _files in places]
+        choice = st.segmented_control(
+            "地點",
+            options,
+            default=options[0],
+            required=True,
+            key="today-place",
+            label_visibility="collapsed",
+        ) or options[0]
+        label, people, absent_files = places[options.index(choice)] if choice in options else places[0]
+        for name in absent_files:
+            st.caption(f"找不到更表 {name}")
+        if len(people):
+            st.dataframe(style_days(people), hide_index=True, width="stretch", alt=f"{label}出勤名單")
+        else:
+            st.info(f"{label} 沒有人。")
 
 
-@st.fragment(run_every="60s")
 def render():
-    from app.components.clock import live_clock
-
-    from app.components.cards import first_tip
     inject()
     show_logo()
-    first_tip("today", "這裡看今天誰應出勤、誰已打卡。換月份請用左邊的「月份」。")
     _banner()
     _health()
     today = date.today()
@@ -392,87 +507,42 @@ def render():
         _wait_for_export()
     else:
         _watch_daka()
-    head = st.columns([1.6, 1.2], vertical_alignment="center")
+
+    picked = st.session_state.get("board-date", today)
+    head = st.columns([1.25, 1.75], vertical_alignment="bottom")
     with head[0]:
-        st.markdown(f'<h1 class="gh-greet">{_greeting()}</h1><p class="gh-date">今日出勤</p>', unsafe_allow_html=True)
+        st.markdown(
+            f'<h1 class="gh-greet">{html.escape(_greeting())}</h1>'
+            f'<p class="gh-date">{_chinese_date(picked)} · 今日出勤</p>',
+            unsafe_allow_html=True,
+        )
     with head[1]:
-        live_clock()
+        with st.container(horizontal=True, vertical_alignment="bottom", horizontal_alignment="right"):
+            if st.button("今天", key="today-now"):
+                st.session_state["board-date"] = today
+                st.rerun()
+            if st.button("昨天", key="today-yesterday"):
+                st.session_state["board-date"] = today - timedelta(days=1)
+                st.rerun()
+            picked = st.date_input("日期", key="board-date", format="YYYY-MM-DD", label_visibility="collapsed")
+            if st.button("同步 DAKA", key="today-refresh", icon=":material/sync:"):
+                st.session_state["today-force"] = True
+                st.rerun()
+            if st.button("更新更表", key="today-roster", icon=":material/calendar_month:"):
+                from app.context import refresh_rosters
+                from payroll.core.config import parse_month
+                month = parse_month(f"{picked.year}-{picked.month:02d}")
+                if refresh_rosters(month):
+                    st.rerun()
+
+    if notice:
+        st.warning(notice)
     from app.views.cctv import home_panel
     home_panel()
     _freshness(updated, exported)
-    from app.freshness import caption
-    caption()
-    st.caption("在 DAKA 刪除員工後，之後的打卡會停止。已經入到 GrainHR 的打卡會保留，用來計最後一個月的糧。")
     _month_progress()
-    with st.container(horizontal=True, vertical_alignment="bottom"):
-        if st.button("今天", key="today-now"):
-            st.session_state["board-date"] = today
-            st.rerun()
-        if st.button("昨天", key="today-yesterday"):
-            st.session_state["board-date"] = today - timedelta(days=1)
-            st.rerun()
-        picked = st.date_input("日期", key="board-date", format="YYYY-MM-DD")
-        if st.button("立即更新", key="today-refresh"):
-            st.session_state["today-force"] = True
-            st.rerun()
-        if st.button("更新更表", key="today-roster"):
-            from app.context import refresh_rosters
-            from payroll.core.config import parse_month
-            month = parse_month(f"{picked.year}-{picked.month:02d}")
-            if refresh_rosters(month):
-                st.rerun()
-    if notice:
-        st.warning(notice)
     frame, missing = _load_board(picked)
-    query = st.text_input("搜尋姓名", key="today-query").strip()
-    if query and len(frame):
-        frame = frame[frame["Name"].astype(str).str.contains(query, regex=False)]
-    _due, late, overtime, absent = _counts(frame, picked)
-    arrived = max(_due - absent, 0)
-    on_time = max(arrived - late, 0)
-    overview = st.columns([1.55, 0.85], vertical_alignment="center")
-    with overview[0]:
-        selected = _kpi_tabs(frame, picked)
-    with overview[1]:
-        if _due:
-            from app.components.charts import doughnut
-            mix = pd.DataFrame({
-                "情況": ["準時", "遲到", "缺勤"],
-                "人數": [on_time, late, absent],
-            })
-            st.altair_chart(
-                doughnut(mix, "情況", "人數", "今日出勤", colors=["#2E7D5B", "#D98E04", "#C0392B"]),
-                width="stretch",
-            )
-        st.caption(f"加班 {overtime} 人。準時 {on_time} 人，遲到 {late} 人，缺勤 {absent} 人。")
-    _show_bucket(selected)
-    none_found = len(missing) == len(roster_sources())
-    if none_found and google_sheets_present(picked):
-        st.info(
-            f"{picked.month}月的更表在 Google 試算表裡。程式只能讀 Excel 副本，所以還不能判斷誰缺勤。"
-            "請到 script.google.com 執行一次 copyRosters，等 Drive 同步後再打開這一頁。"
-        )
-    elif none_found:
-        st.info("更表副本還沒有，不能判斷誰缺勤。")
-    places = []
-    for label, _codes in location_rows():
-        people = _rows(frame, label)
-        absent_files = [] if none_found else [name for name in missing if _file_place(name) == label]
-        if not len(people) and not absent_files:
-            continue
-        if query and not len(people):
-            continue
-        places.append((label, people, absent_files))
-    if places:
-        options = [f"{label} {len(people)}" for label, people, _files in places]
-        choice = st.segmented_control("地點", options, default=options[0], key="today-place") or options[0]
-        label, people, absent_files = places[options.index(choice)] if choice in options else places[0]
-        for name in absent_files:
-            st.caption(f"找不到更表 {name}")
-        if len(people):
-            st.dataframe(style_days(people), hide_index=True, width="stretch")
-        else:
-            st.info(f"{label} 沒有人。")
+    _board_explorer(frame, missing, picked)
 
 
 def _file_place(file_name):

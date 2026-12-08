@@ -138,12 +138,33 @@ def _pt_editor(info, readonly):
     except SystemExit as error:
         st.error(str(error))
         return
-    chosen = st.selectbox("兼職糧單", list(PT_BOOKS.values()), key="pt-book")
+    pt_labels = list(PT_BOOKS.values())
+    chosen = st.segmented_control(
+        "兼職糧單",
+        pt_labels,
+        default=pt_labels[0],
+        required=True,
+        key="pt-book",
+        label_visibility="collapsed",
+    ) or pt_labels[0]
     company = next(key for key, label in PT_BOOKS.items() if label == chosen)
     shown = [row for row in rows if row["company"] == company]
     if not shown:
         st.caption("這份兼職這個月沒有人。")
         return
+    from app.components.cards import kpi
+    from app.components.format import hk
+    paid_pt = [row for row in shown if row.get("pay_this") == "Y"]
+    pt_transfer = sum(float(row.get("transfer") or 0) for row in paid_pt)
+    pt_er_mpf = sum(float(row.get("employer_mpf") or 0) for row in paid_pt)
+    pt_cols = st.columns(3)
+    with pt_cols[0]:
+        kpi("本月出糧人數", f"{len(paid_pt)} / {len(shown)} 人", chosen, "info")
+    with pt_cols[1]:
+        kpi("過數合計", hk(pt_transfer), "扣除僱員強積金後", "ok")
+    with pt_cols[2]:
+        kpi("僱主強積金", hk(pt_er_mpf), "按計薪方式計算", "muted")
+    st.write("")
     _pt_verify_panel(info, company, shown, readonly)
     frame, scheme_options = _pt_frame(shown)
     locked = ["employee_no", "name", "hours", "salary", "employer_mpf", "employee_mpf", "transfer"]
@@ -277,7 +298,15 @@ def _salary_editor(info, readonly):
         st.info("沒有可以查看的糧單。")
         return
     views = salary_views(shown)
-    chosen = st.selectbox("糧單", list(views), key="salary-book")
+    view_names = list(views)
+    chosen = st.segmented_control(
+        "糧單",
+        view_names,
+        default=view_names[0],
+        required=True,
+        key="salary-book",
+        label_visibility="collapsed",
+    ) or view_names[0]
     books, mainland = views[chosen]
     try:
         staff = load_staff()
@@ -293,6 +322,22 @@ def _salary_editor(info, readonly):
     if rows.empty:
         st.caption("這個表沒有人。")
         return
+    from app.components.cards import kpi
+    from app.components.format import hk
+    basic_total = float(pd.to_numeric(rows.get("basic_salary"), errors="coerce").fillna(0).sum()) if "basic_salary" in rows.columns else 0.0
+    allow_total = (
+        float(pd.to_numeric(rows.get("transport_amount"), errors="coerce").fillna(0).sum()) if "transport_amount" in rows.columns else 0.0
+    ) + (
+        float(pd.to_numeric(rows.get("health_amount"), errors="coerce").fillna(0).sum()) if "health_amount" in rows.columns else 0.0
+    )
+    sum_cols = st.columns(3)
+    with sum_cols[0]:
+        kpi("員工人數", f"{len(rows)} 人", chosen, "info")
+    with sum_cols[1]:
+        kpi("基本月薪合計", hk(basic_total), "來自員工總表", "ok")
+    with sum_cols[2]:
+        kpi("津貼合計", hk(allow_total), "交通及健康津貼", "muted")
+    st.write("")
     scheme_options = [SCHEME["mpf"], SCHEME["none"]]
     def _one_of(value, mapping, options):
         text = _show_choice(mapping, value)

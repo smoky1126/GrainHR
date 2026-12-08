@@ -175,6 +175,41 @@ def clear_pt_cache():
     _cached_pt.clear()
 
 
+@st.cache_data(ttl="5m", max_entries=12, show_spinner=False)
+def _cached_directory(month_key, staff_rev, ingest_rev):
+    del staff_rev, ingest_rev
+    from payroll.staff.directory import staff_directory
+
+    info = parse_month(month_key)
+    return staff_directory(info, load_staff())
+
+
+@st.cache_data(ttl="5m", max_entries=12, show_spinner=False)
+def _cached_rest(month_key, ingest_rev):
+    del ingest_rev
+    from payroll.staff.rest_month import known_rest
+
+    return known_rest(parse_month(month_key))
+
+
+def cached_directory(info):
+    from payroll.ingest.store import revision as ingest_rev
+    from payroll.staff.store import revision as staff_rev
+
+    return _cached_directory(info["key"], staff_rev(), ingest_rev())
+
+
+def cached_rest(info):
+    from payroll.ingest.store import revision as ingest_rev
+
+    return _cached_rest(info["key"], ingest_rev())
+
+
+def clear_directory_cache():
+    _cached_directory.clear()
+    _cached_rest.clear()
+
+
 def _drafts(info):
     frames = []
     for book in BOOKS:
@@ -411,6 +446,7 @@ def _context(steps=False, edit=False, payroll=True, build=True):
                     st.session_state.pop("drafts", None)
                     st.session_state.pop("draft_stamps", None)
                     clear_pt_cache()
+                    clear_directory_cache()
                     st.session_state["dirty"] = True
                     st.rerun()
             if DEMO and st.button("重設示範"):

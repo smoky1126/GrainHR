@@ -123,6 +123,7 @@ def step_problems(info, status, draft, readonly):
             section_keys,
             format_func=lambda k: section_labels[k],
             default=section_keys[0],
+            required=True,
             key=f"review-book-{info['key']}",
             label_visibility="collapsed",
         ) or section_keys[0]
@@ -150,6 +151,7 @@ def step_problems(info, status, draft, readonly):
                 ["pending", "all", "done"],
                 format_func=lambda k: view_labels[k],
                 default="pending",
+                required=True,
                 key=f"review-view-{book}",
                 label_visibility="collapsed",
             ) or "pending"
@@ -161,41 +163,72 @@ def step_problems(info, status, draft, readonly):
 
 
 def _review_one(info, book, rows, readonly):
-    """A short list on the left, and one person's card on the right."""
+    """A searchable queue on the left, and one person's review card on the right."""
+    left, right = st.columns([1.05, 2.15], gap="medium")
+    with left:
+        query = (
+            st.text_input(
+                "搜尋同事",
+                key=f"review-search-{info['key']}-{book}",
+                type="search",
+                live=True,
+                placeholder="搜尋姓名或店舖…",
+                label_visibility="collapsed",
+            )
+            or ""
+        ).strip().lower()
     labels = []
     ids = []
     for _, row in rows.iterrows():
         staff_id = _text(row.staff_id)
         if not staff_id:
             continue
+        name = _text(row.slip_name)
+        shop = _text(row.get("department"))
+        if query and query not in name.lower() and query not in shop.lower():
+            continue
         ids.append(staff_id)
         approved = _text(row.approved).upper() in {"Y", "是"}
-        tick = "✓ " if approved else ""
-        shop = _text(row.get("department"))
+        if approved:
+            mark = "✓ "
+        elif _cctv_pending(row) or _absence_pending(row):
+            mark = "🔴 "
+        elif _ot_pending(row) or _office_late_pending(row):
+            mark = "🟠 "
+        else:
+            mark = "● "
         issue = chinese_note(row.review) or "有加班"
-        if len(issue) > 28:
-            issue = issue[:28] + "…"
-        labels.append(f"{tick}{_text(row.slip_name)} · {shop} · {issue}".strip(" ·"))
+        if len(issue) > 26:
+            issue = issue[:26] + "…"
+        labels.append(f"{mark}{name} · {shop} · {issue}".strip(" ·"))
     if not labels:
-        st.caption("沒有人。")
+        with left:
+            st.caption("沒有符合條件的同事。")
         return
     pick_key = f"review-pick-{info['key']}-{book}-{len(labels)}"
     if st.session_state.get(pick_key) not in labels:
         st.session_state[pick_key] = labels[0]
-    left, right = st.columns([1, 2])
     with left:
-        choice = st.radio("同事", labels, key=pick_key)
+        choice = st.radio("同事", labels, key=pick_key, label_visibility="collapsed")
     index = labels.index(choice)
     staff_id = ids[index]
     row = rows[rows["staff_id"].map(_text) == staff_id].iloc[0]
     with right:
         held = _absence_pending(row) or _cctv_pending(row) or _office_late_pending(row)
-        if not readonly and not held and st.button("批准並下一位", key=f"approve-next-{book}-{staff_id}"):
-            save_one(book_info(info, book), staff_id, {"approved": "Y"})
-            if index + 1 < len(labels):
-                st.session_state[pick_key] = labels[index + 1]
-            st.session_state["dirty"] = True
-            st.rerun()
+        approved_now = _text(row.approved).upper() in {"Y", "是"}
+        if not readonly and not held and not approved_now:
+            if st.button(
+                "批准並看下一位",
+                type="primary",
+                icon=":material/check_circle:",
+                key=f"approve-next-{book}-{staff_id}",
+            ):
+                save_one(book_info(info, book), staff_id, {"approved": "Y"})
+                if index + 1 < len(labels):
+                    st.session_state[pick_key] = labels[index + 1]
+                st.session_state["dirty"] = True
+                st.toast("已批准，跳至下一位")
+                st.rerun()
         _problem_card(info, book, staff_id, readonly)
 
 
@@ -466,8 +499,9 @@ def _problem_card(info, book, staff_id, readonly):
     booked = book_info(info, book)
     approved_now = _text(row.approved).upper() in {"Y", "是"}
     with st.container(border=True):
-        head = st.columns([4, 3])
-        head[0].markdown(f"**{_text(row.slip_name)}**")
+        head = st.columns([3.5, 3.5], vertical_alignment="center")
+        dept = _text(row.get("department"))
+        head[0].markdown(f"### {_text(row.slip_name)}" + (f"  \n<span class='pay-detail'>{html.escape(dept)}</span>" if dept else ""), unsafe_allow_html=True)
         badges = []
         if _ot_pending(row):
             badges.append(("加班未確認", "todo"))
@@ -482,6 +516,17 @@ def _problem_card(info, book, staff_id, readonly):
         if badges:
             with head[1]:
                 chips(badges)
+        pay_chips = [
+            (f"基本薪金 {hk(row.get('basic_salary'))}", "muted"),
+            (f"預計淨薪金 {hk(row.get('net'))}", "ok"),
+        ]
+        deduct = _number(row.get("minute_deduct_amount")) + _number(row.get("deduct_amount"))
+        if deduct > 0:
+            pay_chips.append((f"扣薪 {hk(deduct)}", "block"))
+        ot_pay = _number(row.get("ot_pay"))
+        if ot_pay > 0:
+            pay_chips.append((f"加班費 {hk(ot_pay)}", "info"))
+        chips(pay_chips)
         fallback = "有加班，請選擇支薪或補鐘。" if _number(row.get("ot_hours_detected")) > 0 else ""
         note = html.escape(chinese_note(row.review) or fallback)
         if note:
@@ -543,16 +588,6 @@ def _problem_card(info, book, staff_id, readonly):
             )
             if choice != "未決定" and st.button("儲存勤工獎決定", key=f"leaver-save-{book}-{staff_id}"):
                 save_one(booked, staff_id, {"bonus_leaver": "pay" if choice == "發放" else "skip"})
-                st.session_state["dirty"] = True
-                st.toast("已儲存")
-                st.rerun(scope="fragment")
-        sick_hours = st.number_input(
-            "病假時數", min_value=0.0, step=0.5, value=_number(row.get("sick_hours")),
-            key=f"sick-hours-{book}-{staff_id}", disabled=readonly,
-        )
-        if not readonly and abs(sick_hours - _number(row.get("sick_hours"))) > 0.001:
-            if st.button("儲存病假時數", key=f"sick-save-{book}-{staff_id}"):
-                save_one(booked, staff_id, {"sick_hours": sick_hours})
                 st.session_state["dirty"] = True
                 st.toast("已儲存")
                 st.rerun(scope="fragment")
@@ -626,6 +661,7 @@ def _advanced(info, draft, row, staff_id, readonly, book="bg"):
     fields = [
         ("unpaid_days", "無薪假"),
         ("sick_days", "病假"),
+        ("sick_hours", "病假時數"),
         ("annual_taken", "年假"),
         ("birthday_days", "生日假"),
         ("taken_rest", "已休假"),

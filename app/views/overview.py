@@ -62,13 +62,37 @@ def _issued_view(info):
     )
 
 
+def _col_sum(frame, name):
+    if frame is None or not len(frame) or name not in frame.columns:
+        return 0.0
+    return float(pd.to_numeric(frame[name], errors="coerce").fillna(0).sum())
+
+
+def _pt_summary(info):
+    from app.context import pt_rows
+
+    try:
+        rows = pt_rows(info)
+    except Exception:
+        return 0, 0.0, 0.0, 0.0, 0, 0
+    people = [row for row in rows if row.get("pay_this") == "Y"]
+    transfer = sum(float(row.get("transfer") or 0) for row in people)
+    emp_mpf = sum(float(row.get("employee_mpf") or 0) for row in people)
+    er_mpf = sum(float(row.get("employer_mpf") or 0) for row in people)
+    checks = [check for row in people for check in (row.get("checks") or [])]
+    unverified = sum(1 for check in checks if not check.get("verified"))
+    return len(people), transfer, emp_mpf, er_mpf, unverified, len(checks)
+
+
 def page_overview():
     from app.access import books as visible_books
+    from app.components.charts import payroll_breakdown_bars
+    from payroll.core.history import is_issued
+
     info, _readonly, draft, staff, table = _context(steps=True)
     slips_ready = bool(st.session_state.get("slips_ready"))
     status = step_status(info, draft, staff, table, slips_ready=slips_ready)
-    from payroll.core.history import is_issued
-    page_header("總覽", _month_label(info["key"]), purpose="看這個月出糧做到哪一步。")
+    page_header("總覽", _month_label(info["key"]), purpose="一目了然掌握全職及兼職支出與出糧進度。")
     if is_issued(info["key"]) and not (info["folder"] / "payroll_draft.xlsx").exists():
         _issued_view(info)
         return
@@ -80,11 +104,23 @@ def page_overview():
             "screens/attendance.py",
         )
         return
+
     shown_books = visible_books()
     paid_all = draft[draft["pay_this"].astype(bool)] if "pay_this" in draft.columns else draft
     if "book" in paid_all.columns:
         paid_all = paid_all[paid_all["book"].astype(str).isin(shown_books)]
-    net_all = float(paid_all["net"].sum()) if len(paid_all) and "net" in paid_all.columns else 0
+
+    ft_count = len(paid_all)
+    net_all = _col_sum(paid_all, "net")
+    allow_all = _col_sum(paid_all, "allowance_amount")
+    mpf_ee_all = _col_sum(paid_all, "mpf_employee")
+    mpf_er_all = _col_sum(paid_all, "mpf_employer")
+
+    pt_count, pt_transfer, pt_ee_mpf, pt_er_mpf, pt_unverified, pt_checks = _pt_summary(info)
+    total_outflow = net_all + allow_all + pt_transfer
+    total_mpf = mpf_ee_all + mpf_er_all + pt_ee_mpf + pt_er_mpf
+    total_er_mpf = mpf_er_all + pt_er_mpf
+
     waiting_all = 0
     made = 0
     for book in shown_books:
@@ -92,44 +128,100 @@ def page_overview():
         waiting_all += 0 if blocked is None else len(blocked)
         if made_slips(book_info(info, book)) is not None:
             made += 1
+
+    pending_total = waiting_all + pt_unverified
     cards = (
-        ("本月出糧", f"{len(paid_all)} 人", "可見糧單合計", "info"),
-        ("淨薪金", hk(net_all), "未計未批准的改動", "ok"),
-        ("未批准", f"{waiting_all} 人", "審核後才能出糧", "block" if waiting_all else "ok"),
-        ("糧單", f"{made} / {len(shown_books)}", "已製作的檔案", "ok" if made == len(shown_books) else "todo"),
+        ("本月出糧人數", f"{ft_count + pt_count} 人", f"全職 {ft_count} · 兼職 {pt_count}", "info"),
+        ("本月總過數", hk(total_outflow), f"淨薪金 {hk(net_all)} · 津貼 {hk(allow_all)}", "ok"),
+        ("強積金合計", hk(total_mpf), f"僱主供款 {hk(total_er_mpf)}", "info"),
+        (
+            "待審核 / 核對",
+            f"{pending_total} 項" if pending_total else f"{made} / {len(shown_books)} 糧單",
+            f"全職 {waiting_all} 人 · 兼職 {pt_unverified} 筆" if pending_total else "已全部批准，可出糧",
+            "block" if pending_total else "ok",
+        ),
     )
     columns = st.columns(4)
     for column, (label, value, note, tone) in zip(columns, cards):
         with column:
             kpi(label, value, note, tone)
+
     st.write("")
     cost_rows = []
+    book_cards = []
     for book, label in shown_books.items():
         group = draft[draft["book"].astype(str).eq(book)]
         paid = group[group["pay_this"].astype(bool)] if "pay_this" in group.columns else group
         waiting = _blocked(draft, book)
         waiting_n = 0 if waiting is None else len(waiting)
-        net = float(paid["net"].sum()) if len(paid) and "net" in paid.columns else 0
-        cost_rows.append({"糧單": label, "淨薪金": net})
-        needs = group[group["pay_this"].astype(bool)] if "pay_this" in group.columns else group
+        net = _col_sum(paid, "net")
+        allow = _col_sum(paid, "allowance_amount")
+        mpf = _col_sum(paid, "mpf_employee") + _col_sum(paid, "mpf_employer")
+        cost_rows.append({"糧單": label, "淨薪金": round(net, 2), "津貼": round(allow, 2), "強積金": round(mpf, 2)})
+
+        needs = paid
         review = needs["review"].astype(str).str.strip() if len(needs) and "review" in needs.columns else None
         flagged = needs[review.ne("") & review.str.lower().ne("nan")] if review is not None else needs.iloc[0:0]
         approved = flagged["approved"].astype(str).str.strip().str.upper().isin(["Y", "是"]) if len(flagged) else []
         done_n = int(approved.sum()) if len(flagged) else 0
         total_n = len(flagged)
         ratio = 1.0 if not total_n else done_n / total_n
-        with st.container(border=True):
-            st.markdown(f"**{label}**")
-            chips([
-                (f"{len(paid)} 人", "info"),
-                (hk(net), "ok"),
-                (f"未批准 {waiting_n} 人", "block" if waiting_n else "ok"),
-            ])
-            st.progress(ratio, text=f"審核 {done_n}/{total_n}" if total_n else "沒有待審核的人")
-            path, link = _next_page(status, waiting_n)
-            st.page_link(path, label=link, icon=":material/arrow_forward:")
+        is_made = made_slips(book_info(info, book)) is not None
+        path, link = _next_page(status, waiting_n)
+        card_chips = [(f"{len(paid)} 人", "info"), (hk(net), "ok")]
+        if allow > 0:
+            card_chips.append((f"津貼 {hk(allow)}", "muted"))
+        if waiting_n:
+            card_chips.append((f"未批准 {waiting_n} 人", "block"))
+        elif is_made:
+            card_chips.append(("已製作", "ok"))
+        book_cards.append({
+            "title": label,
+            "chips": card_chips,
+            "ratio": ratio,
+            "progress": f"審核 {done_n}/{total_n}" if total_n else "沒有待審核的人",
+            "path": path,
+            "link": link,
+        })
+
+    if pt_count:
+        cost_rows.append({
+            "糧單": "兼職",
+            "淨薪金": round(pt_transfer, 2),
+            "津貼": 0.0,
+            "強積金": round(pt_ee_mpf + pt_er_mpf, 2),
+        })
+        pt_done = max(pt_checks - pt_unverified, 0)
+        pt_ratio = 1.0 if not pt_checks else pt_done / pt_checks
+        book_cards.append({
+            "title": "兼職",
+            "chips": [
+                (f"{pt_count} 人", "info"),
+                (hk(pt_transfer), "ok"),
+                (f"未核對 {pt_unverified} 筆", "block") if pt_unverified else ("工時已核對", "ok"),
+            ],
+            "ratio": pt_ratio,
+            "progress": f"工時核對 {pt_done}/{pt_checks}" if pt_checks else "工時已核對",
+            "path": "screens/review.py" if pt_unverified else "screens/payout.py",
+            "link": "去核對兼職" if pt_unverified else "去出糧",
+        })
+
     if cost_rows:
-        import pandas as pd
-        from app.components.charts import bars
-        st.altair_chart(bars(pd.DataFrame(cost_rows), "糧單", "淨薪金", title="各糧單淨薪金"), width="stretch")
-        st.caption("各糧單淨薪金合計，未計未批准的改動。")
+        with st.container(border=True):
+            st.markdown("**各糧單本月支出結構**")
+            payroll_breakdown_bars(pd.DataFrame(cost_rows), height=270)
+            st.caption("顯示可見糧單之淨薪金、津貼及強積金合計（未計未批准的改動）。")
+
+    st.write("")
+    st.markdown("**各糧單進度**")
+    cols_per_row = min(3, max(1, len(book_cards)))
+    for start in range(0, len(book_cards), cols_per_row):
+        row_items = book_cards[start : start + cols_per_row]
+        cols = st.columns(cols_per_row, gap="medium")
+        for col, card in zip(cols, row_items):
+            with col:
+                with st.container(border=True):
+                    st.markdown(f"**{card['title']}**")
+                    chips(card["chips"])
+                    st.progress(card["ratio"], text=card["progress"])
+                    st.page_link(card["path"], label=card["link"], icon=":material/arrow_forward:")

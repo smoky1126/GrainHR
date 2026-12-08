@@ -578,7 +578,14 @@ def _late_report(info, staff):
         choice = _group_choice(summary)
         with st.container(horizontal=True, vertical_alignment="bottom"):
             st.toggle(f"隱藏 {LATE_GRACE_MINUTES} 分鐘或以下", key="late-hide-small")
-            st.text_input("搜尋姓名或員工編號", key="late-query", width="stretch")
+            st.text_input(
+                "搜尋姓名或員工編號",
+                key="late-query",
+                type="search",
+                live=True,
+                placeholder="輸入姓名或編號即時搜尋…",
+                width="stretch",
+            )
     query = _text(st.session_state.get("late-query"))
     if choice != "all":
         summary = summary[summary["group"].astype(str).eq(choice)]
@@ -604,6 +611,20 @@ def _late_report(info, staff):
     if not people:
         _empty("沒有符合的遲到", "可以改組別，或關掉「隱藏 5 分鐘或以下」。")
         return
+    if choice == "all" and len(summary["group"].unique()) > 1:
+        from app.components.charts import lateness_group_bars
+        label_map = {key: label for key, label in GROUPS}
+        by_group = (
+            summary.groupby("group", as_index=False)["minutes"].sum()
+            .sort_values("minutes", ascending=False)
+        )
+        by_group["組別"] = by_group["group"].map(lambda g: label_map.get(g, "未分類"))
+        by_group = by_group.rename(columns={"minutes": "遲到分鐘"})[["組別", "遲到分鐘"]]
+        st.write("")
+        with st.container(border=True):
+            st.markdown("**各組別遲到總分鐘**")
+            lateness_group_bars(by_group, height=max(190, min(300, 42 * len(by_group) + 60)))
+    st.write("")
     view = summary.drop(columns=["group", "roster_names", "dates", "ot_dates"]).rename(columns=_LATE_LABELS)
     peak = max(int(summary["minutes"].max()), 1)
     st.dataframe(

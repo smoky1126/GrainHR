@@ -159,54 +159,83 @@ def step_pay(info, status, draft, readonly):
         st.session_state["dirty"] = False
     _prepare_pay_keys(info, present)
     current = parse_pay_date(_pay_date(info)) or date.today()
-    top = st.columns([2, 1])
+    top = st.columns([2, 1], vertical_alignment="bottom")
     picked = top[0].date_input("出糧日期", value=current, disabled=readonly, format="YYYY-MM-DD")
-    st.caption(bonus_rule_text())
     blocked_by_book = {book: _blocked(draft, book) for book in present}
     any_blocked = any(rows is not None and len(rows) for rows in blocked_by_book.values())
     if not readonly and top[1].button(
-        "製作全部糧單", type="primary", disabled=any_blocked,
+        "製作全部糧單", type="primary", disabled=any_blocked, width="stretch",
         icon=":material/payments:", help="按已批准的數字製作這個月的糧單。",
     ):
         _confirm_make_all(info["key"], tuple(present), format_pay_date(picked))
+    st.caption(bonus_rule_text())
     names = list(shown.values())
     if names:
-        choice = st.segmented_control("這次出糧", names, default=names[0], key="payout-book") or names[0]
+        choice = st.segmented_control(
+            "這次出糧", names, default=names[0], required=True, key="payout-book", label_visibility="collapsed",
+        ) or names[0]
         shown = {book: label for book, label in shown.items() if label == choice}
     from payroll.pay.early import early_keys
     early_ids, early_numbers = early_keys(info)
-    columns = st.columns(1)
-    for column, (book, label) in zip(columns, shown.items()):
-        with column:
-            with st.container(border=True):
-                if book not in present:
-                    st.markdown(f"**{label}**")
-                    chip("未有這份糧單", "muted")
-                    continue
-                booked = book_info(info, book)
-                blocked = blocked_by_book[book]
-                waiting = 0 if blocked is None else len(blocked)
-                made = made_slips(booked) is not None and not st.session_state.get("dirty")
+    for book, label in shown.items():
+        with st.container(border=True):
+            if book not in present:
                 st.markdown(f"**{label}**")
-                if waiting:
-                    chip(f"{waiting} 人未批准", "block")
-                elif made:
-                    chip("已製作", "ok")
-                else:
-                    chip("可製作", "info")
+                chip("未有這份糧單", "muted")
+                continue
+            booked = book_info(info, book)
+            blocked = blocked_by_book[book]
+            waiting = 0 if blocked is None else len(blocked)
+            made = made_slips(booked) is not None and not st.session_state.get("dirty")
+            book_group = (
+                draft[draft["book"].astype(str).eq(book)]
+                if draft is not None and "book" in getattr(draft, "columns", [])
+                else None
+            )
+            paid_group = (
+                book_group[book_group["pay_this"].astype(bool)]
+                if book_group is not None and "pay_this" in book_group.columns
+                else book_group
+            )
+            head_chips = []
+            if paid_group is not None and len(paid_group):
+                net_total = float(paid_group["net"].sum()) if "net" in paid_group.columns else 0.0
+                head_chips.append((f"{len(paid_group)} 人", "info"))
+                head_chips.append((f"淨薪金 {hk(net_total)}", "ok"))
+            if waiting:
+                head_chips.append((f"{waiting} 人未批准", "block"))
+            elif made:
+                head_chips.append(("已製作", "ok"))
+            else:
+                head_chips.append(("可製作", "info"))
+            st.markdown(f"### {label}")
+            chips(head_chips)
+
+            left_col, right_col = st.columns([1.05, 1.15], gap="large")
+            with left_col:
+                st.markdown("**1. 設定編號與製作**")
                 st.number_input(f"{label} 糧單編號", min_value=1, step=1, disabled=readonly, key=f"batch-{book}")
                 salary = st.text_input("薪金交易編號", key=f"salref-{book}", disabled=readonly)
                 st.text_input("津貼交易編號", key=f"allref-{book}", disabled=readonly)
                 if not _text(salary):
                     st.warning(f"{label}未填薪金交易編號。糧單上的交易編號會是空白。")
                 if waiting:
-                    names = "、".join(_text(name) for name in blocked["slip_name"].head(8))
-                    st.caption(f"還有 {waiting} 人未批准（{names}），未能製作這份糧單。")
-                if not readonly and st.button(f"製作{label}糧單", icon=":material/receipt_long:", disabled=waiting > 0):
+                    names_waiting = "、".join(_text(name) for name in blocked["slip_name"].head(8))
+                    st.caption(f"還有 {waiting} 人未批准（{names_waiting}），未能製作這份糧單。")
+                if not readonly and st.button(
+                    f"製作{label}糧單",
+                    icon=":material/receipt_long:",
+                    disabled=waiting > 0,
+                    key=f"slip-make-{book}",
+                    width="stretch",
+                ):
                     _confirm_make_one(info["key"], book, label, format_pay_date(picked), tuple(present))
                 paid_early = _paid_early(draft, book, early_ids, early_numbers)
                 if paid_early:
                     st.caption(f"已提前出糧，不在這份糧單：{'、'.join(paid_early)}")
+
+            with right_col:
+                st.markdown("**2. 糧單與銀行過數下載**")
                 slips = made_slips(booked)
                 if slips is not None:
                     from payroll.documents.slip_pdf import month_file_name, month_zip
@@ -217,24 +246,31 @@ def step_pay(info, status, draft, readonly):
                         return target.read_bytes()
 
                     st.download_button(
-                        f"下載{label}糧單", data=_slip_bytes,
+                        f"下載{label}糧單（PDF）" if pdf else f"下載{label}糧單",
+                        data=_slip_bytes,
                         file_name=month_file_name(info, label) if pdf else slips.name,
                         mime="application/pdf" if pdf else None,
                         icon=":material/download:",
-                        key=f"down-{book}", on_click="ignore",
+                        key=f"down-{book}",
+                        on_click="ignore",
+                        width="stretch",
                     )
-                    if pdf and draft is not None and "book" in getattr(draft, "columns", []):
-                        mine = draft[draft["book"].astype(str).eq(book)]
-
-                        def _zip_bytes(rows=mine, target=booked, src=slip_path):
+                    if pdf and book_group is not None:
+                        def _zip_bytes(rows=book_group, target=booked, src=slip_path):
                             return month_zip(target, rows, source_pdf=src)
 
                         st.download_button(
-                            f"下載{label}個人糧單（zip）", data=_zip_bytes,
-                            file_name=month_file_name(info, label, "zip"), mime="application/zip",
+                            f"下載{label}個人糧單（zip）",
+                            data=_zip_bytes,
+                            file_name=month_file_name(info, label, "zip"),
+                            mime="application/zip",
                             icon=":material/folder_zip:",
-                            key=f"zip-{book}", on_click="ignore",
+                            key=f"zip-{book}",
+                            on_click="ignore",
+                            width="stretch",
                         )
+                else:
+                    st.info(f"尚未製作{label}糧單。確認左側編號後按「製作{label}糧單」。")
                 if book == "bg":
                     summary = info["output"] / "allowance_summary.xlsx"
                     if summary.exists():
@@ -244,66 +280,73 @@ def step_pay(info, status, draft, readonly):
                             return target.read_bytes()
 
                         st.download_button(
-                            "下載津貼表", data=_summary_bytes, file_name=summary.name,
+                            "下載津貼表",
+                            data=_summary_bytes,
+                            file_name=summary.name,
                             icon=":material/table_view:",
                             on_click="ignore",
+                            width="stretch",
                         )
-                if draft is not None and "book" in getattr(draft, "columns", []):
+                if book_group is not None:
                     from payroll.documents.autopay_csv import payments_from_draft
-                    group = draft[draft["book"].astype(str).eq(book)]
                     staff = load_staff()
-                    st.caption("銀行過數 CSV 用恒生企業網上銀行的上載格式。每一行的參考是上面的交易編號。已提前出糧的人不會再列入。")
+                    st.divider()
+                    st.caption("恒生企業網上銀行過數 CSV（參考欄取自左側交易編號；已提前出糧不列入）。")
                     offer_autopay(
-                        payments_from_draft(group, staff, "net", early_ids, early_numbers),
+                        payments_from_draft(book_group, staff, "net", early_ids, early_numbers),
                         st.session_state.get(f"salref-{book}", ""),
                         f"autopay_{book}_{info['key']}_salary.csv",
                         f"autopay-salary-{book}",
                         "下載薪金過數 CSV",
+                        width="stretch",
                     )
                     offer_autopay(
-                        payments_from_draft(group, staff, "allowance_amount", early_ids, early_numbers),
+                        payments_from_draft(book_group, staff, "allowance_amount", early_ids, early_numbers),
                         st.session_state.get(f"allref-{book}", ""),
                         f"autopay_{book}_{info['key']}_allowance.csv",
                         f"autopay-allow-{book}",
                         "下載津貼過數 CSV",
+                        width="stretch",
                     )
-    st.markdown("**其他下載**")
-    if draft is not None and len(draft) and "staff_id" in draft.columns and not readonly:
+    with st.expander("其他下載：個人糧單及 Excel 報告"):
         from app.access import see_pay
-        paid = draft[draft["pay_this"].astype(bool)] if "pay_this" in draft.columns else draft
-        if "book" in paid.columns:
-            paid = paid[paid["book"].map(lambda book: see_pay(book))]
-        labels = [f"{_text(row.slip_name)}（{_text(row.staff_id)}）" for _, row in paid.iterrows()]
-        ids = [_text(row.staff_id) for _, row in paid.iterrows()]
-        books_for = [_text(row.book) for _, row in paid.iterrows()] if "book" in paid.columns else ["bg"] * len(ids)
-        if labels:
-            chosen = st.selectbox("個人糧單", labels)
-            if st.button("製作這個人的糧單"):
-                index = labels.index(chosen)
-                _confirm_person(info["key"], books_for[index] or "bg", ids[index], labels[index])
-    from app.access import see_pay
-    report = info["output"] / "payroll_draft.xlsx"
-    if see_pay("admin") and not readonly and st.button("匯出 Excel 報告"):
-        try:
-            with st.spinner("正在匯出 Excel 報告"):
-                from payroll.documents.report import write_report
-                write_report(info)
-        except PermissionError:
-            st.error("請先關閉 Excel 中的 payroll_draft.xlsx，然後再試。")
-        except SystemExit as error:
-            st.error(str(error))
-        else:
-            st.toast("報告已匯出")
-    if see_pay("admin") and report.exists():
-        report_path = report
+        extra_left, extra_right = st.columns(2, gap="medium")
+        with extra_left:
+            if draft is not None and len(draft) and "staff_id" in draft.columns and not readonly:
+                paid = draft[draft["pay_this"].astype(bool)] if "pay_this" in draft.columns else draft
+                if "book" in paid.columns:
+                    paid = paid[paid["book"].map(lambda book: see_pay(book))]
+                labels = [f"{_text(row.slip_name)}（{_text(row.staff_id)}）" for _, row in paid.iterrows()]
+                ids = [_text(row.staff_id) for _, row in paid.iterrows()]
+                books_for = [_text(row.book) for _, row in paid.iterrows()] if "book" in paid.columns else ["bg"] * len(ids)
+                if labels:
+                    chosen = st.selectbox("個人糧單", labels)
+                    if st.button("製作這個人的糧單", icon=":material/person:"):
+                        index = labels.index(chosen)
+                        _confirm_person(info["key"], books_for[index] or "bg", ids[index], labels[index])
+        with extra_right:
+            report = info["output"] / "payroll_draft.xlsx"
+            if see_pay("admin") and not readonly and st.button("匯出 Excel 報告", icon=":material/description:"):
+                try:
+                    with st.spinner("正在匯出 Excel 報告"):
+                        from payroll.documents.report import write_report
+                        write_report(info)
+                except PermissionError:
+                    st.error("請先關閉 Excel 中的 payroll_draft.xlsx，然後再試。")
+                except SystemExit as error:
+                    st.error(str(error))
+                else:
+                    st.toast("報告已匯出")
+            if see_pay("admin") and report.exists():
+                report_path = report
 
-        def _report_bytes(target=report_path):
-            return target.read_bytes()
+                def _report_bytes(target=report_path):
+                    return target.read_bytes()
 
-        st.download_button(
-            "下載 Excel 報告", data=_report_bytes, file_name=report.name,
-            key="report-download", on_click="ignore",
-        )
+                st.download_button(
+                    "下載 Excel 報告", data=_report_bytes, file_name=report.name,
+                    icon=":material/download:", key="report-download", on_click="ignore",
+                )
     return draft
 
 def _pt_payout(info, readonly):
@@ -353,7 +396,7 @@ def _pt_payout(info, readonly):
                 if not stored:
                     st.warning(f"{label}未填交易編號。總表上的交易編號會是空白。")
                 ready_key = f"pt-summary-{info['key']}-{company}-{stored}"
-                if st.button(f"準備{label}總表", icon=":material/table_view:", key=f"pt-prep-{company}"):
+                if st.button(f"準備{label}總表", icon=":material/table_view:", key=f"pt-prep-{company}", width="stretch"):
                     st.session_state[ready_key] = summary_book(info, company, rows, stored)
                 data = st.session_state.get(ready_key)
                 if data:
@@ -363,6 +406,8 @@ def _pt_payout(info, readonly):
                         file_name=summary_name(info, company),
                         icon=":material/download:",
                         key=f"pt-down-{company}",
+                        on_click="ignore",
+                        width="stretch",
                     )
                 else:
                     st.caption(f"按「準備{label}總表」後才可以下載。")
@@ -383,20 +428,31 @@ def _pt_payout(info, readonly):
                         f"autopay_pt_{company}_{info['key']}.csv",
                         f"autopay-pt-{company}",
                         "下載過數 CSV",
+                        width="stretch",
                     )
 
 def page_payout():
-    from app.components.cards import empty_state, first_tip
+    from app.components.cards import empty_state
     from payroll.core.history import is_issued
     info, readonly, draft, staff, table = _context(steps=True, edit=True)
-    page_header("出糧", _month_label(info["key"]), purpose="選出糧日期，然後製作糧單。")
+    page_header("出糧", _month_label(info["key"]), purpose="選出糧日期、製作糧單，以及下載銀行過數檔案。")
     if is_issued(info["key"]):
         empty_state("這個月已出糧", "糧單已經發出，可以在月份紀錄下載。", "前往月份紀錄", "screens/records.py")
         return
-    first_tip("payout", "先完成審核，再按「製作全部糧單」。已出糧的月份不會重新計算。")
     slips_ready = bool(st.session_state.get("slips_ready"))
     status = step_status(info, draft, staff, table, slips_ready=slips_ready)
-    step_pay(info, status, draft, readonly)
-    from app.views.early_pay import early_section
-    early_section(info, draft, readonly)
-    _pt_payout(info, readonly)
+    section = st.segmented_control(
+        "出糧類型",
+        ["全職出糧", "兼職出糧", "提前出糧"],
+        default="全職出糧",
+        required=True,
+        key=f"payout-section-{info['key']}",
+        label_visibility="collapsed",
+    ) or "全職出糧"
+    if section == "兼職出糧":
+        _pt_payout(info, readonly)
+    elif section == "提前出糧":
+        from app.views.early_pay import early_section
+        early_section(info, draft, readonly)
+    else:
+        step_pay(info, status, draft, readonly)

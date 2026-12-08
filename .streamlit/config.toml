@@ -24,10 +24,13 @@ borderColor = "#E6DFD5"
 dataframeHeaderBackgroundColor = "#F3ECE1"
 dataframeHeaderTextColor = "#2B2B2B"
 dataframeBorderColor = "#E6DFD5"
+chartCategoricalColors = ["#B88228", "#2E7D5B", "#2F5D9E", "#C85A32", "#5C564E", "#8B5CF6"]
 baseRadius = "10px"
 buttonRadius = "8px"
 showWidgetBorder = true
 showSidebarBorder = true
+paddingTop = "1.8rem"
+paddingBottom = "2.5rem"
 font = "sans serif"
 
 [theme.sidebar]
@@ -37,3 +40,4 @@ textColor = "#2B2B2B"
 borderColor = "#E6DFD5"
 primaryColor = "#B88228"
 linkColor = "#8A6420"
+paddingTop = "1rem"

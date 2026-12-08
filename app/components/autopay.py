@@ -3,7 +3,7 @@
 import streamlit as st
 
 
-def offer_autopay(payments, reference, file_name, key, label):
+def offer_autopay(payments, reference, file_name, key, label, width="content"):
     """One Hang Seng upload. People without a usable account are named and left out."""
     from payroll.documents.autopay_csv import autopay_csv
 
@@ -15,5 +15,5 @@ def offer_autopay(payments, reference, file_name, key, label):
         return
     st.download_button(
         label, text.encode("utf-8"), file_name=file_name, mime="text/csv",
-        icon=":material/account_balance:", key=key, on_click="ignore",
+        icon=":material/account_balance:", key=key, on_click="ignore", width=width,
     )
