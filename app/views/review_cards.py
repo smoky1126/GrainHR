@@ -54,26 +54,44 @@ def step_problems(info, status, draft, readonly):
     people = status.get("people")
     if people is None:
         people = problem_people(draft)
-    if people is None or len(people) == 0:
+    pt_rows = []
+    try:
+        from payroll.pay.part_time import PT_BOOKS, build_pt
+        from payroll.staff.staff import load_staff
+        pt_rows = build_pt(info, load_staff())
+    except SystemExit:
+        PT_BOOKS = {}
+    pt_unverified = sum(row.get("unverified", 0) for row in pt_rows if row.get("pay_this") == "Y")
+    pt_has_checks = any(row.get("checks") for row in pt_rows if row.get("pay_this") == "Y")
+    if (people is None or len(people) == 0) and not pt_has_checks:
         _mark("4. 審核", "done", "沒有需要處理的問題。")
         return draft
-    waiting = people[~people["approved"].astype(str).str.strip().str.upper().isin(["Y", "是"])]
-    if len(waiting) == 0:
-        _mark("4. 審核", "done", "問題已全部批准。")
+    waiting = (
+        people[~people["approved"].astype(str).str.strip().str.upper().isin(["Y", "是"])]
+        if people is not None and len(people) else people
+    )
+    wait_count = 0 if waiting is None else len(waiting)
+    if wait_count == 0 and pt_unverified == 0:
+        _mark("4. 審核", "done", "全職及兼職問題已全部批准。")
+    elif wait_count == 0:
+        _mark("4. 審核", "todo", f"全職已批准，還有 {pt_unverified} 筆兼職工時未核對。")
+    elif pt_unverified:
+        _mark("4. 審核", "todo", f"還有 {wait_count} 位全職未批准，{pt_unverified} 筆兼職工時未核對。")
     else:
-        _mark("4. 審核", "todo", f"還有 {len(waiting)} 人未批准。")
-    st.progress((len(people) - len(waiting)) / len(people), text=f"{len(people) - len(waiting)} / {len(people)} 已批准")
-    from app.views.cctv import review_alert
-    review_alert(people)
+        _mark("4. 審核", "todo", f"還有 {wait_count} 人未批准。")
+    if people is not None and len(people):
+        st.progress((len(people) - wait_count) / len(people), text=f"{len(people) - wait_count} / {len(people)} 已批准")
+        from app.views.cctv import review_alert
+        review_alert(people)
     pending = waiting[waiting.apply(
         lambda row: (
             _ot_pending(row) or _absence_pending(row) or _cctv_pending(row) or _office_late_pending(row)
         ), axis=1,
-    )] if len(waiting) else waiting
-    ready = waiting.drop(index=pending.index) if len(waiting) else waiting
-    if len(pending):
+    )] if wait_count else waiting
+    ready = waiting.drop(index=pending.index) if wait_count else waiting
+    if pending is not None and len(pending):
         st.warning(f"有 {len(pending)} 人的加班備註、缺勤、CCTV 或寫字樓遲到未確認，全部批准會跳過他們。")
-    if not readonly and len(ready) and st.button("全部批准"):
+    if not readonly and ready is not None and len(ready) and st.button("全部批准"):
         pairs = []
         from app.access import books as visible_books
         for book in visible_books():
@@ -85,15 +103,20 @@ def step_problems(info, status, draft, readonly):
         _confirm_approve_all(*opened)
     chosen = []
     from app.access import books as visible_books
-    for book, label in visible_books().items():
-        group = people[people["book"].astype(str).eq(book)] if "book" in people.columns else people.iloc[0:0]
-        if len(group):
-            chosen.append((book, label, group))
-    if not chosen and "book" not in people.columns:
-        chosen = [("bg", BOOKS["bg"], people)]
-    if chosen:
-        tabs = st.tabs([label for _book, label, _group in chosen])
-        for tab, (book, _label, group) in zip(tabs, chosen):
+    if people is not None and len(people):
+        for book, label in visible_books().items():
+            group = people[people["book"].astype(str).eq(book)] if "book" in people.columns else people.iloc[0:0]
+            if len(group):
+                chosen.append((book, label, group))
+        if not chosen and "book" not in people.columns:
+            chosen = [("bg", BOOKS["bg"], people)]
+    tab_labels = [label for _book, label, _group in chosen]
+    show_pt_tab = bool(pt_rows)
+    if show_pt_tab:
+        tab_labels.append(f"兼職（{pt_unverified} 未核對）" if pt_unverified else "兼職")
+    if tab_labels:
+        tabs = st.tabs(tab_labels)
+        for tab, (book, _label, group) in zip(tabs[:len(chosen)], chosen):
             with tab:
                 view = st.segmented_control(
                     "顯示", ["未批准", "全部", "已批准"], default="未批准", key=f"review-view-{book}",
@@ -105,6 +128,16 @@ def step_problems(info, status, draft, readonly):
                 if view == "全部":
                     st.caption("要再改已批准的人，先關掉批准。")
                 _review_one(info, book, shown, readonly)
+        if show_pt_tab:
+            from app.views.salary_editor import _pt_verify_panel
+            with tabs[-1]:
+                st.caption("工時按實際打卡計算，以 0.25 小時（15 分鐘）為單位；核對完成後才能在「出糧」下載兼職過數 CSV。")
+                for company, comp_label in PT_BOOKS.items():
+                    comp_rows = [row for row in pt_rows if row["company"] == company]
+                    if not comp_rows:
+                        continue
+                    st.markdown(f"**{comp_label}**")
+                    _pt_verify_panel(info, company, comp_rows, readonly, key_prefix="review")
     return draft
 
 

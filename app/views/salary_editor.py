@@ -28,7 +28,7 @@ def _pt_frame(rows):
     } for row in rows])
     return frame, scheme_options
 
-def _pt_verify_panel(info, company, shown, readonly):
+def _pt_verify_panel(info, company, shown, readonly, key_prefix="salary"):
     items = []
     for row in shown:
         if row["pay_this"] != "Y":
@@ -58,7 +58,7 @@ def _pt_verify_panel(info, company, shown, readonly):
             "chosen_hours": item["chosen_hours"],
             "verified": item["verified"],
         } for item in items])
-        with st.form(f"pt-verify-form-{info['key']}-{company}"):
+        with st.form(f"{key_prefix}-pt-verify-form-{info['key']}-{company}"):
             edited = st.data_editor(
                 table,
                 column_config={
@@ -81,7 +81,7 @@ def _pt_verify_panel(info, company, shown, readonly):
                     "roster_hours", "punch_hours", "chosen_hours", "verified",
                 ],
                 hide_index=True,
-                key=f"pt-verify-grid-{info['key']}-{company}",
+                key=f"{key_prefix}-pt-verify-grid-{info['key']}-{company}",
             )
             cols = st.columns([1.4, 2.0, 2.0])
             with cols[0]:

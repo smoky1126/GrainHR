@@ -366,8 +366,8 @@ def _pt_payout(info, readonly):
                         for name, item in unverified[:5]
                     )
                     more = f" 等共 {len(unverified)} 筆" if len(unverified) > 5 else ""
-                    st.warning(f"請先到「薪金表 → 兼職」核對打卡工時，完成後才能下載過數 CSV：{sample}{more}。")
-                    st.page_link("screens/salary.py", label="前往薪金表核對兼職工時")
+                    st.warning(f"請先到「審核 → 兼職」核對打卡工時，完成後才能下載過數 CSV：{sample}{more}。")
+                    st.page_link("screens/review.py", label="前往審核核對兼職工時")
                 else:
                     from payroll.documents.autopay_csv import payments_from_part_time
                     from payroll.pay.early import early_employee_nos
