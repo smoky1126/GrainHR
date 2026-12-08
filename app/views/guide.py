@@ -35,11 +35,10 @@ def page_guide():
     with st.container(border=True):
         st.markdown("**找以前的糧單和更表**")
         st.markdown(
-            "左邊選該月，打開「月份紀錄」。"
-            "全職、第二間公司、兼職和寫字樓分開放。"
+            "左邊選該月，打開「出糧」即可下載該月已保存的糧單和考勤檔案。"
             "按下載才會讀取檔案。"
         )
-        st.page_link("screens/records.py", label="前往月份紀錄", icon=":material/inventory_2:")
+        st.page_link("screens/payout.py", label="前往出糧", icon=":material/payments:")
     with st.container(border=True):
         st.markdown("**誰看得到寫字樓薪金**")
         st.markdown("管理員看得到寫字樓的薪金、強積金和銀行資料。HR 同事看得到出勤和假期，但看不到這些金額。")

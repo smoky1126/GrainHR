@@ -432,12 +432,13 @@ def _pt_payout(info, readonly):
                     )
 
 def page_payout():
-    from app.components.cards import empty_state
+    from app.views.records import render_month_archive
     from payroll.core.history import is_issued
     info, readonly, draft, staff, table = _context(steps=True, edit=True)
     page_header("出糧", _month_label(info["key"]), purpose="選出糧日期、製作糧單，以及下載銀行過數檔案。")
     if is_issued(info["key"]):
-        empty_state("這個月已出糧", "糧單已經發出，可以在月份紀錄下載。", "前往月份紀錄", "screens/records.py")
+        st.info("這個月已出糧。以下為已保存的糧單及考勤檔案，只供下載。")
+        render_month_archive(info)
         return
     slips_ready = bool(st.session_state.get("slips_ready"))
     status = step_status(info, draft, staff, table, slips_ready=slips_ready)
@@ -456,3 +457,7 @@ def page_payout():
         early_section(info, draft, readonly)
     else:
         step_pay(info, status, draft, readonly)
+    archive = st.expander("已保存檔案及薪金調整紀錄", on_change="rerun")
+    if archive.open:
+        with archive:
+            render_month_archive(info)

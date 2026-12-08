@@ -353,8 +353,8 @@ def _daily_record(info, status, staff, readonly):
             empty_state(
                 "這個月沒有出勤紀錄",
                 note or "已出糧，只供查看。",
-                "前往月份紀錄",
-                "screens/records.py",
+                "前往出糧下載檔案",
+                "screens/payout.py",
             )
         else:
             empty_state("沒有出勤紀錄", note or "DAKA 還沒有同步。")
@@ -552,8 +552,8 @@ def _late_report(info, staff):
             empty_state(
                 "這個月沒有出勤紀錄",
                 note or "已出糧，只供查看。",
-                "前往月份紀錄",
-                "screens/records.py",
+                "前往出糧下載檔案",
+                "screens/payout.py",
             )
         else:
             empty_state("沒有出勤紀錄", note or "DAKA 還沒有同步。")

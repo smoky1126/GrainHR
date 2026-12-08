@@ -155,17 +155,11 @@ def _audit(role):
         st.dataframe(shown, hide_index=True, width="stretch", alt="薪金調整紀錄")
 
 
-def page_records():
+def render_month_archive(info, show_empty_link=False):
     from app.access import current_role, see_pay
     from payroll.core.access import hide_office_file
 
-    info, _readonly, _draft, _staff, _table = _context(payroll=False)
     issued = is_issued(info["key"])
-    page_header(
-        "月份紀錄",
-        _month_label(info["key"]),
-        purpose="查看這個月已保存的出勤、更表和糧單。",
-    )
     if issued:
         st.caption("這個月已經出糧。這裡只打開已保存的檔案，不會重新計算。")
     else:
@@ -191,10 +185,23 @@ def page_records():
         shown = True
         _file_card(title, files, f"{info['key']}-{label}")
     if check is None and not kept and not shown:
-        empty_state(
-            "這個月還沒有保存的檔案",
-            "出糧完成後，糧單和考勤會出現在這裡。",
-            "前往出糧",
-            "screens/payout.py",
-        )
+        if show_empty_link:
+            empty_state(
+                "這個月還沒有保存的檔案",
+                "出糧完成後，糧單和考勤會出現在這裡。",
+                "前往出糧",
+                "screens/payout.py",
+            )
+        else:
+            st.caption("這個月還沒有保存的檔案。")
     _audit(current_role())
+
+
+def page_records():
+    info, _readonly, _draft, _staff, _table = _context(payroll=False)
+    page_header(
+        "月份紀錄",
+        _month_label(info["key"]),
+        purpose="查看這個月已保存的出勤、更表和糧單。",
+    )
+    render_month_archive(info, show_empty_link=True)

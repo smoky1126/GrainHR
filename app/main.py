@@ -30,7 +30,6 @@ def _pages():
             st.Page("screens/salary.py", title="薪金表", icon=":material/table:"),
             st.Page("screens/payout.py", title="出糧", icon=":material/payments:"),
             st.Page("screens/overview.py", title="總覽", icon=":material/dashboard:"),
-            st.Page("screens/records.py", title="月份紀錄", icon=":material/inventory_2:"),
         ],
         "系統": [
             st.Page("screens/guide.py", title="使用說明", icon=":material/menu_book:"),

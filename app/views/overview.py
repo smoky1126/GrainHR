@@ -30,9 +30,9 @@ def _issued_view(info):
     if frame is None or not len(frame):
         empty_state(
             "找不到已發出的糧單",
-            "原來的糧單檔可以在月份紀錄打開。",
-            "前往月份紀錄",
-            "screens/records.py",
+            "原來的糧單檔可以在出糧頁下載。",
+            "前往出糧",
+            "screens/payout.py",
         )
         return
     st.caption("這是已發出糧單的數字，不能在這裡修改。")
