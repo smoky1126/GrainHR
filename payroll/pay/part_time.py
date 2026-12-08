@@ -368,7 +368,12 @@ def _load_days(info, days):
         return None
 
 
-def _hours_by_day(facts, names, year, month):
+def _hours_by_day(facts, names, year, month, employee_no="", department="", max_hours=None):
+    from payroll.core.settings import pt_max_daily_hours
+    from payroll.pay.pt_verify import _cap_for_day
+
+    if max_hours is None:
+        max_hours = pt_max_daily_hours()
     days = {}
     if facts is None or facts.empty or not names or "name" not in facts.columns:
         return days
@@ -381,6 +386,9 @@ def _hours_by_day(facts, names, year, month):
         amount = shift_hours(row.get("roster"))
         if amount == 0:
             continue
+        cap_h = _cap_for_day(employee_no, shop=_text(row.get("shop")), department=department, max_hours=max_hours)
+        if cap_h is not None:
+            amount = min(amount, cap_h)
         days[when.day] = days.get(when.day, Decimal("0")) + amount
     return days
 
@@ -486,9 +494,13 @@ def build_pt(info, staff, facts=None, lines=None, days=None):
             day_map, checks, day_punches = pt_days_and_checks(
                 days_frame, linked.get(number, []), info["year"], info["month"],
                 number, saved_checks, shift_hours,
+                department=_text(person.get("department")),
             )
         else:
-            day_map = _hours_by_day(facts, linked.get(number, []), info["year"], info["month"])
+            day_map = _hours_by_day(
+                facts, linked.get(number, []), info["year"], info["month"],
+                employee_no=number, department=_text(person.get("department")),
+            )
             checks = []
             day_punches = {}
         hours = sum(day_map.values(), Decimal("0"))

@@ -259,11 +259,36 @@ def test_pt_actual_punch_quarter_hour_and_verification():
         os.environ.pop("PAYROLL_HOME", None)
 
 
+def test_pt_shop_daily_hour_cap():
+    from payroll.pay.part_time import shift_hours
+    from payroll.pay.pt_verify import pt_days_and_checks
+
+    days = pd.DataFrame([
+        # Capped shop: 12:00-21:45 (9.75h) punched on time -> capped at 9.5h, no alert
+        {"Name": "Pat (PT)", "Date": "2026-11-21", "Chosen shop": "S1_Retail", "Roster cell": "12:00-21:45",
+         "DAKA in": "11:58", "DAKA out": "21:47", "Status": "正常"},
+        # Capped shop: 12:00-21:45 punched 15m late -> capped at 9.5h AND still alerts
+        {"Name": "Pat (PT)", "Date": "2026-11-22", "Chosen shop": "S1_Retail", "Roster cell": "12:00-21:45",
+         "DAKA in": "12:15", "DAKA out": "21:45", "Status": "遲到 15 分鐘"},
+        # Other shop: 12:00-21:45 punched on time -> stays 9.75h, no alert
+        {"Name": "Pat (PT)", "Date": "2026-11-23", "Chosen shop": "S2_Retail", "Roster cell": "12:00-21:45",
+         "DAKA in": "12:00", "DAKA out": "21:45", "Status": "正常"},
+    ])
+    day_hours, checks, _punches = pt_days_and_checks(
+        days, ["Pat (PT)"], 2026, 11, "R9", {}, shift_hours, max_hours={"S1": 9.5},
+    )
+    if {k: float(v) for k, v in day_hours.items()} != {21: 9.5, 22: 9.5, 23: 9.75}:
+        raise SystemExit(f"unexpected capped day hours: {day_hours}")
+    if [c["day"] for c in checks] != [22]:
+        raise SystemExit(f"only the late day should alert: {checks}")
+
+
 if __name__ == "__main__":
     test_hours_rate_and_mpf()
     test_summary_keeps_the_companies_apart()
     test_summary_print_layout_and_totals()
     test_duplicate_nickname_links_after_chinese_name_match()
     test_pt_actual_punch_quarter_hour_and_verification()
+    test_pt_shop_daily_hour_cap()
     test_saved_rate_is_kept()
     print("part-time ok")

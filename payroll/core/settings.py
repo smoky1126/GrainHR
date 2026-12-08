@@ -104,6 +104,20 @@ def part_time_books():
     return dict(load().get("part_time") or {})
 
 
+def pt_max_daily_hours():
+    """Optional per-shop or per-employee daily hour caps for part-time shifts."""
+    raw = (load().get("pt_rules") or {}).get("max_daily_hours") or {}
+    out = {}
+    for key, value in raw.items():
+        try:
+            limit = float(value)
+        except (TypeError, ValueError):
+            continue
+        if limit > 0:
+            out[str(key).strip()] = limit
+    return out
+
+
 def match_tokens():
     return [str(token) for token in (load().get("match") or {}).get("second_company") or [] if str(token)]
 
