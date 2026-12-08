@@ -381,23 +381,45 @@ def _pt_payout(info, readonly):
                     status_chip,
                 ])
                 stored = pt_reference(info, company)
-                typed = st.text_input(
-                    f"{label}交易編號", value=stored, disabled=readonly, key=f"ptref-{info['key']}-{company}",
-                )
-                if not readonly and st.button(f"儲存{label}交易編號", key=f"save-ptref-{company}"):
-                    try:
-                        set_pt_reference(info, company, typed)
-                        clear_pt_cache()
-                    except SystemExit as error:
-                        st.error(str(error))
-                    else:
-                        st.toast("交易編號已儲存")
-                        st.rerun()
-                if not stored:
-                    st.warning(f"{label}未填交易編號。總表上的交易編號會是空白。")
+                if stored:
+                    st.text_input(
+                        f"{label}交易編號（已鎖定）",
+                        value=stored,
+                        disabled=True,
+                        key=f"ptref-locked-{info['key']}-{company}-{stored}",
+                    )
+                    st.caption("✓ 交易編號已永久儲存並鎖定。")
+                else:
+                    typed = st.text_input(
+                        f"{label}交易編號",
+                        value="",
+                        disabled=readonly,
+                        key=f"ptref-{info['key']}-{company}",
+                    )
+                    if not readonly and st.button(
+                        f"儲存{label}交易編號",
+                        key=f"save-ptref-{company}",
+                        disabled=not _text(typed),
+                    ):
+                        try:
+                            set_pt_reference(info, company, typed)
+                            clear_pt_cache()
+                        except SystemExit as error:
+                            st.error(str(error))
+                        else:
+                            st.toast("交易編號已永久儲存並鎖定")
+                            st.rerun()
+                    st.warning(f"{label}未填交易編號。儲存後會永久鎖定。")
                 ready_key = f"pt-summary-{info['key']}-{company}-{stored}"
                 if st.button(f"準備{label}總表", icon=":material/table_view:", key=f"pt-prep-{company}", width="stretch"):
-                    st.session_state[ready_key] = summary_book(info, company, rows, stored)
+                    payload = summary_book(info, company, rows, stored)
+                    st.session_state[ready_key] = payload
+                    try:
+                        out_path = info["output"] / summary_name(info, company)
+                        out_path.parent.mkdir(parents=True, exist_ok=True)
+                        out_path.write_bytes(payload)
+                    except OSError:
+                        pass
                 data = st.session_state.get(ready_key)
                 if data:
                     st.download_button(

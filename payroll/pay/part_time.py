@@ -147,7 +147,7 @@ def load_pt(info):
     except OSError:
         key = None
     if key is not None and _PT.get("key") == key:
-        return _PT["lines"], _PT["meta"]
+        return _PT["lines"].copy(), _PT["meta"].copy()
     try:
         lines = pd.read_excel(path, sheet_name="lines", engine="openpyxl")
     except ValueError:
@@ -166,8 +166,8 @@ def load_pt(info):
             meta[column] = ""
     if key is not None:
         _PT["key"] = key
-        _PT["lines"] = lines
-        _PT["meta"] = meta
+        _PT["lines"] = lines.copy()
+        _PT["meta"] = meta.copy()
     return lines, meta
 
 
@@ -316,11 +316,17 @@ def pt_reference(info, company):
     return _text(value)
 
 
-def set_pt_reference(info, company, value):
+def set_pt_reference(info, company, value, force=False):
     lines, meta = load_pt(info)
     column = f"{company}_reference"
     old = _text(meta.iloc[0].get(column)) if column in meta.columns and len(meta) else ""
     new = _text(value)
+    if old and not force:
+        if new == old:
+            return
+        raise SystemExit(f"交易編號（{old}）已儲存並鎖定，不能更改。")
+    if not new:
+        raise SystemExit("請先輸入交易編號。")
     meta[column] = meta[column].astype(object)
     meta.loc[0, column] = new
     _write_pt(info, lines, meta)

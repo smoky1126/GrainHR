@@ -283,6 +283,34 @@ def test_pt_shop_daily_hour_cap():
         raise SystemExit(f"only the late day should alert: {checks}")
 
 
+def test_pt_reference_locks_once_saved():
+    from payroll.pay.part_time import pt_reference, save_pt_checks, save_pt_lines, set_pt_reference
+
+    home = scratch_dir("pt-ref-lock")
+    os.environ["PAYROLL_HOME"] = str(home)
+    try:
+        info = parse_month("2026-11")
+        info["system"].mkdir(parents=True, exist_ok=True)
+        set_pt_reference(info, "bg", "PT-REF-001")
+        if pt_reference(info, "bg") != "PT-REF-001":
+            raise SystemExit("PT reference was not saved")
+        # Must survive subsequent line/check saves
+        save_pt_lines(info, [{"employee_no": "R1", "rate": 65, "scheme": "mpf", "pay_this": "Y"}])
+        save_pt_checks(info, [{"employee_no": "R1", "day": 1, "hours": 8.0, "verified": True}])
+        if pt_reference(info, "bg") != "PT-REF-001":
+            raise SystemExit("PT reference was wiped by later saves")
+        # Must refuse overwriting once locked
+        blocked = False
+        try:
+            set_pt_reference(info, "bg", "OTHER123")
+        except SystemExit:
+            blocked = True
+        if not blocked:
+            raise SystemExit("saved PT reference should be locked against overwrite")
+    finally:
+        os.environ.pop("PAYROLL_HOME", None)
+
+
 if __name__ == "__main__":
     test_hours_rate_and_mpf()
     test_summary_keeps_the_companies_apart()
@@ -290,5 +318,6 @@ if __name__ == "__main__":
     test_duplicate_nickname_links_after_chinese_name_match()
     test_pt_actual_punch_quarter_hour_and_verification()
     test_pt_shop_daily_hour_cap()
+    test_pt_reference_locks_once_saved()
     test_saved_rate_is_kept()
     print("part-time ok")
