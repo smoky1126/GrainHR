@@ -223,7 +223,7 @@ def test_pt_actual_punch_quarter_hour_and_verification():
             # Out 17:06 on 17:00 -> 9.5h, no flag
             {"Name": "Kelly (PT)", "Date": "2026-11-03", "Roster cell": "07:30-17:00",
              "DAKA in": "7:30", "DAKA out": "17:06", "Status": "正常"},
-            # Out 17:15 on 17:00 -> +15m OT -> 9.75h, flagged
+            # Out 17:15 on 17:00 -> no OT for PT, capped at roster 9.5h, no flag
             {"Name": "Kelly (PT)", "Date": "2026-11-04", "Roster cell": "07:30-17:00",
              "DAKA in": "7:28", "DAKA out": "17:15", "Status": "正常"},
             # Missing clock-out flagged in status -> incomplete, defaults to roster 12.75h
@@ -231,22 +231,21 @@ def test_pt_actual_punch_quarter_hour_and_verification():
              "DAKA in": "8:25", "DAKA out": "13:58", "Status": "下班缺卡"},
         ])
         row = build_pt(info, staff, facts, days=days)[0]
-        if row["days"] != {1: 8.5, 2: 5.25, 3: 9.5, 4: 9.75, 5: 12.75}:
+        if row["days"] != {1: 8.5, 2: 5.25, 3: 9.5, 4: 9.5, 5: 12.75}:
             raise SystemExit(f"unexpected PT day hours: {row['days']}")
-        if row["unverified"] != 3 or [c["day"] for c in row["checks"]] != [2, 4, 5]:
+        if row["unverified"] != 2 or [c["day"] for c in row["checks"]] != [2, 5]:
             raise SystemExit(f"unexpected checks: {row['checks']}")
-        if row["checks"][2]["complete"] or row["checks"][2]["punch_hours"] is not None:
-            raise SystemExit(f"missing clock-out should be incomplete: {row['checks'][2]}")
+        if row["checks"][1]["complete"] or row["checks"][1]["punch_hours"] is not None:
+            raise SystemExit(f"missing clock-out should be incomplete: {row['checks'][1]}")
 
         save_pt_checks(info, [
-            {"employee_no": "R1", "day": 2, "hours": 5.25, "verified": True},
-            {"employee_no": "R1", "day": 4, "hours": 9.5, "verified": True},
+            {"employee_no": "R1", "day": 2, "hours": 5.5, "verified": True},
             {"employee_no": "R1", "day": 5, "hours": 12.75, "verified": True},
         ])
         # Saving PT rate/lines must preserve checks!
         save_pt_lines(info, [{"employee_no": "R1", "rate": 70, "scheme": "mpf", "pay_this": "Y"}])
         after = build_pt(info, staff, facts, days=days)[0]
-        if after["unverified"] != 0 or after["days"][4] != 9.5 or after["rate"] != 70:
+        if after["unverified"] != 0 or after["days"][2] != 5.5 or after["rate"] != 70:
             raise SystemExit(f"checks were not kept after saving lines: {after}")
         wb = load_workbook(pd.io.common.BytesIO(summary_book(info, "bg", [after], "NB-PT")))
         day5_text = str(wb.active.cell(3 + 5, 2).value or "")

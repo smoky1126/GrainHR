@@ -70,7 +70,8 @@ def evaluate_pt_day(roster, clock_in, clock_out, status="", roster_hours=Decimal
         if co <= ci:
             co += 24 * 60
         eff_start = max(ci, span[0]) if span is not None else ci
-        actual = floor_quarter_hours(max(0, co - eff_start))
+        eff_end = min(co, span[1]) if span is not None else co
+        actual = floor_quarter_hours(max(0, eff_end - eff_start))
         if span is None:
             return actual, actual, "無排班但有打卡", True
         if actual == roster_hours:
@@ -80,8 +81,6 @@ def evaluate_pt_day(roster, clock_in, clock_out, status="", roster_hours=Decimal
             parts.append(f"遲到 {ci - span[0]} 分鐘")
         if co < span[1]:
             parts.append(f"早退 {span[1] - co} 分鐘")
-        elif co - span[1] >= 15:
-            parts.append(f"加班 {co - span[1]} 分鐘")
         reason = "、".join(parts) or "工時與更表不符"
         return actual, actual, reason, True
 
