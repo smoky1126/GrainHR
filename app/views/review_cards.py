@@ -197,7 +197,18 @@ def _review_one(info, book, rows, readonly):
             mark = "🟠 "
         else:
             mark = "● "
-        issue = chinese_note(row.review) or "有加班"
+        issue = chinese_note(row.review)
+        if not issue:
+            early_m = int(_number(row.get("early_mins_detected")))
+            late_m = int(_number(row.get("late_mins_detected")))
+            if early_m and late_m:
+                issue = f"遲到 {late_m} 分、早退 {early_m} 分"
+            elif early_m:
+                issue = f"早退 {early_m} 分鐘"
+            elif late_m:
+                issue = f"遲到 {late_m} 分鐘"
+            else:
+                issue = "有加班"
         if len(issue) > 26:
             issue = issue[:26] + "…"
         labels.append(f"{mark}{name} · {shop} · {issue}".strip(" ·"))
@@ -381,7 +392,10 @@ def _clock_panel(booked, draft, row, book, staff_id, readonly):
     if facts["compare"]:
         lines.append(facts["compare"])
     from payroll.pay.payroll import cover_outcome, cover_sentence, parse_cctv
-    opening_ot_mins = int(round(_number(row.get("opening_ot_hours")) * 60))
+    opening_ot = _number(row.get("opening_ot_hours"))
+    opening_ot_mins = int(round(opening_ot * 60))
+    if opening_ot > 0 and book != "admin":
+        lines.append(f"上月剩餘加班：{opening_ot:g} 小時（可用於補鐘）")
     pool = opening_ot_mins + facts["ot_mins"]
     if _text(row.get("ot_hours_paid")):
         try:
