@@ -415,18 +415,19 @@ def _board_explorer(frame, missing, picked):
 
     if _due:
         st.write("")
+        shop_df = _shop_breakdown(frame, picked)
+        chart_h = max(260, len(shop_df) * 28 + 56) if len(shop_df) else 260
         charts = st.columns([1.0, 1.55], gap="medium")
         with charts[0]:
             with st.container(border=True):
                 st.markdown("**今日準時率**")
-                attendance_ring(on_time, late, absent, height=225)
+                attendance_ring(on_time, late, absent, height=chart_h)
                 st.caption(f"準時 {on_time} 人 · 遲到 {late} 人 · 缺勤 {absent} 人 · 加班 {overtime} 人")
         with charts[1]:
             with st.container(border=True):
                 st.markdown("**各地點出勤分佈**")
-                shop_df = _shop_breakdown(frame, picked)
                 if len(shop_df):
-                    shop_attendance_bars(shop_df, height=225)
+                    shop_attendance_bars(shop_df, height=chart_h)
                 else:
                     st.info("各地點未有應出勤紀錄。")
 

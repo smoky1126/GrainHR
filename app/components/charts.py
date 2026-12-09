@@ -60,10 +60,12 @@ def attendance_ring(on_time, late, absent, height=235):
     )
 
 
-def shop_attendance_bars(frame, height=235):
+def shop_attendance_bars(frame, height=None):
     """Horizontal stacked bar chart of on-time / late / absent per location."""
     if frame is None or frame.empty:
         return
+    if height is None:
+        height = max(260, len(frame) * 28 + 56)
     option = {
         "tooltip": {"trigger": "axis", "axisPointer": {"type": "shadow"}},
         "legend": {
@@ -73,7 +75,7 @@ def shop_attendance_bars(frame, height=235):
             "itemHeight": 9,
             "textStyle": {"color": "#5C564E", "fontSize": 12},
         },
-        "grid": {"left": 8, "right": 16, "top": 10, "bottom": 34, "containLabel": True},
+        "grid": {"left": 8, "right": 18, "top": 8, "bottom": 34, "containLabel": True},
         "dataset": {"source": frame},
         "xAxis": {"type": "value", "minInterval": 1, "splitLine": {"lineStyle": {"color": "#EFEAE2"}}},
         "yAxis": {
@@ -81,21 +83,21 @@ def shop_attendance_bars(frame, height=235):
             "inverse": True,
             "axisLine": {"show": False},
             "axisTick": {"show": False},
-            "axisLabel": {"color": "#3D3831", "fontSize": 12},
+            "axisLabel": {"interval": 0, "color": "#3D3831", "fontSize": 12},
         },
         "series": [
             {
-                "name": "準時", "type": "bar", "stack": "day", "barMaxWidth": 18,
+                "name": "準時", "type": "bar", "stack": "day", "barMaxWidth": 16,
                 "encode": {"x": "準時", "y": "地點"},
                 "itemStyle": {"color": STATUS["ok"]},
             },
             {
-                "name": "遲到", "type": "bar", "stack": "day", "barMaxWidth": 18,
+                "name": "遲到", "type": "bar", "stack": "day", "barMaxWidth": 16,
                 "encode": {"x": "遲到", "y": "地點"},
                 "itemStyle": {"color": STATUS["warn"]},
             },
             {
-                "name": "缺勤", "type": "bar", "stack": "day", "barMaxWidth": 18,
+                "name": "缺勤", "type": "bar", "stack": "day", "barMaxWidth": 16,
                 "encode": {"x": "缺勤", "y": "地點"},
                 "itemStyle": {"color": STATUS["bad"], "borderRadius": [0, 4, 4, 0]},
             },
@@ -172,7 +174,7 @@ def lateness_group_bars(frame, height=230):
             "inverse": True,
             "axisLine": {"show": False},
             "axisTick": {"show": False},
-            "axisLabel": {"color": "#3D3831", "fontSize": 12},
+            "axisLabel": {"interval": 0, "color": "#3D3831", "fontSize": 12},
         },
         "series": [
             {
