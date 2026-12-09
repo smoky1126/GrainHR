@@ -114,11 +114,13 @@ def empf_section(info, draft, staff, readonly=False):
             }
             for row in base_rows
         ])
+        from payroll.staff.store import revision as staff_rev
+
         edited = st.data_editor(
             grid,
             hide_index=True,
             width="stretch",
-            key=f"empf-grid-{info['key']}-{chosen_key}",
+            key=f"empf-grid-{info['key']}-{chosen_key}-{staff_rev()}",
             column_config={
                 "include": st.column_config.CheckboxColumn("申報", width="small"),
                 "status": st.column_config.SelectboxColumn("狀態", options=["E", "N", "T"], width="small"),

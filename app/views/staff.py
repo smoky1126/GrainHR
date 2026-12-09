@@ -80,11 +80,21 @@ def _restore_backup(readonly):
         st.rerun()
 
 
+def _clear_dialog_state():
+    prefixes = ("staff-edit-", "staff-add-", "staff-resign-", "staff-salary-", "renew-")
+    for key in [k for k in st.session_state if isinstance(k, str) and k.startswith(prefixes)]:
+        st.session_state.pop(key, None)
+
+
 def _save(action):
-    from app.context import clear_directory_cache
+    from app.context import clear_directory_cache, clear_pt_cache
     with st.spinner("正在儲存…"):
         action()
+    _clear_dialog_state()
+    st.session_state.pop("draft", None)
+    st.session_state.pop("drafts", None)
     clear_directory_cache()
+    clear_pt_cache()
     st.toast("已儲存。")
     st.rerun()
 
@@ -303,7 +313,7 @@ def _edit_dialog(row, staff, info=None):
     same = _same_name(staff, row["employee_no"], name) if _text(name) != _text(row["name_zh"]) else ""
     if same:
         st.warning(f"{same} 已經用「{_text(name)}」這個中文姓名。")
-    fields = _collect(options, row["group"], row, "edit", hide_bank=not _office_open(row))
+    fields = _collect(options, row["group"], row, f"edit-{row['employee_no']}", hide_bank=not _office_open(row))
     fields["中文姓名"] = _text(name)
     original = {_name: _original(row, _name) for _name, _kind in _field_map(row["group"])}
     original["中文姓名"] = _text(row["name_zh"])
@@ -373,8 +383,8 @@ def _resign_dialog(row, info=None):
         st.write(f"為 {row['name_zh']} 寫入離職日期。")
     else:
         st.write(f"將 {row['name_zh']} 標成離職。確定後不能在這裡復原。")
-    picked = st.date_input("離職日期", value=date.today(), format="YYYY-MM-DD")
-    sure = st.checkbox("我確定這位同事離職")
+    picked = st.date_input("離職日期", value=date.today(), format="YYYY-MM-DD", key=f"staff-resign-date-{row['employee_no']}")
+    sure = st.checkbox("我確定這位同事離職", key=f"staff-resign-sure-{row['employee_no']}")
     if st.button("確定離職", type="primary", disabled=not sure):
         try:
             _save(lambda: resign_staff(
@@ -445,6 +455,7 @@ def _salary_dialog(row, info):
     st.caption(f"目前是 {current:.2f}")
     amount = st.number_input(
         label, min_value=0.01, max_value=10000000.0, value=max(current, 0.01), step=1.0, format="%.2f",
+        key=f"staff-salary-amount-{row['employee_no']}",
     )
     effective = None
     if row["pay_basis"] != "時薪":
@@ -452,6 +463,7 @@ def _salary_dialog(row, info):
         effective = st.date_input(
             "生效日期", value=date(int(info["year"]), int(info["month"]), 1), format="DD/MM/YYYY",
             help="由這天起按新月薪計。月中生效的話，那個月的糧單分開兩段計算。",
+            key=f"staff-salary-effective-{row['employee_no']}",
         )
         if effective.day != 1:
             st.caption(
@@ -717,14 +729,19 @@ def render(info, readonly, staff, demo, month_label, salary_locked=None):
         person = shown[labels_people.index(choice)] if choice in labels_people else shown[0]
         action = _profile(person, info, locked, salary_locked=locked if salary_locked is None else salary_locked)
     if add_clicked:
+        _clear_dialog_state()
         _add_dialog(group_key, staff, info)
     elif person is not None and action == "edit":
+        _clear_dialog_state()
         _edit_dialog(person, staff, info)
     elif person is not None and action == "resign":
+        _clear_dialog_state()
         _resign_dialog(person, info)
     elif person is not None and action == "renew":
+        _clear_dialog_state()
         _renew_dialog(person, info)
     elif person is not None and action == "salary":
+        _clear_dialog_state()
         _salary_dialog(person, info)
 
 
