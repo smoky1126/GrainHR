@@ -91,6 +91,39 @@ def template_path():
     return home() / "data" / "templates" / "empf_template_v1_5_1.xlsx"
 
 
+def empf_members_path():
+    """Separate MPF-only member record overrides (never alters HR 員工總表 join dates)."""
+    return home() / "data" / "empf_members.xlsx"
+
+
+def load_empf_members(path=None):
+    """Load MPF-registered join dates & member account numbers from data/empf_members.xlsx.
+
+    Returns (by_emp, by_hkid) mapping to {'mpf_join_date': date|None, 'member_account_no': str}.
+    """
+    target = Path(path) if path else empf_members_path()
+    by_emp, by_hkid = {}, {}
+    if not target.is_file():
+        return by_emp, by_hkid
+    try:
+        frame = pd.read_excel(target, engine="openpyxl")
+    except Exception:
+        return by_emp, by_hkid
+    for _, rec in frame.iterrows():
+        emp = _text(rec.get("employee_no"))
+        hkid = clean_hkid(rec.get("hkid"))
+        mpf_join = _as_date(rec.get("mpf_join_date"))
+        acct = re.sub(r"\D", "", _text(rec.get("member_account_no")))
+        if not (emp or hkid) or (mpf_join is None and not acct):
+            continue
+        entry = {"mpf_join_date": mpf_join, "member_account_no": acct}
+        if emp:
+            by_emp[emp] = entry
+        if hkid:
+            by_hkid[hkid] = entry
+    return by_emp, by_hkid
+
+
 def clean_hkid(value):
     """Strip spaces and brackets from an HKID/Passport number (e.g. 'V126789(0)' -> 'V1267890')."""
     text = re.sub(r"[\s()（）\-]", "", _text(value)).upper()
@@ -298,6 +331,7 @@ def _make_row(
     leave_date=None,
     term_reason="",
     lsp_sp="",
+    member_account_no="",
     note="",
 ):
     cleaned_id = clean_hkid(id_no)
@@ -319,6 +353,7 @@ def _make_row(
         "id_no": cleaned_id,
         "employment_date": _yyyymmdd(join_date),
         "status": status,
+        "member_account_no": re.sub(r"\D", "", _text(member_account_no)),
         "staff_no": clean_staff_no(employee_no),
         "member_start": _yyyymmdd(member_start),
         "member_end": _yyyymmdd(member_end),
@@ -377,7 +412,7 @@ def validate_empf_rows(rows):
     return warnings
 
 
-def build_empf_rows(info, company_key, cfg, draft, pt_rows, staff):
+def build_empf_rows(info, company_key, cfg, draft, pt_rows, staff, members_path=None):
     """Build eMPF submission rows plus deferred (<60d) and exempt-leaver lists for one employer.
 
     Follows HK 60-day rule (eMPF Scenario 3):
@@ -386,11 +421,13 @@ def build_empf_rows(info, company_key, cfg, draft, pt_rows, staff):
     - Reaches 60th day within this month -> enrolled as status 'N' with back-month rows from join month.
     - Terminated in this month (and employed >= 60 days) -> status 'T' with termination details.
     - Otherwise -> status 'E' (Existing).
+    - MPF-registered join date / account overrides in data/empf_members.xlsx take precedence over HR join_date.
     """
     year, month = int(info["year"]), int(info["month"])
     period_start, period_end = _month_bounds(year, month)
     include_books = [str(b) for b in (cfg.get("include_books") or [company_key])]
     include_pt = [str(c) for c in (cfg.get("include_pt_companies") or [])]
+    mpf_by_emp, mpf_by_hkid = load_empf_members(members_path)
 
     by_no = {}
     if staff is not None and not staff.empty:
@@ -411,6 +448,10 @@ def build_empf_rows(info, company_key, cfg, draft, pt_rows, staff):
         join_date = _as_date(rec.get("join_date")) if rec is not None else None
         leave_date = _as_date(rec.get("leave_date")) if rec is not None else None
         id_no = _text(rec.get("hkid")) if rec is not None else ""
+        mpf_rec = mpf_by_emp.get(emp) or mpf_by_hkid.get(clean_hkid(id_no)) or {}
+        mpf_join_date = mpf_rec.get("mpf_join_date") or join_date
+        mpf_acct = mpf_rec.get("member_account_no") or ""
+        mpf_override_note = "沿用 MPF 登記受僱日" if mpf_rec.get("mpf_join_date") else ""
         if emp and emp in seen_employees:
             return
         if emp:
@@ -438,7 +479,7 @@ def build_empf_rows(info, company_key, cfg, draft, pt_rows, staff):
                 display_name=display_name,
                 source_label=source_label,
                 id_no=id_no,
-                join_date=join_date,
+                join_date=mpf_join_date,
                 status="T",
                 relevant_income=relevant_income,
                 er_mc=er_mc,
@@ -447,6 +488,8 @@ def build_empf_rows(info, company_key, cfg, draft, pt_rows, staff):
                 leave_date=leave_date,
                 term_reason="RESIGN",
                 lsp_sp="",
+                member_account_no=mpf_acct,
+                note=mpf_override_note,
             ))
             return
 
@@ -510,12 +553,13 @@ def build_empf_rows(info, company_key, cfg, draft, pt_rows, staff):
             display_name=display_name,
             source_label=source_label,
             id_no=id_no,
-            join_date=join_date,
+            join_date=mpf_join_date,
             status="E",
             relevant_income=relevant_income,
             er_mc=er_mc,
             ee_mc=ee_mc,
             include=default_include,
+            member_account_no=mpf_acct,
         ))
 
     # 1. Full-time rows (from draft — include early-paid leavers who left during this month!)
@@ -637,7 +681,7 @@ def write_empf_workbook(rows, tpl_path=None):
         _write_cell(ws, r, 13, status, "@")
 
         # N..AD Member Contribution Data
-        _write_cell(ws, r, 14, None)
+        _write_cell(ws, r, 14, _as_int_or_str(row.get("member_account_no")) if status != "N" else None, "0")
         _write_cell(ws, r, 15, clean_staff_no(row.get("staff_no")), "@")
         _write_cell(ws, r, 16, _as_int_or_str(row.get("member_start")), "0")
         _write_cell(ws, r, 17, _as_int_or_str(row.get("member_end")), "0")

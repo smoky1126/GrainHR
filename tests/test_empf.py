@@ -127,6 +127,25 @@ def test_build_empf_statuses_60day_and_workbook():
     assert n_rows and all(ws.cell(r, 12).value == 20260907 for r in n_rows)
     wb.close()
 
+    # Verify separate MPF member record overrides (keeps HR join_date untouched)
+    override_file = ROOT / "_tmp" / "test_empf_members.xlsx"
+    override_file.parent.mkdir(parents=True, exist_ok=True)
+    pd.DataFrame([
+        {"employee_no": "A010", "hkid": "B234567(8)", "mpf_join_date": "2023-06-01", "member_account_no": "99887766", "note": "MPF form"},
+    ]).to_excel(override_file, index=False)
+    try:
+        over_rows, _, _ = build_empf_rows(info, "bg", cfg, draft, pt_rows, staff, members_path=override_file)
+        a010 = next(r for r in over_rows if r["staff_no"] == "A010")
+        assert a010["employment_date"] == "20230601", a010
+        assert a010["member_account_no"] == "99887766", a010
+        wb2 = openpyxl.load_workbook(BytesIO(write_empf_workbook(over_rows, tpl_path=ROOT / "no_such_template.xlsx")))
+        ws2 = wb2["Template"]
+        assert ws2.cell(10, 12).value == 20230601
+        assert ws2.cell(10, 14).value == 99887766
+        wb2.close()
+    finally:
+        override_file.unlink(missing_ok=True)
+
 
 if __name__ == "__main__":
     test_field_cleaners()
