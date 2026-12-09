@@ -631,7 +631,9 @@ def write_empf_workbook(rows, tpl_path=None):
         _write_cell(ws, r, 9, _text(row.get("account_type")) or "REE", "@")
         _write_cell(ws, r, 10, _text(row.get("id_type")) or "HKID", "@")
         _write_cell(ws, r, 11, clean_hkid(row.get("id_no")), "@")
-        _write_cell(ws, r, 12, _as_int_or_str(row.get("employment_date")), "0")
+        # eMPF v1.5 Scenario 22: omit Date of Employment for status 'E' so eMPF matches by ID Type + ID No.
+        emp_date = _as_int_or_str(row.get("employment_date")) if status in {"N", "T"} else None
+        _write_cell(ws, r, 12, emp_date, "0")
         _write_cell(ws, r, 13, status, "@")
 
         # N..AD Member Contribution Data

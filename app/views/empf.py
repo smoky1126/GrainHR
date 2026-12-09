@@ -1,5 +1,7 @@
 """eMPF Standard Contribution Upload (v1.5.1) tab inside 出糧."""
 
+import re
+
 import pandas as pd
 import streamlit as st
 
@@ -27,6 +29,7 @@ def _merge_edits(base_rows, edited_df):
         row["include"] = bool(edit.get("include"))
         row["status"] = str(edit.get("status") or orig.get("status") or "E").strip()
         row["id_no"] = clean_hkid(edit.get("id_no"))
+        row["employment_date"] = re.sub(r"\D", "", str(edit.get("employment_date") or ""))
         ri = float(edit.get("relevant_income") or 0)
         er = float(edit.get("er_mc") or 0)
         raw_ee = edit.get("ee_mc")
@@ -122,7 +125,11 @@ def empf_section(info, draft, staff, readonly=False):
                 "source": st.column_config.TextColumn("類別", disabled=True, width="small"),
                 "remark": st.column_config.TextColumn("員工", disabled=True, pinned=True),
                 "id_no": st.column_config.TextColumn("身份證／護照", width="medium"),
-                "employment_date": st.column_config.TextColumn("入職日期", disabled=True, width="small"),
+                "employment_date": st.column_config.TextColumn(
+                    "受僱日期 (N/T)",
+                    width="small",
+                    help="只有狀態 N／T 會寫入範本（E 留空讓積金易按身份證配對，避免入職日差異被拒）。",
+                ),
                 "period": st.column_config.TextColumn("供款期", disabled=True, width="medium"),
                 "relevant_income": st.column_config.NumberColumn("有關入息", format="%.2f", min_value=0.0),
                 "er_mc": st.column_config.NumberColumn("僱主供款", format="%.2f", min_value=0.0),

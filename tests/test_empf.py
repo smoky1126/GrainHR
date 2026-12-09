@@ -109,6 +109,7 @@ def test_build_empf_statuses_60day_and_workbook():
     assert ws.cell(10, 3).value == 12345678
     assert ws.cell(10, 4).value == "MLY"
     assert ws.cell(10, 11).value == "B2345678"
+    assert ws.cell(10, 12).value == 20230103
     assert ws.cell(10, 13).value == "T"
     assert ws.cell(10, 21).value == 14095.79
     assert ws.cell(10, 30).value == 1409.58
@@ -116,6 +117,14 @@ def test_build_empf_statuses_60day_and_workbook():
     assert ws.cell(10, 47).value == "RESIGN"
     # Voluntary columns must stay blank (None)
     assert ws.cell(10, 25).value is None
+    # eMPF v1.5 Scenario 22: status 'E' rows must leave Date of Employment (col 12) blank
+    e_rows = [r for r in range(10, ws.max_row + 1) if ws.cell(r, 13).value == "E"]
+    assert e_rows, "expected at least one E row"
+    for r in e_rows:
+        assert ws.cell(r, 12).value is None
+    # Status 'N' rows must keep Date of Employment (col 12)
+    n_rows = [r for r in range(10, ws.max_row + 1) if ws.cell(r, 13).value == "N"]
+    assert n_rows and all(ws.cell(r, 12).value == 20260907 for r in n_rows)
     wb.close()
 
 
