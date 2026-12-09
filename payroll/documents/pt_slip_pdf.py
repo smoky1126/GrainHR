@@ -117,6 +117,7 @@ def pt_slip_content(row, info, staff=None, reference="", pay_date=""):
         "worked_days": sum(1 for item in daily_rows if item["hours"] > 0),
         "attendance_hours": float(row.get("hours") or 0),
         "extra_hours": float(row.get("extra_hours") or 0),
+        "extra_amount": float(row.get("extra_amount") or 0),
         "extra_note": _plain(row.get("extra_note")),
         "total_hours": float(row.get("total_hours") or 0),
         "rate": float(row.get("rate") or 0),
@@ -267,16 +268,33 @@ def _draw_pt_slip(pdf, content):
 
     calc_top = y
     rate_str = f"HKD$ {_money(content['rate'])} / hr"
+    hours_pay = round(content["total_hours"] * content["rate"], 2)
+    extra_amt = float(content.get("extra_amount") or 0)
     calc_rows = [
         ("Hourly Wage 時薪", rate_str, "", None),
         ("Total Hours Worked 計薪總工時", f"{_fmt_hours(content['total_hours'])} hr", "", None),
-        (
+    ]
+    if abs(extra_amt) > 0.001:
+        calc_rows.append((
+            f"Wages 工時薪金 ({_fmt_hours(content['total_hours'])} hr × ${_money(content['rate'])})",
+            "",
+            "",
+            hours_pay,
+        ))
+        calc_rows.append((
+            "Adjustment 額外金額",
+            "",
+            "+" if extra_amt > 0 else "-",
+            abs(extra_amt),
+        ))
+        calc_rows.append(("Gross Salary 小計", "", "", content["subtotal"]))
+    else:
+        calc_rows.append((
             f"Gross Salary 小計 ({_fmt_hours(content['total_hours'])} hr × ${_money(content['rate'])})",
             "",
             "",
             content["subtotal"],
-        ),
-    ]
+        ))
     show_mpf = content["mpf_employee"] > 0 or content["mpf_employer"] > 0
     if show_mpf:
         ee_rate = "5%" if content["mpf_employee"] > 0 else "Exempt (<$7,100)"
@@ -308,6 +326,21 @@ def _draw_pt_slip(pdf, content):
 
     # Autopay line
     y = _autopay(pdf, left, y + 8, right, content["pay_date"], content["reference"])
+
+    # Remarks box (prints even when extra_hours == 0, e.g. backpay/reimbursement notes)
+    if content["extra_note"]:
+        y += 6
+        rem_top = y
+        pdf.set_draw_color(0, 0, 0)
+        _text_at(pdf, left + 6, y + 2, width - 12, 12, "Remarks 備註", 8, "L", bold=True)
+        y += 15
+        pdf.set_font("slip", size=8)
+        pdf.set_xy(left + 6, y)
+        pdf.multi_cell(width - 12, 11, content["extra_note"])
+        y = pdf.get_y() + 4
+        pdf.set_draw_color(*_BORDER)
+        pdf.rect(left, rem_top, width, y - rem_top)
+        pdf.set_draw_color(0, 0, 0)
 
     # Footer
     pdf.set_text_color(*_GREY)

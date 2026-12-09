@@ -27,7 +27,7 @@ from payroll.staff.staff import _as_date, _text, employed_in
 
 PT_BOOKS = part_time_books()
 PT_COLUMNS = [
-    "employee_no", "rate", "scheme", "extra_hours", "extra_note",
+    "employee_no", "rate", "scheme", "extra_hours", "extra_amount", "extra_note",
     "bank", "account", "pay_this",
 ]
 _TIME = re.compile(r"(\d{1,2}):(\d{2})\s*[-–]\s*(\d{1,2}):(\d{2})")
@@ -293,6 +293,7 @@ def save_pt_lines(info, records):
             "rate": _num(record.get("rate"), 60),
             "scheme": scheme,
             "extra_hours": _num(record.get("extra_hours"), 0),
+            "extra_amount": _num(record.get("extra_amount"), 0),
             "extra_note": _text(record.get("extra_note")),
             "bank": _text(record.get("bank")),
             "account": _text(record.get("account")),
@@ -301,7 +302,7 @@ def save_pt_lines(info, records):
         stored[number] = updated
         changes[number] = [
             (field, previous.get(field, ""), updated[field])
-            for field in ("rate", "scheme", "extra_hours", "extra_note", "bank", "account", "pay_this")
+            for field in ("rate", "scheme", "extra_hours", "extra_amount", "extra_note", "bank", "account", "pay_this")
         ]
     _write_pt(info, pd.DataFrame(list(stored.values()), columns=PT_COLUMNS), meta)
     from payroll.pay.review import log_changes
@@ -433,7 +434,8 @@ def clip_days(row, last_day, person, info):
     if total < 0:
         total = Decimal("0")
     rate = Decimal(str(row.get("rate") or 0))
-    salary = excel_money(total * rate)
+    extra_amt = Decimal(str(row.get("extra_amount") or 0))
+    salary = max(0.0, excel_money(total * rate + extra_amt))
     through = dict(info)
     through["days"] = limit
     employer, employee = _mpf(salary, row.get("scheme") or "mpf", _employee_due(person.get("join_date"), through))
@@ -495,6 +497,7 @@ def build_pt(info, staff, facts=None, lines=None, days=None):
             scheme = "mpf"
         rate = Decimal(str(_num(stored.get("rate"), 60)))
         extra = Decimal(str(_num(stored.get("extra_hours"), 0)))
+        extra_amt = Decimal(str(_num(stored.get("extra_amount"), 0)))
         pay = _text(stored.get("pay_this")) != "N" and number not in paid_early
         if days_frame is not None and not days_frame.empty:
             day_map, checks, day_punches = pt_days_and_checks(
@@ -513,7 +516,7 @@ def build_pt(info, staff, facts=None, lines=None, days=None):
         total_hours = hours + extra
         if total_hours < 0:
             total_hours = Decimal("0")
-        salary = excel_money(total_hours * rate) if pay else 0.0
+        salary = max(0.0, excel_money(total_hours * rate + extra_amt)) if pay else 0.0
         employer, employee = _mpf(salary, scheme, _employee_due(person.get("join_date"), info)) if pay else (0.0, 0.0)
         transfer = excel_money(Decimal(str(salary)) - Decimal(str(employee)))
         rows.append({
@@ -528,6 +531,7 @@ def build_pt(info, staff, facts=None, lines=None, days=None):
             "hours": float(hours),
             "total_hours": float(total_hours),
             "extra_hours": float(extra),
+            "extra_amount": float(extra_amt),
             "extra_note": _text(stored.get("extra_note")),
             "rate": float(rate),
             "scheme": scheme,
@@ -711,18 +715,21 @@ def summary_book(info, company, rows, reference):
         sheet.row_dimensions[excel_row].height = 28 if row_has_alert else 15
 
     base = 4 + month_days
-    summary_rows = [
-        (0, "其他時數", "extra_hours", "hours", True),
-        (1, "備註", "extra_note", "text", False),
-        (2, "總時數", "total_hours", "hours", True),
-        (3, "時薪", "rate", "money", False),
-        (4, "薪金", "salary", "money", True),
-        (5, "僱主強積金(5%)", "employer_mpf", "money", True),
-        (6, "僱員強積金(5%)", "employee_mpf", "money", True),
-        (7, "過數金額", "transfer", "money", True),
-        (8, "銀行", "bank", "text", False),
-        (9, "戶口", "account", "account", False),
+    has_extra_amount = any(abs(float(r.get("extra_amount") or 0)) > 0.001 for r in people)
+    raw_summary = [
+        ("其他時數", "extra_hours", "hours", True),
+        *( [("其他金額", "extra_amount", "money", True)] if has_extra_amount else [] ),
+        ("備註", "extra_note", "text", False),
+        ("總時數", "total_hours", "hours", True),
+        ("時薪", "rate", "money", False),
+        ("薪金", "salary", "money", True),
+        ("僱主強積金(5%)", "employer_mpf", "money", True),
+        ("僱員強積金(5%)", "employee_mpf", "money", True),
+        ("過數金額", "transfer", "money", True),
+        ("銀行", "bank", "text", False),
+        ("戶口", "account", "account", False),
     ]
+    summary_rows = [(idx, *item) for idx, item in enumerate(raw_summary)]
     for offset, label, key, kind, has_total in summary_rows:
         excel_row = base + offset
         is_transfer = key == "transfer"
@@ -740,12 +747,12 @@ def summary_book(info, company, rows, reference):
         total_val = 0.0
         for index, row in enumerate(people):
             col = 2 + index
-            raw = row[key]
+            raw = row.get(key)
             if kind == "text":
                 val = raw or None
             elif kind == "account":
                 val = str(raw) if raw else None
-            elif key == "extra_hours":
+            elif key in {"extra_hours", "extra_amount"}:
                 val = raw or None
             else:
                 val = raw

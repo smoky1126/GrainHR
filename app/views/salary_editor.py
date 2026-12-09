@@ -15,6 +15,7 @@ def _pt_frame(rows):
         "name": row["name_zh"] or row["name_en"],
         "hours": row["hours"],
         "extra_hours": row["extra_hours"],
+        "extra_amount": row.get("extra_amount", 0.0),
         "extra_note": row["extra_note"],
         "rate": row["rate"],
         "salary": row["salary"],
@@ -178,6 +179,9 @@ def _pt_editor(info, readonly):
             "extra_hours": st.column_config.NumberColumn(
                 "其他時數", disabled=readonly, format="%.2f", min_value=-400, max_value=400,
             ),
+            "extra_amount": st.column_config.NumberColumn(
+                "其他金額", disabled=readonly, format="%.2f", min_value=-50000, max_value=50000,
+            ),
             "extra_note": st.column_config.TextColumn("備註", disabled=readonly),
             "rate": st.column_config.NumberColumn(
                 "時薪", disabled=readonly, format="%.2f", min_value=0, max_value=10000,
@@ -192,7 +196,7 @@ def _pt_editor(info, readonly):
             "pay_this": st.column_config.SelectboxColumn("本月出糧", options=["是", "否"], disabled=readonly),
         },
         column_order=[
-            "employee_no", "name", "hours", "extra_hours", "rate", "salary",
+            "employee_no", "name", "hours", "extra_hours", "extra_amount", "rate", "salary",
             "employer_mpf", "employee_mpf", "transfer", "scheme", "pay_this",
             "bank", "account", "extra_note",
         ],
