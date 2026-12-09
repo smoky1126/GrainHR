@@ -118,6 +118,16 @@ def pt_max_daily_hours():
     return out
 
 
+def empf_config():
+    """Per-company eMPF employer account & scheme settings from company.toml."""
+    raw = load().get("empf") or {}
+    out = {}
+    for key, section in raw.items():
+        if isinstance(section, dict):
+            out[str(key)] = dict(section)
+    return out
+
+
 def match_tokens():
     return [str(token) for token in (load().get("match") or {}).get("second_company") or [] if str(token)]
 

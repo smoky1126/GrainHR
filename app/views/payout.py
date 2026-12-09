@@ -486,7 +486,7 @@ def page_payout():
     status = step_status(info, draft, staff, table, slips_ready=slips_ready)
     section = st.segmented_control(
         "出糧類型",
-        ["全職出糧", "兼職出糧", "提前出糧"],
+        ["全職出糧", "兼職出糧", "提前出糧", "MPF 供款"],
         default="全職出糧",
         required=True,
         key=f"payout-section-{info['key']}",
@@ -497,6 +497,9 @@ def page_payout():
     elif section == "提前出糧":
         from app.views.early_pay import early_section
         early_section(info, draft, readonly)
+    elif section == "MPF 供款":
+        from app.views.empf import empf_section
+        empf_section(info, draft, staff, readonly)
     else:
         step_pay(info, status, draft, readonly)
     archive = st.expander("已保存檔案及薪金調整紀錄", on_change="rerun")
