@@ -1,8 +1,8 @@
 import streamlit as st
 
 from app.components.cards import mark_step as _mark, page_header
-from app.context import _context, _month_label, _text
-from app.state import default_scheme, new_joiners, step_status, unlinked_roster_names
+from app.context import _context, _month_label, _text, cached_step_status
+from app.state import default_scheme, new_joiners, unlinked_roster_names
 from app.views.salary_editor import _pt_editor, _salary_editor
 from payroll.core.config import book_info
 from payroll.core.labels import BOOKS, MANUAL_PAY, SCHEME
@@ -34,12 +34,13 @@ def step_joiners(info, status, staff, table, readonly):
             if employee_no in MANUAL_PAY:
                 st.info(MANUAL_PAY[employee_no])
             salary = st.number_input("基本薪金", min_value=0.0, step=100.0, key=f"salary-{employee_no}")
-            scheme = st.radio(
+            scheme = st.segmented_control(
                 "計薪方式", scheme_labels,
-                index=scheme_labels.index(SCHEME[default_scheme(record)]),
-                horizontal=True, key=f"scheme-{employee_no}",
-            )
-            book_label = st.radio("糧單", book_labels, horizontal=True, key=f"book-{employee_no}")
+                default=SCHEME[default_scheme(record)], required=True, key=f"scheme-{employee_no}",
+            ) or SCHEME[default_scheme(record)]
+            book_label = st.segmented_control(
+                "糧單", book_labels, default=book_labels[0], required=True, key=f"book-{employee_no}",
+            ) or book_labels[0]
             roster = st.selectbox("更表姓名", [""] + names, key=f"roster-{employee_no}")
             if st.form_submit_button("儲存", disabled=readonly):
                 book = next(key for key, label in BOOKS.items() if label == book_label)
@@ -125,8 +126,8 @@ def _owner_pay_editor(info, draft, readonly):
 def page_salary():
     from payroll.core.history import is_issued
     info, readonly, draft, staff, table = _context(steps=True, edit=True)
-    status = step_status(info, draft, staff, table)
-    page_header("薪金表", _month_label(info["key"]), purpose="查看和修改這個月的薪金。已出糧的月份只供查看。")
+    status = cached_step_status(info, draft, staff, table)
+    page_header("薪金表", _month_label(info["key"]), purpose="核對及調整本月全職與兼職薪金。")
     if is_issued(info["key"]) and not (info["folder"] / "payroll_draft.xlsx").exists():
         from app.views.overview import _issued_view
         _issued_view(info)

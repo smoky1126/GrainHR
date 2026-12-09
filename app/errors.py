@@ -62,5 +62,7 @@ def show_failure(error):
     from payroll.core.settings import role_for
     st.error(f"這頁出了問題。請把編號 {code} 告訴管理員。")
     if role_for(who) == "admin":
-        with st.expander("詳細內容"):
-            st.code(detail)
+        box = st.expander("詳細內容", on_change="rerun")
+        if box.open:
+            with box:
+                st.code(detail)

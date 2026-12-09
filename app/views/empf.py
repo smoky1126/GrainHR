@@ -185,12 +185,51 @@ def empf_section(info, draft, staff, readonly=False):
         )
 
     if deferred or exempt_leavers:
-        with st.expander(f"未列入本月 eMPF 的同事（未滿 60 日：{len(deferred) + len(exempt_leavers)} 人）"):
-            if deferred:
-                st.markdown("**在職未滿 60 日（滿 60 日當月將自動以狀態 N 登記並補供）：**")
-                for item in deferred:
-                    st.caption(f"• {item}")
-            if exempt_leavers:
-                st.markdown("**受僱未滿 60 日已離職（按強積金條例豁免供款）：**")
-                for item in exempt_leavers:
-                    st.caption(f"• {item}")
+        box = st.expander(f"未列入本月 eMPF 的同事（未滿 60 日：{len(deferred) + len(exempt_leavers)} 人）", on_change="rerun")
+        if box.open:
+            with box:
+                if deferred:
+                    st.markdown("**在職未滿 60 日（滿 60 日當月將自動以狀態 N 登記並補供）：**")
+                    for item in deferred:
+                        st.caption(f"• {item}")
+                if exempt_leavers:
+                    st.markdown("**受僱未滿 60 日已離職（按強積金條例豁免供款）：**")
+                    for item in exempt_leavers:
+                        st.caption(f"• {item}")
+
+    _empf_overrides_drawer(info)
+
+
+def _empf_overrides_drawer(info):
+    """In-app editor for data/empf_members.xlsx (never alters HR 員工總表 join dates)."""
+    from payroll.documents.empf import load_empf_members_frame, save_empf_members_frame
+
+    box = st.expander("MPF 特別設定（入職日／成員帳戶覆寫）", on_change="rerun")
+    if not box.open:
+        return
+    with box:
+        st.caption("僅用於積金易申報（例如重新登記 MPF 入職日、成員帳戶號碼或未入檔董事 HKID），不會更改員工總表。")
+        current = load_empf_members_frame()
+        with st.form(f"empf-members-form-{info['key']}"):
+            edited = st.data_editor(
+                current,
+                num_rows="dynamic",
+                hide_index=True,
+                width="stretch",
+                key=f"empf-members-grid-{info['key']}",
+                column_config={
+                    "employee_no": st.column_config.TextColumn("員工編號", width="small"),
+                    "hkid": st.column_config.TextColumn("身份證／護照", width="medium"),
+                    "mpf_join_date": st.column_config.TextColumn("MPF 入職日 (YYYY-MM-DD)", width="medium"),
+                    "member_account_no": st.column_config.TextColumn("成員帳戶號碼", width="medium"),
+                    "note": st.column_config.TextColumn("備註", width="large"),
+                },
+            )
+            if st.form_submit_button("儲存 MPF 覆寫設定", type="primary"):
+                try:
+                    save_empf_members_frame(edited)
+                except SystemExit as error:
+                    st.error(str(error))
+                else:
+                    st.toast("已儲存 MPF 特別設定")
+                    st.rerun()

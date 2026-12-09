@@ -1,6 +1,6 @@
 # GrainHR handoff
 
-Current code version: **1.6.174** (`VERSION`, git tag `v1.6.174`).
+Current code version: **1.8.0** (`VERSION`, git tag `v1.8.0`).
 GitHub: `https://github.com/smoky1126/GrainHR` branch `main`.
 The next agent should clone that repo. This file is the map. `CHANGELOG.md` stops at 1.6.32, so use `git log` and `VERSION` for anything newer.
 
@@ -127,21 +127,18 @@ A month can be claimed by one editor (`app/lock.py`). Taking over a month is wri
 
 ## Screens and the monthly workflow
 
-Menu is built in `app/main.py`. The in-app page 使用說明 (`app/views/guide.py`) says the same thing more briefly.
+Menu is built in `app/main.py` (7 self-explanatory pages across 3 groups).
 
 | Page | File | What it is for |
 |---|---|---|
-| 今日出勤 | `app/views/today.py` | Who should be in today and who has punched. |
-| 員工總表 | `app/views/staff.py` | Staff record: join, leave, salary, scheme, rest days. |
-| 假期 | `app/views/leave.py` | Annual leave and rest-day balances. |
-| 名字配對 | `app/views/names.py` | Roster spelling to a staff record. |
-| 出勤紀錄 | `app/views/attendance.py` | The month grid: roster, punches, lateness, overtime. |
-| 審核 | `app/views/review.py`, `review_cards.py` | One person at a time. Exceptions, 補鐘, approve. |
-| 薪金表 | `app/views/salary.py` | The pay table for the book. |
-| 出糧 | `app/views/payout.py` | Build everyone's slips, or one leaver early. |
-| 總覽 | `app/views/overview.py` | Month status. |
-| 月份紀錄 | `app/views/records.py` | Download an old month. Files are read on download. |
-| 設定 | `app/views/settings_page.py` | Company settings the page is allowed to edit. |
+| 今日出勤 | `app/views/today.py` | Daily board: who should be in, who punched, lunch alerts, unified lookup. |
+| 總覽 | `app/views/overview.py` | Monthly command center: workflow progress, cost breakdown, per-book status. |
+| 出勤紀錄 | `app/views/attendance.py`, `names.py` | Daily attendance grid, lateness summary, and inline fuzzy name matching (alerts only when unmatched). |
+| 審核 | `app/views/review.py`, `review_cards.py` | Priority-triaged FT exceptions, PT punch verification, and alert-only lunch checks. |
+| 薪金表 | `app/views/salary.py`, `salary_editor.py` | FT & PT pay editors (with automatic PT month-to-month rate/scheme carryover) and new joiners. |
+| 出糧 | `app/views/payout.py`, `early_pay.py`, `empf.py`, `records.py` | FT/PT PDF slips & ZIP, HSBC autopay CSVs, early leaver pay, eMPF (v1.5.1 + in-app overrides), archives, and Admin month close. |
+| 員工總表 | `app/views/staff.py`, `leave.py` | Staff master (join/leave/salary/renew/backups) and integrated leave balances tab. |
+| 設定 | `app/views/settings_page.py` | Sync/rebuild controls, configurable `[rules]` & PT daily caps, and Admin month-lock management. |
 
 Month flow:
 

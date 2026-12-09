@@ -1,14 +1,13 @@
-"""Link a roster or DAKA spelling to one employee."""
+"""Link an unmatched roster or DAKA spelling to one employee, with fuzzy auto-suggestions."""
 
 from datetime import date
 
 import streamlit as st
 
-from app.components.cards import page_header
-from app.context import _context, _month_label, _text
+from app.context import _text
 from payroll.attendance.daka import daka_names, load_daka
 from payroll.attendance.lateness import link_groups
-from payroll.attendance.matching import unmatched_names
+from payroll.attendance.matching import suggest_matches, unmatched_names
 from payroll.core.aliases import LEFT, drop_name_alias, ignore_left_name, set_name_alias
 from payroll.core.excel_io import read_table
 from payroll.core.settings import name_aliases, shop_label
@@ -27,9 +26,9 @@ def _tables():
 
 def _days(info):
     """Saved attendance rows. A Drive file that is still copying is skipped."""
-    from payroll.ingest.store import get_frame
+    from payroll.ingest.store import cached_frame
 
-    stored = get_frame("days", info["key"])
+    stored = cached_frame("days", info["key"])
     if stored is not None and "Name" in getattr(stored, "columns", []):
         return stored
     days = read_table(info["system"] / "days.xlsx")
@@ -91,9 +90,9 @@ def _left_this_month(record, info):
     return start <= left <= end
 
 
-def _people(staff, info):
+def _active_records(staff, info):
     """Current staff, plus people whose resignation date is in this month."""
-    rows = []
+    records = []
     for record in staff.to_dict("records"):
         number = _text(record.get("employee_no"))
         if not number:
@@ -101,24 +100,44 @@ def _people(staff, info):
         resigned = _text(record.get("status")) == "已離職"
         if resigned and not _left_this_month(record, info):
             continue
+        records.append(record)
+    return records
+
+
+def _people(records, info=None):
+    if info is not None and hasattr(records, "to_dict"):
+        records = _active_records(records, info)
+    rows = []
+    for record in records:
+        number = _text(record.get("employee_no"))
         name = _text(record.get("name_zh")) or _text(record.get("name_en")) or number
         label = f"{number} {name}"
-        if resigned:
+        if _text(record.get("status")) == "已離職":
             label = f"{label}（本月離職）"
         rows.append((number, label))
     return rows
 
 
-def _ignored(roster_names, daka_names, roster_shops, daka_places, readonly):
+def _invalidate_names_cache(info):
+    try:
+        from payroll.ingest.store import meta_delete
+        meta_delete(f"names_status:{info['key']}")
+    except Exception:
+        pass
+
+
+def _ignored(info, roster_names, daka_list, roster_shops, daka_places, readonly):
     aliases = name_aliases()
-    names = sorted({name for name in list(roster_names) + list(daka_names) if aliases.get(name) == LEFT})
+    names = sorted({name for name in list(roster_names) + list(daka_list) if aliases.get(name) == LEFT})
     if not names:
         return
-    with st.expander(f"已忽略的離職名字（{len(names)}）"):
-        st.caption("試工一日後離職的名字在這裡。恢復之後會回到未配對。")
+    box = st.expander(f"已忽略的離職名字（{len(names)}）", on_change="rerun")
+    if not box.open:
+        return
+    with box:
         for name in names:
             found = where_found(name, roster_shops, daka_places)
-            label = name + (f"：{found}" if found else "")
+            label = name + (f" · {found}" if found else "")
             if readonly:
                 st.write(label)
                 continue
@@ -128,70 +147,103 @@ def _ignored(roster_names, daka_names, roster_shops, daka_places, readonly):
                 except SystemExit as error:
                     st.error(str(error))
                 else:
-                    st.toast(f"已恢復 {name}。")
+                    _invalidate_names_cache(info)
+                    st.toast(f"已恢復 {name}")
                     st.rerun()
 
 
-def page_names():
-    info, readonly, _draft, staff, _table = _context(payroll=False)
-    page_header("名字配對", _month_label(info["key"]), purpose="把更表或打卡上的名字對到一位員工。")
-    st.caption("更表或 DAKA 上的寫法對不上員工檔時，在這裡記成同一個人。已經配對的寫法會沿用，不用每月再配。")
+def render_names_panel(info, staff, readonly):
+    """Inline unmatched-name resolver with automatic fuzzy suggestions."""
     days = _days(info)
     roster_names = _roster_names(days)
     punches = load_daka(info["daka"]) if info["daka"].exists() else {}
     roster_shops, daka_places = name_sources(days, punches)
+    part_time = []
     if staff is not None and "part_time" in getattr(staff, "columns", []):
         part_time = staff[staff["part_time"].fillna(False).astype(bool)].to_dict("records")
-    else:
-        part_time = []
     seen_daka = daka_names(punches)
     spellings = sorted(set(roster_names) | {_text(name) for name in seen_daka if _text(name)})
-    links = link_groups(spellings, staff, _tables(), part_time)
     if not roster_names and not seen_daka:
-        st.info("這個月還沒有更表或 DAKA，所以沒有名字要配對。")
+        st.info("這個月尚未有更表或打卡資料，暫無名字需要配對。")
         return
+    links = link_groups(spellings, staff, _tables(), part_time)
     roster_left, daka_left = unmatched_names(roster_names, seen_daka, links)
     pending = [("更表", name) for name in roster_left] + [("DAKA", name) for name in daka_left]
     if not pending:
-        st.success("這個月沒有未配對的名字。")
-        _ignored(roster_names, seen_daka, roster_shops, daka_places, readonly)
+        st.success("全部更表及 DAKA 名字已自動配對完成。", icon=":material/check_circle:")
+        _ignored(info, roster_names, seen_daka, roster_shops, daka_places, readonly)
         return
-    st.caption(f"還有 {len(roster_left)} 個更表名字、{len(daka_left)} 個 DAKA 名字未配對。")
+
+    st.caption(f"待配對：更表 {len(roster_left)} 個 · DAKA {len(daka_left)} 個（儲存後往後月份會自動沿用）")
     labels = []
     for kind, name in pending:
         found = where_found(name, roster_shops, daka_places)
         labels.append(f"{kind} · {name}" + (f" · {found}" if found else ""))
-    picked = st.selectbox("未配對的名字", labels, key="alias-name")
-    source = pending[labels.index(picked)][1] if picked in labels else pending[0][1]
-    found = where_found(source, roster_shops, daka_places)
-    if found:
-        st.caption(f"出現位置：{found}")
-    people = _people(staff, info)
+
+    records = _active_records(staff, info) if staff is not None else []
+    people = _people(records)
     person_labels = [label for _number, label in people]
-    chosen = None
-    if person_labels:
-        chosen = st.selectbox("對應員工", person_labels, key="alias-person")
-    else:
-        st.info("沒有可配對的同事。試工後離職的名字仍可標成不用配對。")
-    if readonly:
-        st.caption("另一位同事正在使用系統，現在不能儲存。")
-    else:
-        save, ignore = st.columns(2)
-        if person_labels and save.button("儲存別名", type="primary", key="alias-save"):
-            number = people[person_labels.index(chosen)][0] if chosen in person_labels else people[0][0]
-            try:
-                set_name_alias(source, number)
-            except SystemExit as error:
-                st.error(str(error))
-            else:
-                st.toast(f"已把 {source} 配對到 {number}。")
-                st.rerun()
-        if ignore.button("這人已離職，不用配對", key="alias-ignore"):
-            try:
-                ignore_left_name(source)
-            except SystemExit as error:
-                st.error(str(error))
-            else:
-                st.toast(f"已把 {source} 標成已離職，不再配對。")
-                st.rerun()
-    _ignored(roster_names, seen_daka, roster_shops, daka_places, readonly)
+
+    with st.container(border=True):
+        picked = st.selectbox("待配對名字", labels, key="alias-name")
+        source = pending[labels.index(picked)][1] if picked in labels else pending[0][1]
+        hints = set(roster_shops.get(source) or set()) | set(daka_places.get(source) or set())
+        suggestions = suggest_matches(source, records, shop_hints=hints, limit=3)
+
+        if suggestions and not readonly:
+            st.caption("系統建議配對（按一下即可套用）：")
+            with st.container(horizontal=True):
+                for item in suggestions:
+                    btn_label = f"{item['label']}（{item['reason']}）"
+                    if st.button(
+                        btn_label,
+                        key=f"alias-sug-{source}-{item['employee_no']}",
+                        icon=":material/auto_fix_high:",
+                    ):
+                        try:
+                            set_name_alias(source, item["employee_no"])
+                        except SystemExit as error:
+                            st.error(str(error))
+                        else:
+                            _invalidate_names_cache(info)
+                            st.toast(f"已將 {source} 配對至 {item['employee_no']}")
+                            st.rerun()
+
+        chosen = None
+        if person_labels:
+            default_idx = 0
+            if suggestions:
+                top_emp = suggestions[0]["employee_no"]
+                for idx, (num, _lbl) in enumerate(people):
+                    if num == top_emp:
+                        default_idx = idx
+                        break
+            chosen = st.selectbox("手動指定員工", person_labels, index=default_idx, key="alias-person")
+        else:
+            st.info("沒有可配對的在職員工。如屬離職試工同事，可按下方標記忽略。")
+
+        if readonly:
+            st.caption("這個月已出糧，配對只供查看。")
+        else:
+            with st.container(horizontal=True):
+                if person_labels and st.button("儲存配對", type="primary", icon=":material/link:", key="alias-save"):
+                    number = people[person_labels.index(chosen)][0] if chosen in person_labels else people[0][0]
+                    try:
+                        set_name_alias(source, number)
+                    except SystemExit as error:
+                        st.error(str(error))
+                    else:
+                        _invalidate_names_cache(info)
+                        st.toast(f"已配對 {source} → {number}")
+                        st.rerun()
+                if st.button("已離職，不用配對", key="alias-ignore"):
+                    try:
+                        ignore_left_name(source)
+                    except SystemExit as error:
+                        st.error(str(error))
+                    else:
+                        _invalidate_names_cache(info)
+                        st.toast(f"已忽略 {source}")
+                        st.rerun()
+
+    _ignored(info, roster_names, seen_daka, roster_shops, daka_places, readonly)

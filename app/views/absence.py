@@ -51,9 +51,8 @@ def editor(booked, row, prefix, readonly):
         return False
     staff_id = _text(row.get("staff_id"))
     st.markdown("**沒有打卡的日子**")
-    st.caption(INTRO)
     if _text(row.get("hours_only")).upper() == "Y":
-        st.caption("這位同事已離職，或只上了幾天。薪金由你人手出。這裡只儲存工時（正常工時 9.5 小時，遲到和早走會扣減），不扣薪。")
+        st.caption("離職／短期試工同事只紀錄工時（正常 9.5 小時，扣除遲到早走），不自動扣薪。")
     saved_hours = _text(row.get("worked_hours"))
     if saved_hours:
         st.caption(f"已存工時：{saved_hours}")
@@ -74,8 +73,8 @@ def editor(booked, row, prefix, readonly):
                 f"{label} 早走分鐘", min_value=0, step=1, value=None, placeholder="未填",
                 key=f"abs-early-{prefix}-{label}",
             )
-            leave = st.radio(
-                f"{label} 如果沒有上班", ["無薪假", "病假"], index=None, horizontal=True,
+            leave = st.segmented_control(
+                f"{label} 如沒有上班", ["無薪假", "病假"],
                 key=f"abs-leave-{prefix}-{label}",
             )
             answers[label] = (normal, late, early, leave)

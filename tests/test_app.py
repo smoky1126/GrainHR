@@ -126,7 +126,7 @@ def _page(info, problem_ids, md_id, pending_ids):
     if app.exception:
         raise SystemExit(app.exception)
     home = _titles(app)
-    if "今日出勤" not in home or "立即更新" not in [item.label for item in app.button]:
+    if "今日出勤" not in home:
         raise SystemExit(f"沒有打開今日出勤：{home}")
     overview = _open(app, "screens/overview.py")
     for word in (BOOKS["bg"], BOOKS["md"], BOOKS["admin"]):
@@ -154,8 +154,8 @@ def _page(info, problem_ids, md_id, pending_ids):
     if "處理問題" not in review and "審核" not in review:
         raise SystemExit(f"沒有打開審核：{review}")
     choices = []
-    for radio in app.radio:
-        choices.extend(list(radio.options or []))
+    for ctrl in list(app.radio) + list(app.segmented_control):
+        choices.extend(list(ctrl.options or []))
     if "支薪" not in choices or "補鐘" not in choices:
         raise SystemExit(f"加班選項應該是支薪和補鐘，見到：{choices}")
     button = next((item for item in app.button if item.label == "全部批准"), None)
@@ -247,12 +247,8 @@ def _page(info, problem_ids, md_id, pending_ids):
 
 
 def _smoke(app):
-    """Pages that only open files or explain the program."""
+    """Remaining pages smoke check."""
     expected = (
-        ("screens/leave.py", "假期"),
-        ("screens/names.py", "名字"),
-        ("screens/records.py", "月份紀錄"),
-        ("screens/guide.py", "使用說明"),
         ("screens/settings.py", "設定"),
     )
     for path, title in expected:

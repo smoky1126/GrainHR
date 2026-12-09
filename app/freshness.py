@@ -1,4 +1,4 @@
-"""When the background update last finished, and a button to run it now."""
+"""Compact sidebar sync indicator and manual refresh trigger."""
 
 import streamlit as st
 
@@ -8,18 +8,13 @@ def caption():
     from payroll.ingest.worker import STALE
 
     when = meta_get("updated_at") or "尚未更新"
-    st.caption(f"資料更新時間：{when}")
+    short_when = when[5:16] if len(when) >= 16 else when
+    st.caption(f"資料更新：{short_when}")
     error = (meta_get("last_error") or "").strip()
-    attempt = (meta_get("worker_at") or "").strip()
-    finished = (meta_get("checked_at") or "").strip()
     if error:
-        st.warning(f"上次更新沒有完成：{error}")
-    elif attempt and attempt > finished:
-        st.caption(f"更新已開始（{attempt}），尚未完成。")
-    elif finished and finished != when:
-        st.caption(f"最後檢查：{finished}，沒有新改動。")
-    if meta_keys(STALE):
-        st.caption("剛才儲存的改動已記錄。系統正在更新考勤，完成後會重新計算金額（約一兩分鐘）。")
+        st.warning(f"更新失敗：{error}")
+    elif meta_keys(STALE):
+        st.caption("正在背景重算金額…")
 
 
 def _roster_waiting(month_key):
@@ -41,21 +36,29 @@ def offer(month_key):
     """Sidebar control. A click reloads the roster for the month on screen."""
     from app.context import _month_label
 
-    caption()
-    label = _month_label(month_key)
-    if _roster_waiting(month_key):
-        st.info("正在背景讀入新的更表檔案（約一分鐘內自動完成）。")
-    if st.button("立即更新", key="ingest-now", icon=":material/sync:", help=f"重新讀取{label}的更表和打卡。", width="stretch"):
-        from payroll.ingest.store import Busy
-        from payroll.ingest.worker import run_attached
+    with st.sidebar:
+        caption()
+        label = _month_label(month_key)
+        if _roster_waiting(month_key):
+            st.caption("正在讀入新更表…")
+        if st.button(
+            "立即更新",
+            key="ingest-now",
+            icon=":material/sync:",
+            help=f"重新讀取{label}的更表和打卡。",
+            width="stretch",
+        ):
+            from payroll.ingest.store import Busy
+            from payroll.ingest.worker import run_attached
 
-        try:
-            with st.spinner(f"正在更新{label}的更表和出勤"):
-                run_attached(months=[month_key], excel=False)
-        except Busy:
-            st.info("背景更新正在進行，會讀入新的更表。完成後這頁的時間會更新，不用再按。")
-        except Exception as error:
-            st.error(str(error))
-        else:
-            st.session_state.pop("_roster_wait", None)
-            st.rerun()
+            try:
+                with st.spinner(f"正在更新{label}的更表和出勤"):
+                    run_attached(months=[month_key], excel=False)
+            except Busy:
+                st.toast("背景更新正在進行，完成後會自動更新。")
+            except Exception as error:
+                st.error(str(error))
+            else:
+                st.session_state.pop("_roster_wait", None)
+                st.toast("資料已更新")
+                st.rerun()

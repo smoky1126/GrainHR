@@ -6,8 +6,7 @@ from pathlib import Path
 
 import streamlit as st
 
-from app.components.cards import empty_state, page_header
-from app.context import _context, _month_label
+from app.components.cards import empty_state
 from payroll.core.excel_io import read_excel
 from payroll.core.history import attendance_workbook, is_issued, saved_files, slip_folders
 
@@ -140,11 +139,11 @@ def _audit(role):
         if not path.exists():
             st.caption("沒有薪金調整紀錄。")
             return
-        frame = read_excel(path, engine="openpyxl")
+        frame = read_excel(path)
         office_ids = set()
         table = pay_table_path("admin")
         if table.exists():
-            office = read_excel(table, engine="openpyxl")
+            office = read_excel(table)
             for column in ("staff_id", "employee_no"):
                 if column in office.columns:
                     office_ids.update(str(value).strip() for value in office[column])
@@ -195,13 +194,3 @@ def render_month_archive(info, show_empty_link=False):
         else:
             st.caption("這個月還沒有保存的檔案。")
     _audit(current_role())
-
-
-def page_records():
-    info, _readonly, _draft, _staff, _table = _context(payroll=False)
-    page_header(
-        "月份紀錄",
-        _month_label(info["key"]),
-        purpose="查看這個月已保存的出勤、更表和糧單。",
-    )
-    render_month_archive(info, show_empty_link=True)

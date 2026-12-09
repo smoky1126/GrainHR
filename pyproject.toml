@@ -1,9 +1,9 @@
 [tool.ruff]
 line-length = 110
-target-version = "py311"
+target-version = "py312"
 
 [tool.ruff.lint]
-select = ["F401", "F841"]
+select = ["F401", "F841", "F811", "E711", "E712"]
 
 [tool.pytest.ini_options]
 pythonpath = ["."]

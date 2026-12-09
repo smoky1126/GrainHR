@@ -1,4 +1,4 @@
-"""The first screen: one day, one card per shop."""
+"""Daily operations board: live attendance KPIs, shop distribution, and unified lookup."""
 
 import html
 from datetime import date, datetime, timedelta
@@ -6,22 +6,21 @@ from datetime import date, datetime, timedelta
 import pandas as pd
 import streamlit as st
 
+from app.components.cards import kpi
 from app.components.tables import style_days
 from app.components.theme import inject, show_logo
-from payroll.core.config import roster_sources
-from payroll.daka.daka_inbox import read_status
 from payroll.attendance.today import (
     expected, for_board, google_sheets_present, load_day, location_for, missed, roster_files,
 )
-from payroll.core.settings import locations as location_rows
+from payroll.core.config import roster_sources
+from payroll.core.settings import locations as location_rows, lunch_alert_minutes
+from payroll.daka.daka_inbox import read_status
+
 
 def _banner():
     import os
     if os.environ.get("PAYROLL_DEMO") == "1":
-        st.markdown(
-            '<div class="payroll-banner">示範模式：資料是十月副本，改動不影響真實資料</div>',
-            unsafe_allow_html=True,
-        )
+        st.info("示範模式：資料為十月副本，改動不影響真實資料。", icon=":material/science:")
 
 
 def _health():
@@ -57,7 +56,7 @@ def _notice():
     if forced and not notice and not st.session_state.get("daka_requested"):
         exported = _export_time(status)
         if exported:
-            notice = f"已是最新。這份匯出是 {exported}，在這之後的打卡還未包括。"
+            notice = f"已是最新（匯出時間 {exported}）。"
             st.session_state["daka_notice"] = notice
     if not notice and status and status.get("ok") is False:
         notice = status.get("message") or ""
@@ -78,14 +77,12 @@ def _wait_for_export():
         except Exception:
             pass
         st.session_state.pop("daka_requested", None)
-        st.session_state["daka_notice"] = f"已更新。這份匯出是 {exported}。"
+        st.session_state["daka_notice"] = f"已更新（匯出時間 {exported}）。"
         st.rerun(scope="app")
 
 
 def _watch_daka():
-    """Remember the latest attendance revision. The today panel refreshes on its own timer."""
     from payroll.ingest.store import revision
-
     st.session_state["ingest_rev"] = revision()
 
 
@@ -121,19 +118,6 @@ def _load_board(day):
     return for_board(evidence, day), missing
 
 
-def _rows(frame, place):
-    if not len(frame):
-        return frame
-    keep = frame["Chosen shop"].map(lambda shop: place in location_for(shop))
-    shown = frame.loc[keep].copy()
-    if not len(shown):
-        return shown
-    shown["_miss"] = shown["Status"].astype(str).str.contains("缺卡")
-    shown["_in"] = shown["DAKA in"].astype(str)
-    shown = shown.sort_values(["_miss", "_in"], ascending=[False, True])
-    return shown.drop(columns=["_miss", "_in"])
-
-
 def _minutes(value):
     try:
         number = float(value)
@@ -142,25 +126,11 @@ def _minutes(value):
     return 0 if pd.isna(number) else number
 
 
-def _counts(frame, day):
-    if not len(frame):
-        return 0, 0, 0, 0
-    due = int(frame.apply(expected, axis=1).sum())
-    late = int((pd.to_numeric(frame["Late"], errors="coerce").fillna(0) > 0).sum())
-    overtime = int((pd.to_numeric(frame["OT"], errors="coerce").fillna(0) > 0).sum())
-    absent = int(frame.apply(lambda row: missed(row, day), axis=1).sum())
-    return due, late, overtime, absent
+def _lunch_info(row, limit=None):
+    from payroll.attendance.daka import is_office_shift, lunch_span
 
-
-def _match(frame, test):
-    if frame is None or not len(frame):
-        return frame
-    return frame[frame.apply(test, axis=1)]
-
-
-def _lunch_info(row):
-    from payroll.attendance.daka import LUNCH_ALERT_MINUTES, is_office_shift, lunch_span
-
+    if limit is None:
+        limit = lunch_alert_minutes()
     if is_office_shift(
         row.get("Chosen shop"),
         row.get("DAKA in place") or row.get("DAKA place"),
@@ -173,70 +143,79 @@ def _lunch_info(row):
         l_out, l_in = [part.strip() for part in lunch_text.split("–", 1)]
     else:
         l_out, l_in, mins = lunch_span(row.get("DAKA clocks") or "")
-    return l_out, l_in, mins, mins > LUNCH_ALERT_MINUTES
+    return l_out, l_in, mins, mins > limit
 
 
-def _buckets(frame, day):
-    """The KPI cards. Each one opens the names, roster facts, and punch evidence."""
-    due = _match(frame, expected)
-    absent = _match(frame, lambda row: missed(row, day))
-    arrived = _match(frame, lambda row: expected(row) and not missed(row, day))
-    late = _match(frame, lambda row: _minutes(row.get("Late")) > 0)
-    long_lunch = _match(frame, lambda row: _lunch_info(row)[3])
-    return (
-        ("due", "應出勤", due, "info"),
-        ("here", "已到", arrived, "ok"),
-        ("late", "遲到", late, "block"),
-        ("miss", "缺勤", absent, "block"),
-        ("lunch", "午膳超時", long_lunch, "block"),
-    )
+def _analyze_frame(frame, day):
+    """Single-pass classification for KPIs, buckets, and per-location chart."""
+    if frame is None or not len(frame):
+        empty = frame if frame is not None else pd.DataFrame()
+        return {
+            "due": empty, "here": empty, "late": empty, "miss": empty, "lunch": empty,
+            "counts": (0, 0, 0, 0, 0),
+            "shop_df": pd.DataFrame(),
+            "locations": [],
+        }
+    limit = lunch_alert_minutes()
+    n = len(frame)
+    due_mask = [False] * n
+    miss_mask = [False] * n
+    here_mask = [False] * n
+    late_mask = [False] * n
+    lunch_mask = [False] * n
+    ot_count = 0
+    shop_stats = {}
+    row_places = []
 
+    late_vals = pd.to_numeric(frame["Late"], errors="coerce").fillna(0).tolist() if "Late" in frame.columns else [0] * n
+    ot_vals = pd.to_numeric(frame["OT"], errors="coerce").fillna(0).tolist() if "OT" in frame.columns else [0] * n
 
-def _fact(row):
-    from payroll.core.settings import shop_label
-    shop = shop_label(row.get("Chosen shop"))
-    roster = str(row.get("Roster cell") or "").strip()
-    listed = str(row.get("Rosters") or "").strip()
-    fact = " · ".join(part for part in (shop, roster) if part and part.lower() != "nan")
-    if listed and listed.lower() != "nan" and listed not in fact:
-        fact = f"{fact}（{listed}）" if fact else listed
-    return fact or "—"
+    for idx, (_, row) in enumerate(frame.iterrows()):
+        is_due = bool(expected(row))
+        is_miss = bool(missed(row, day))
+        is_here = is_due and not is_miss
+        is_late = late_vals[idx] > 0
+        is_lunch = _lunch_info(row, limit=limit)[3]
+        due_mask[idx] = is_due
+        miss_mask[idx] = is_miss
+        here_mask[idx] = is_here
+        late_mask[idx] = is_late
+        lunch_mask[idx] = is_lunch
+        if ot_vals[idx] > 0:
+            ot_count += 1
+        places = location_for(row.get("Chosen shop"))
+        row_places.append(places)
+        if is_due:
+            for place in places:
+                stat = shop_stats.setdefault(place, [0, 0, 0])
+                if is_miss:
+                    stat[2] += 1
+                elif is_late:
+                    stat[1] += 1
+                else:
+                    stat[0] += 1
 
+    shop_rows = []
+    ordered_places = []
+    for label, _codes in location_rows():
+        has_any = any(label in places for places in row_places)
+        if has_any:
+            ordered_places.append(label)
+        if label in shop_stats:
+            on_t, lt, ab = shop_stats[label]
+            shop_rows.append({"地點": label, "準時": on_t, "遲到": lt, "缺勤": ab})
 
-def _evidence(row):
-    parts = []
-    clock_in = str(row.get("DAKA in") or "").strip()
-    clock_out = str(row.get("DAKA out") or "").strip()
-    in_place = str(row.get("DAKA in place") or "").strip()
-    out_place = str(row.get("DAKA out place") or "").strip()
-    if clock_in and clock_in.lower() != "nan":
-        parts.append(f"上班 {clock_in}" + (f" {in_place}" if in_place and in_place.lower() != "nan" else ""))
-    if clock_out and clock_out.lower() != "nan":
-        parts.append(f"下班 {clock_out}" + (f" {out_place}" if out_place and out_place.lower() != "nan" else ""))
-    late = _minutes(row.get("Late"))
-    if late:
-        parts.append(f"遲到 {int(late)} 分鐘")
-    early = _minutes(row.get("Early"))
-    if early:
-        parts.append(f"早退 {int(early)} 分鐘")
-    overtime = _minutes(row.get("OT"))
-    if overtime:
-        parts.append(f"加班 {overtime:g} 小時")
-    l_out, l_in, l_mins, l_over = _lunch_info(row)
-    if l_over:
-        parts.append(f"午膳超時 {l_mins} 分鐘（{l_out}–{l_in}）")
-    status = str(row.get("Status") or "").strip()
-    if status and status.lower() != "nan" and status not in " ".join(parts):
-        parts.append(status)
-    return "；".join(parts) or "沒有打卡"
-
-
-def _evidence_table(people):
-    rows = [
-        {"姓名": row.get("Name") or "—", "更表": _fact(row), "打卡紀錄": _evidence(row)}
-        for _, row in people.iterrows()
-    ]
-    return pd.DataFrame(rows)
+    return {
+        "due": frame.iloc[[i for i, flag in enumerate(due_mask) if flag]],
+        "here": frame.iloc[[i for i, flag in enumerate(here_mask) if flag]],
+        "late": frame.iloc[[i for i, flag in enumerate(late_mask) if flag]],
+        "miss": frame.iloc[[i for i, flag in enumerate(miss_mask) if flag]],
+        "lunch": frame.iloc[[i for i, flag in enumerate(lunch_mask) if flag]],
+        "counts": (sum(due_mask), sum(here_mask), sum(late_mask), sum(miss_mask), ot_count),
+        "shop_df": pd.DataFrame(shop_rows),
+        "locations": ordered_places,
+        "row_places": row_places,
+    }
 
 
 _WEEKDAYS = ("一", "二", "三", "四", "五", "六", "日")
@@ -246,64 +225,7 @@ def _chinese_date(day):
     return f"{day.year}年{day.month}月{day.day}日（星期{_WEEKDAYS[day.weekday()]}）"
 
 
-def _show_bucket(people, label=""):
-    if people is None or not len(people):
-        st.info("這個分類沒有人。")
-        return
-    st.dataframe(
-        _evidence_table(people),
-        hide_index=True,
-        width="stretch",
-        alt=f"{label or '今日出勤'}名單",
-        column_config={
-            "姓名": st.column_config.TextColumn("姓名", width="medium", pinned=True),
-            "更表": st.column_config.TextColumn("更表", width="large"),
-            "打卡紀錄": st.column_config.TextColumn("打卡紀錄", width="large"),
-        },
-    )
-
-
-def _kpi_tabs(frame, day):
-    buckets = _buckets(frame, day)
-    known = {code for code, _label, _people, _tone in buckets}
-    choice = st.session_state.get("today-bucket", "due")
-    if choice not in known:
-        choice = "due"
-    with st.container(horizontal=True):
-        for code, label, people, tone in buckets:
-            count = 0 if people is None else len(people)
-            kind = tone if count else "muted"
-            marked = " gh-kpi-on" if choice == code else ""
-            with st.container():
-                st.markdown(
-                    f'<div class="pay-kpi pay-kpi-{kind} gh-kpi-face{marked}">'
-                    f'<span class="pay-kpi-label">{html.escape(str(label))}</span>'
-                    f'<span class="pay-kpi-value">{count}</span></div>',
-                    unsafe_allow_html=True,
-                )
-                if st.button(label, key=f"today-kpi-{code}", width="stretch") and choice != code:
-                    st.session_state["today-bucket"] = code
-                    st.rerun()
-    return next((label, people) for code, label, people, _tone in buckets if code == choice)
-
-
-def _shop_breakdown(frame, day):
-    rows = []
-    for label, _codes in location_rows():
-        people = _rows(frame, label)
-        if not len(people):
-            continue
-        due, late, _ot, absent = _counts(people, day)
-        if not due:
-            continue
-        arrived = max(due - absent, 0)
-        on_time = max(arrived - late, 0)
-        rows.append({"地點": label, "準時": on_time, "遲到": late, "缺勤": absent})
-    return pd.DataFrame(rows)
-
-
 def _greeting():
-    from datetime import datetime
     from zoneinfo import ZoneInfo
 
     from app.auth import active_user
@@ -318,7 +240,6 @@ def _greeting():
 
 
 def _relative(when):
-    from datetime import datetime
     if when is None:
         return "未同步", "muted", ""
     delta = datetime.now() - when
@@ -335,8 +256,7 @@ def _relative(when):
         tone = "warn"
     else:
         tone = "ok"
-    exact = when.strftime("%Y-%m-%d %H:%M")
-    return text, tone, exact
+    return text, tone, when.strftime("%Y-%m-%d %H:%M")
 
 
 _ROSTER_SCAN = {"folder": "", "at": 0.0, "when": None}
@@ -358,7 +278,6 @@ def _newest_roster(folder):
 
 
 def _freshness(updated, exported):
-    from datetime import datetime
     from pathlib import Path
 
     from payroll.core.config import roster_copy_dir
@@ -380,72 +299,62 @@ def _freshness(updated, exported):
         newest = _newest_roster(Path(folder))
     items.append(("更表", newest))
     items.append(("員工檔", last_updated()))
-    chips = []
+    chips_html = []
     for label, when in items:
         text, tone, exact = _relative(when)
         kind = tone if tone in {"ok", "warn", "bad", "muted"} else "muted"
-        chips.append(
+        chips_html.append(
             f'<span class="gh-badge gh-badge-{kind}" title="{html.escape(str(exact or ""), quote=True)}">'
             f'{html.escape(str(label))} · {html.escape(str(text))}</span>'
         )
     if exported:
-        chips.append(f'<span class="gh-badge gh-badge-muted">匯出 · {html.escape(str(exported))}</span>')
-    st.markdown(f'<div class="gh-strip">{"".join(chips)}</div>', unsafe_allow_html=True)
+        chips_html.append(f'<span class="gh-badge gh-badge-muted">匯出 · {html.escape(str(exported))}</span>')
+    st.markdown(f'<div class="gh-strip">{"".join(chips_html)}</div>', unsafe_allow_html=True)
 
 
-def _month_progress():
-    from app.state import chosen_month, month_choices, month_progress
-    from payroll.core.config import parse_month
-    import os
-
-    if os.environ.get("PAYROLL_DEMO") == "1":
-        key = "2026-10"
-    else:
-        options, suggested = month_choices()
-        key = chosen_month(options, suggested, st.session_state.get("payroll-month"))
-    try:
-        info = parse_month(key)
-        rows = month_progress(info)
-    except (OSError, SystemExit):
-        return
-    year, month = key.split("-")
-    parts = [f'<span class="gh-ribbon-title">{year}年{int(month)}月 出糧進度</span>']
-    found_todo = False
-    for index, (label, done) in enumerate(rows):
-        if index:
-            parts.append('<span class="gh-step-sep">›</span>')
-        if done:
-            cls, mark = "gh-step-done", "✓"
-        elif not found_todo:
-            cls, mark = "gh-step-todo", "●"
-            found_todo = True
-        else:
-            cls, mark = "gh-step-wait", "○"
-        parts.append(f'<span class="gh-step {cls}">{mark} {html.escape(str(label))}</span>')
-    st.markdown(f'<div class="gh-ribbon">{"".join(parts)}</div>', unsafe_allow_html=True)
+def _sort_attendance(frame):
+    if frame is None or not len(frame):
+        return frame
+    shown = frame.copy()
+    shown["_miss"] = shown["Status"].astype(str).str.contains("缺卡") if "Status" in shown.columns else False
+    shown["_in"] = shown["DAKA in"].astype(str) if "DAKA in" in shown.columns else ""
+    shown = shown.sort_values(["_miss", "_in"], ascending=[False, True])
+    return shown.drop(columns=["_miss", "_in"])
 
 
 @st.fragment
 def _board_explorer(frame, missing, picked):
-    """Interactive KPI cards, ECharts visual row, live search, and per-shop roster tables."""
+    """Executive KPI row, ECharts distribution, and one unified filterable roster table."""
     from app.components.charts import attendance_ring, shop_attendance_bars
 
-    _due, late, overtime, absent = _counts(frame, picked)
-    arrived = max(_due - absent, 0)
-    on_time = max(arrived - late, 0)
+    stats = _analyze_frame(frame, picked)
+    due_n, here_n, late_n, miss_n, ot_n = stats["counts"]
+    on_time = max(here_n - late_n, 0)
+    lunch_n = len(stats["lunch"])
 
-    bucket_label, selected = _kpi_tabs(frame, picked)
+    # Clean 5-card KPI row
+    cards = (
+        ("應出勤", due_n, "今日排班", "info"),
+        ("已到", here_n, f"準時 {on_time} 人", "ok" if here_n else "muted"),
+        ("遲到", late_n, "需要留意" if late_n else "全部準時", "warn" if late_n else "muted"),
+        ("缺勤", miss_n, "未有打卡" if miss_n else "無缺勤", "block" if miss_n else "muted"),
+        ("午膳超時", lunch_n, f"超過 {lunch_alert_minutes()} 分鐘", "block" if lunch_n else "muted"),
+    )
+    cols = st.columns(5, gap="small")
+    for col, (label, val, note, tone) in zip(cols, cards):
+        with col:
+            kpi(label, val, note, tone)
 
-    if _due:
-        st.write("")
-        shop_df = _shop_breakdown(frame, picked)
-        chart_h = max(260, len(shop_df) * 28 + 56) if len(shop_df) else 260
-        charts = st.columns([1.0, 1.55], gap="medium")
+    if due_n:
+        st.space("small")
+        shop_df = stats["shop_df"]
+        chart_h = max(250, len(shop_df) * 28 + 56) if len(shop_df) else 250
+        charts = st.columns([1.0, 1.6], gap="medium")
         with charts[0]:
             with st.container(border=True):
                 st.markdown("**今日準時率**")
-                attendance_ring(on_time, late, absent, height=chart_h)
-                st.caption(f"準時 {on_time} 人 · 遲到 {late} 人 · 缺勤 {absent} 人 · 加班 {overtime} 人")
+                attendance_ring(on_time, late_n, miss_n, height=chart_h)
+                st.caption(f"準時 {on_time} · 遲到 {late_n} · 缺勤 {miss_n} · 加班 {ot_n}")
         with charts[1]:
             with st.container(border=True):
                 st.markdown("**各地點出勤分佈**")
@@ -454,67 +363,82 @@ def _board_explorer(frame, missing, picked):
                 else:
                     st.info("各地點未有應出勤紀錄。")
 
-    st.write("")
-    search_col, count_col = st.columns([2.2, 1.0], vertical_alignment="center")
-    with search_col:
+    none_found = len(missing) == len(roster_sources())
+    if none_found and google_sheets_present(picked):
+        st.info(
+            f"{picked.month}月更表尚未匯出副本，暫未能判斷缺勤。請等待定時複製或執行 copyRosters。",
+            title="未有更表副本",
+        )
+    elif none_found:
+        st.info("尚未找到更表副本，暫未能判斷缺勤。")
+
+    # Single unified attendance list (replaces the old duplicate stacked tables)
+    st.space("small")
+    bucket_defs = [
+        ("due", f"應出勤 ({due_n})"),
+        ("here", f"已到 ({here_n})"),
+        ("late", f"遲到 ({late_n})"),
+        ("miss", f"缺勤 ({miss_n})"),
+        ("lunch", f"午膳超時 ({lunch_n})"),
+        ("all", f"全部 ({len(frame)})"),
+    ]
+    bucket_keys = [k for k, _ in bucket_defs]
+    bucket_labels = dict(bucket_defs)
+    picked_bucket = st.segmented_control(
+        "分類",
+        bucket_keys,
+        format_func=lambda k: bucket_labels[k],
+        default="late" if late_n else ("miss" if miss_n else "due"),
+        required=True,
+        key="today-bucket",
+        label_visibility="collapsed",
+    ) or "due"
+
+    base_df = frame if picked_bucket == "all" else stats[picked_bucket]
+
+    filter_cols = st.columns([1.2, 2.0], vertical_alignment="bottom")
+    place_options = ["全部地點", *stats["locations"]]
+    with filter_cols[0]:
+        picked_place = st.selectbox(
+            "地點",
+            place_options,
+            key="today-place-filter",
+            label_visibility="collapsed",
+        )
+    with filter_cols[1]:
         query = (
             st.text_input(
                 "搜尋姓名",
                 key="today-query",
                 type="search",
                 live=True,
-                placeholder="輸入同事姓名即時篩選…",
+                placeholder="輸入姓名即時篩選…",
                 label_visibility="collapsed",
             )
             or ""
         ).strip()
-    filtered = frame
-    if query and len(frame):
-        filtered = frame[frame["Name"].astype(str).str.contains(query, case=False, regex=False)]
-        if selected is not None and len(selected):
-            selected = selected[selected["Name"].astype(str).str.contains(query, case=False, regex=False)]
-    shown_count = 0 if selected is None else len(selected)
-    with count_col:
-        st.caption(f"目前分類：**{bucket_label}**（{shown_count} 人）")
 
-    _show_bucket(selected, bucket_label)
+    shown = base_df
+    if picked_place != "全部地點" and len(shown):
+        keep = shown["Chosen shop"].map(lambda shop: picked_place in location_for(shop))
+        shown = shown.loc[keep]
+    if query and len(shown):
+        shown = shown[shown["Name"].astype(str).str.contains(query, case=False, regex=False)]
 
-    none_found = len(missing) == len(roster_sources())
-    if none_found and google_sheets_present(picked):
-        st.info(
-            f"{picked.month}月的更表在 Google 試算表裡。程式只能讀 Excel 副本，所以還不能判斷誰缺勤。"
-            "請到 script.google.com 執行一次 copyRosters，等 Drive 同步後再打開這一頁。"
-        )
-    elif none_found:
-        st.info("更表副本還沒有，不能判斷誰缺勤。")
-
-    places = []
-    for label, _codes in location_rows():
-        people = _rows(filtered, label)
-        absent_files = [] if none_found else [name for name in missing if _file_place(name) == label]
-        if not len(people) and not absent_files:
-            continue
-        if query and not len(people):
-            continue
-        places.append((label, people, absent_files))
-    if places:
-        st.markdown("**各地點出勤名單**")
-        options = [f"{label} ({len(people)})" for label, people, _files in places]
-        choice = st.segmented_control(
-            "地點",
-            options,
-            default=options[0],
-            required=True,
-            key="today-place",
-            label_visibility="collapsed",
-        ) or options[0]
-        label, people, absent_files = places[options.index(choice)] if choice in options else places[0]
+    if not none_found and picked_place != "全部地點":
+        absent_files = [name for name in missing if _file_place(name) == picked_place]
         for name in absent_files:
-            st.caption(f"找不到更表 {name}")
-        if len(people):
-            st.dataframe(style_days(people), hide_index=True, width="stretch", alt=f"{label}出勤名單")
-        else:
-            st.info(f"{label} 沒有人。")
+            st.caption(f"找不到更表：{name}")
+
+    if shown is None or not len(shown):
+        st.info("這個篩選條件下沒有紀錄。")
+        return
+    st.dataframe(
+        style_days(_sort_attendance(shown)),
+        hide_index=True,
+        width="stretch",
+        alt=f"{bucket_labels[picked_bucket]}出勤名單",
+    )
 
 
 def render():
@@ -533,7 +457,7 @@ def render():
         _watch_daka()
 
     picked = st.session_state.get("board-date", today)
-    head = st.columns([1.25, 1.75], vertical_alignment="bottom")
+    head = st.columns([1.2, 1.8], vertical_alignment="bottom")
     with head[0]:
         st.markdown(
             f'<h1 class="gh-greet">{html.escape(_greeting())}</h1>'
@@ -549,10 +473,16 @@ def render():
                 st.session_state["board-date"] = today - timedelta(days=1)
                 st.rerun()
             picked = st.date_input("日期", key="board-date", format="YYYY-MM-DD", label_visibility="collapsed")
-            if st.button("同步 DAKA", key="today-refresh", icon=":material/sync:"):
+            sync_action = st.menu_button(
+                "同步",
+                options=["同步 DAKA 打卡", "更新本月更表"],
+                icon=":material/sync:",
+                key="today-sync-menu",
+            )
+            if sync_action == "同步 DAKA 打卡":
                 st.session_state["today-force"] = True
                 st.rerun()
-            if st.button("更新更表", key="today-roster", icon=":material/calendar_month:"):
+            elif sync_action == "更新本月更表":
                 from app.context import refresh_rosters
                 from payroll.core.config import parse_month
                 month = parse_month(f"{picked.year}-{picked.month:02d}")
@@ -564,7 +494,6 @@ def render():
     from app.views.cctv import home_panel
     home_panel()
     _freshness(updated, exported)
-    _month_progress()
     frame, missing = _load_board(picked)
     _board_explorer(frame, missing, picked)
 

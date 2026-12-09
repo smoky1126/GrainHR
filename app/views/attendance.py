@@ -8,11 +8,14 @@ from io import BytesIO
 import pandas as pd
 import streamlit as st
 
-from app.components.cards import kpi, mark_step as _mark, page_header
+from app.components.cards import empty_state, kpi, page_header
 from app.components.chips import chips, legend
 from app.components.tables import style_days as _day_style
-from app.context import DEMO, _context, _daka_chip, _month_label, _text, refresh_rosters
-from app.state import roster_report, step_status
+from app.context import (
+    DEMO, _context, _daka_chip, _month_label, _pull_daka, _text,
+    cached_step_status, clear_directory_cache, clear_pt_cache, refresh_rosters,
+)
+from app.state import roster_report, unmatched_names_status
 from payroll.attendance.lateness import (
     add_punch_counts, department_choices, late_summary, link_groups, rows_in_department, shops_by_name,
 )
@@ -38,55 +41,67 @@ _LATE_LABELS = {
 def step_daka(info, status, demo, readonly, staff=None):
     from payroll.core.history import is_issued
     if is_issued(info["key"]):
-        _mark("1. 已出糧", "done", "這個月的糧單已經發出，不會再計算。")
         return
     daka = info["daka"]
     fresh, missing = roster_report(info, demo)
-    if status["daka"] == "done":
-        _mark("1. DAKA 同步", "done", "出勤已核對。")
-    elif not daka.exists():
-        _mark("1. DAKA 同步", "todo", "本月的 DAKA 還沒有同步。")
-    elif missing:
-        _mark("1. DAKA 同步", "todo", missing[0])
-        for line in missing[1:]:
-            st.write(line)
-    elif st.session_state.get("check_error"):
-        _mark("1. DAKA 同步", "todo", st.session_state["check_error"])
-    else:
-        _mark("1. DAKA 同步", "todo", "背景正在更新出勤。新打卡大約一分鐘後出現。")
-    st.caption(fresh)
-    from payroll.ingest.store import load_json
-    if load_json(f"roster_report:{info['key']}") is None:
-        from payroll.attendance.rosters import oldest_roster_file
-        oldest = oldest_roster_file()
-        if oldest is not None:
-            st.caption(
-                f"更表檔案日期：{oldest:%Y-%m-%d %H:%M}。"
-                "更新更表只抄這個副本，不會直接讀 Google 更表。"
-            )
-    _daka_chip()
-    if st.button("更新更表", key="attendance-roster", disabled=readonly):
-        if refresh_rosters(info):
-            st.rerun()
+    with st.container(border=True):
+        left, right = st.columns([2.2, 1.0], vertical_alignment="center")
+        with left:
+            if status["daka"] == "done":
+                st.badge("出勤已核對", icon=":material/check_circle:", color="green")
+            elif not daka.exists():
+                st.badge("尚未同步 DAKA", icon=":material/pending:", color="orange")
+            elif missing:
+                st.badge(missing[0], icon=":material/warning:", color="orange")
+            elif st.session_state.get("check_error"):
+                st.badge(st.session_state["check_error"], icon=":material/error:", color="red")
+            else:
+                st.badge("背景更新中", icon=":material/sync:", color="blue")
+            st.caption(fresh)
+        with right:
+            with st.container(horizontal=True, horizontal_alignment="right"):
+                action = st.menu_button(
+                    "同步與更新",
+                    options=["更新更表", "立即同步 DAKA", "重新核對出勤"],
+                    icon=":material/sync:",
+                    disabled=readonly,
+                    key="attendance-sync-menu",
+                )
+                if action == "更新更表":
+                    if refresh_rosters(info):
+                        st.rerun()
+                elif action == "立即同步 DAKA":
+                    msg = _pull_daka(force=True)
+                    if msg:
+                        st.toast(msg)
+                    st.rerun()
+                elif action == "重新核對出勤":
+                    from payroll.ingest.worker import run_once
+                    try:
+                        with st.spinner("正在重新核對出勤"):
+                            run_once(months=[info["key"]], force=True)
+                    except PermissionError:
+                        st.error("請先關閉 Excel 中的考勤核對表，然後再試。")
+                    except (SystemExit, OSError) as error:
+                        st.session_state["check_error"] = str(error)
+                        st.error(str(error))
+                    else:
+                        st.session_state["check_error"] = ""
+                        st.session_state.pop("draft", None)
+                        st.session_state.pop("drafts", None)
+                        st.session_state.pop("draft_stamps", None)
+                        clear_pt_cache()
+                        clear_directory_cache()
+                        st.session_state["dirty"] = True
+                        st.toast("已重新核對出勤")
+                        st.rerun()
+        if missing and len(missing) > 1:
+            st.caption("；".join(missing[1:]))
+        _daka_chip()
     grey = [] if staff is None else list(staff.attrs.get("grey_active") or [])
     if grey:
         names = "、".join(item["name"] for item in grey)
-        st.warning(
-            f"員工檔有 {len(grey)} 行是灰色但寫在職：{names}。請改為已離職並填上離職日期。"
-        )
-    if status["daka"] == "done":
-        return
-    if (missing or st.session_state.get("check_error")) and not readonly and st.button("再試", key="attendance-retry"):
-        from payroll.ingest.worker import run_once
-        try:
-            with st.spinner("正在更新出勤"):
-                run_once(months=[info["key"]], force=True)
-        except (PermissionError, OSError, SystemExit) as error:
-            st.session_state["check_error"] = str(error)
-        else:
-            st.session_state["check_error"] = ""
-            st.session_state.pop("draft", None)
-        st.rerun()
+        st.warning(f"員工檔有 {len(grey)} 人標記灰色但狀態仍在職：{names}，請在員工總表更新離職日期。")
 
 
 def _days_frame(info):
@@ -465,22 +480,18 @@ def _paint_bonus(frame):
 
 def _late_bytes(shown):
     from payroll.core.excel_io import safe_frame
-    view = shown.drop(columns=["group", "roster_names"], errors="ignore").rename(columns=_LATE_LABELS)
+    view = safe_frame(shown.drop(columns=["group", "roster_names"], errors="ignore").rename(columns=_LATE_LABELS))
     buffer = BytesIO()
-    safe_frame(view).to_excel(buffer, index=False)
-    from openpyxl import load_workbook
-    from openpyxl.styles import Alignment
-    book = load_workbook(buffer)
-    sheet = book.active
-    for cell in sheet[1]:
-        if cell.value not in {"遲到日期", "加班日期"}:
-            continue
-        sheet.column_dimensions[cell.column_letter].width = 72
-        for row in sheet.iter_rows(min_row=2, min_col=cell.column, max_col=cell.column):
-            row[0].alignment = Alignment(wrap_text=True, vertical="top")
-    packed = BytesIO()
-    book.save(packed)
-    return packed.getvalue()
+    with pd.ExcelWriter(buffer, engine="xlsxwriter") as writer:
+        view.to_excel(writer, index=False, sheet_name="遲到統計")
+        ws = writer.sheets["遲到統計"]
+        wrap_fmt = writer.book.add_format({"text_wrap": True, "valign": "top"})
+        for idx, col in enumerate(view.columns):
+            if col in {"遲到日期", "加班日期"}:
+                ws.set_column(idx, idx, 72, wrap_fmt)
+            else:
+                ws.set_column(idx, idx, max(12, min(22, len(str(col)) * 2 + 4)))
+    return buffer.getvalue()
 
 
 def _export_late(shown, month_key):
@@ -538,15 +549,8 @@ def _late_table(days, links, hide):
 
 @st.fragment
 def _late_report(info, staff):
-    st.caption(
-        f"單次遲到超過 {LATE_GRACE_MINUTES} 分鐘會沒有勤工獎。"
-        f"{LATE_GRACE_MINUTES} 分鐘或以下仍然有。寫字樓、兼職和內地勞工沒有勤工獎。"
-        "打卡次數是當天的上班和下班記錄。平時打卡 4 次而當天少於 4 次會標明。"
-        "打滿 4 次仍然遲到時，四次的上班和下班時間都會列出，方便核對是不是第一次上班遲了。"
-    )
     days, note = _load_month_days(info, info, DEMO)
     if days is None:
-        from app.components.cards import empty_state
         from payroll.core.history import is_issued
         if is_issued(info["key"]):
             empty_state(
@@ -563,7 +567,16 @@ def _late_report(info, staff):
     if "Name" not in days.columns or not len(days):
         _empty("這個月沒有出勤紀錄", "DAKA 同步之後，這裡會列出遲到的同事。")
         return
-    _late_checked(info)
+    top_bar = st.columns([2.2, 1.0], vertical_alignment="center")
+    with top_bar[0]:
+        _late_checked(info)
+    with top_bar[1]:
+        with st.container(horizontal=True, horizontal_alignment="right"):
+            with st.popover("計分規則", icon=":material/help:"):
+                st.caption(
+                    f"單次遲到超過 {LATE_GRACE_MINUTES} 分鐘影響勤工獎；{LATE_GRACE_MINUTES} 分鐘內保留。"
+                    "寫字樓、兼職及內地勞工不設勤工獎。打卡少於 4 次或打滿 4 次遲到會顯示完整時段方便核對。"
+                )
     if info["daka"].exists():
         days = _counted_days(days, info["daka"], info["daka"].stat().st_mtime_ns)
     late_names = sorted({
@@ -669,16 +682,36 @@ def _late_report(info, staff):
 
 def page_attendance():
     info, readonly, draft, staff, _table = _context(steps=True, edit=True, build=False)
-    status = step_status(info, draft, staff, _table)
-    page_header("出勤紀錄", _month_label(info["key"]), purpose="核對打卡、更表、遲到和加班。已出糧的月份只供查看。")
+    status = cached_step_status(info, draft, staff, _table)
+    page_header("出勤紀錄", _month_label(info["key"]), purpose="核對每日打卡、遲到統計，以及自動名字配對。")
     from app.views.cctv import month_alert
     from payroll.core.history import is_issued
-    if not is_issued(info["key"]):
+    issued = is_issued(info["key"])
+    if not issued:
         month_alert(draft)
-    daily, late = st.tabs(["每日紀錄", "遲到統計"], on_change="rerun", key="attendance-tabs")
+    roster_left, daka_left, _has_any = unmatched_names_status(info)
+    unmatched_n = len(roster_left) + len(daka_left)
+    if unmatched_n and not issued:
+        sample = "、".join((roster_left + daka_left)[:5])
+        more = f" 等共 {unmatched_n} 個" if unmatched_n > 5 else ""
+        st.warning(
+            f"系統自動配對後仍有未識別名字：{sample}{more}。請切換至「名字配對」分頁確認。",
+            title=f"有 {unmatched_n} 個名字尚未配對",
+            icon=":material/link_off:",
+        )
+    names_tab_label = f"名字配對 ({unmatched_n})" if unmatched_n else "名字配對"
+    daily, late, names_tab = st.tabs(
+        ["每日紀錄", "遲到統計", names_tab_label],
+        on_change="rerun",
+        key="attendance-tabs",
+    )
     if daily.open:
         with daily:
             _daily_record(info, status, staff, readonly)
     if late.open:
         with late:
             _late_report(info, staff)
+    if names_tab.open:
+        with names_tab:
+            from app.views.names import render_names_panel
+            render_names_panel(info, staff, readonly)

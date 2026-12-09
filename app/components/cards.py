@@ -18,20 +18,10 @@ def page_header(title, month, subtitle="", purpose=""):
 
 def empty_state(title, reason, action_label="", target_page=""):
     """An empty screen that says why, and one button for the next step."""
-    st.info(f"**{title}**\n\n{reason}")
+    st.info(reason, title=title)
     if action_label and target_page:
         st.page_link(target_page, label=action_label, icon=":material/arrow_forward:")
 
-
-def first_tip(key, text):
-    """A short tip the first time this page is opened in the session."""
-    flag = f"grainhr-tip-{key}"
-    if st.session_state.get(flag):
-        return
-    st.info(text)
-    if st.button("知道了", key=f"{flag}-ok"):
-        st.session_state[flag] = True
-        st.rerun()
 
 def kpi(label, value, note="", tone="info"):
     kind = tone if tone in {"ok", "todo", "block", "info", "muted", "warn", "bad"} else "info"

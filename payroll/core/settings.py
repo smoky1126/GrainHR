@@ -104,6 +104,36 @@ def part_time_books():
     return dict(load().get("part_time") or {})
 
 
+DEFAULT_RULES = {
+    "late_grace_minutes": 5,
+    "pay_deduct_minutes": 10,
+    "late_deduct_minutes": 15,
+    "late_free_count": 2,
+    "cctv_late_minutes": 60,
+    "lunch_alert_minutes": 65,
+    "hour_standard": 9.5,
+    "attendance_bonus": 1000,
+}
+
+
+def rules():
+    """Business policy thresholds, merging [rules] from company.toml over safe defaults."""
+    raw = load().get("rules") or {}
+    out = dict(DEFAULT_RULES)
+    for key, default in DEFAULT_RULES.items():
+        if key not in raw:
+            continue
+        try:
+            out[key] = int(round(float(raw[key]))) if isinstance(default, int) else float(raw[key])
+        except (TypeError, ValueError):
+            continue
+    return out
+
+
+def lunch_alert_minutes():
+    return int(rules()["lunch_alert_minutes"])
+
+
 def pt_max_daily_hours():
     """Optional per-shop or per-employee daily hour caps for part-time shifts."""
     raw = (load().get("pt_rules") or {}).get("max_daily_hours") or {}

@@ -5,7 +5,7 @@ from pathlib import Path
 import pandas as pd
 import streamlit as st
 
-from app.components.chips import chip, stepper
+from app.components.chips import chip
 from app.components.theme import inject, show_logo
 from app.state import step_status
 from payroll.core.coerce import as_text as _text
@@ -357,14 +357,24 @@ def _blocked(draft, book):
     return group[group["pay_this"].astype(bool) & needs & ~approved & ~owner_rows(group)]
 
 
+def cached_step_status(info, draft=None, staff=None, table=None, slips_ready=None):
+    """Reuse this rerun's computed step_status instead of calculating it twice per page."""
+    if slips_ready is None:
+        slips_ready = bool(st.session_state.get("slips_ready"))
+    cached = st.session_state.get("pipeline-status")
+    token = (info["key"], bool(slips_ready), id(draft))
+    if cached and len(cached) == 3 and cached[0] == token:
+        return cached[1]
+    status = step_status(info, draft, staff, table, slips_ready=slips_ready)
+    st.session_state["pipeline-status"] = (token, status, info["key"])
+    return status
+
+
 def _context(steps=False, edit=False, payroll=True, build=True):
     inject()
     show_logo()
     if DEMO:
-        st.markdown(
-            '<div class="payroll-banner">示範模式：資料是十月副本，改動不影響真實資料</div>',
-            unsafe_allow_html=True,
-        )
+        st.info("示範模式：資料為十月副本，改動不影響真實資料。", icon=":material/science:")
     info = parse_month(_month_key(steps))
     from app.auth import active_user
     from payroll.core.history import is_issued
@@ -372,13 +382,9 @@ def _context(steps=False, edit=False, payroll=True, build=True):
     who = active_user()
     role = role_for(who)
     issued = is_issued(info["key"])
-    can_edit = not issued
     readonly = issued
     if issued:
-        st.markdown(
-            '<div class="payroll-banner">這個月已經出糧，糧單、更表和出勤只供查看，不會再計算。</div>',
-            unsafe_allow_html=True,
-        )
+        st.info("這個月已出糧，只供查看及下載，不會重新計算。", icon=":material/lock:")
     from payroll.core.timing import step
     if not DEMO:
         import time as _time
@@ -399,57 +405,29 @@ def _context(steps=False, edit=False, payroll=True, build=True):
     else:
         table = None
         draft = None
-    slips_ready = bool(st.session_state.get("slips_ready"))
     if steps:
-        from app.state import pipeline_notes
-        status = step_status(info, draft, staff, table, slips_ready=slips_ready)
-        st.session_state["pipeline-status"] = (info["key"], status)
-        stepper(status, pipeline_notes(info))
-    from html import escape
-    if edit and can_edit and not issued:
-        st.sidebar.markdown(
-            f'<span class="pay-chip pay-chip-ok">你正在處理 {escape(_month_label(info["key"]))}</span>',
-            unsafe_allow_html=True,
-        )
-    from payroll.core.settings import app_version, display_name
-    roles = {"admin": "管理員", "hr": "HR 同事"}
-    st.sidebar.markdown(
-        f'<div class="gh-footer">GrainHR v{escape(str(app_version()))}<br>'
-        f'{escape(str(display_name(who)))} · {escape(roles.get(role, "HR 同事"))}</div>',
-        unsafe_allow_html=True,
-    )
+        slips_ready = bool(st.session_state.get("slips_ready"))
+        cached_step_status(info, draft, staff, table, slips_ready=slips_ready)
     if not DEMO:
         from app.drive_health import notice
         from app.freshness import offer
         from payroll.core.timing import step as timed
         text = notice()
         if text:
-            st.markdown(f'<div class="payroll-banner">{text}</div>', unsafe_allow_html=True)
+            st.warning(text, icon=":material/cloud_off:")
         with timed("freshness"):
             offer(info["key"])
-    if edit:
-        with st.sidebar.expander("進階"):
-            if st.button("立即同步 DAKA", disabled=readonly or DEMO, help="向打卡伺服器要最新的打卡，大約一分鐘。"):
-                _pull_daka(force=True)
-                st.rerun()
-            if st.button("重新檢查", disabled=readonly, help="用現有打卡和更表再核對一次出勤。"):
-                try:
-                    from payroll.ingest.worker import run_once
-                    with st.spinner("正在重新檢查"):
-                        run_once(months=[info["key"]], force=True)
-                except PermissionError:
-                    st.error("請先關閉 Excel 中的考勤核對表，然後再按重新檢查。")
-                except (SystemExit, OSError) as error:
-                    st.error(str(error))
-                else:
-                    st.session_state.pop("draft", None)
-                    st.session_state.pop("drafts", None)
-                    st.session_state.pop("draft_stamps", None)
-                    clear_pt_cache()
-                    clear_directory_cache()
-                    st.session_state["dirty"] = True
-                    st.rerun()
-            if DEMO and st.button("重設示範"):
+    from html import escape
+    from payroll.core.settings import app_version, display_name
+    roles = {"admin": "管理員", "hr": "HR"}
+    st.sidebar.markdown(
+        f'<div class="gh-footer">GrainHR v{escape(str(app_version()))} · '
+        f'{escape(str(display_name(who)))}（{escape(roles.get(role, "HR"))}）</div>',
+        unsafe_allow_html=True,
+    )
+    if edit and DEMO:
+        with st.sidebar:
+            if st.button("重設示範", width="stretch"):
                 from payroll.setup.demo import build_demo
                 try:
                     build_demo(force=True)

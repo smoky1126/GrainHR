@@ -49,10 +49,10 @@ def _choices(options, name, current=""):
 
 def _locked_note(readonly, demo):
     if demo:
-        st.caption("示範模式只顯示員工檔，不能修改。")
+        st.caption("示範模式只供查看。")
         return True
     if readonly:
-        st.caption("另一位同事正在使用系統，現在不能修改員工檔。")
+        st.caption("這個月已出糧，薪金只供查看；員工基本資料及離職紀錄仍可於進行中月份更新。")
         return True
     return False
 
@@ -64,7 +64,10 @@ def _restore_backup(readonly):
     copies = list_snapshots()
     if not copies:
         return
-    with st.expander(f"還原員工資料（{len(copies)} 份備份）"):
+    box = st.expander(f"還原員工資料備份（{len(copies)} 份）", on_change="rerun")
+    if not box.open:
+        return
+    with box:
         choice = st.selectbox("備份", [path.name for path in copies], key="staff-backup")
         if readonly or not st.button("還原這份備份", disabled=readonly):
             return
@@ -133,14 +136,14 @@ def _history(employee_no, see_private=True):
         frames.append(stored.assign(來源="系統"))
     path = _log_path()
     if path.exists():
-        changes = read_excel(path, engine="openpyxl")
+        changes = read_excel(path)
         changes = changes[changes["employee_no"].map(_text) == employee_no]
         changes = _without_bank(changes, see_private)
         if changes is not None and not changes.empty:
             frames.append(changes.assign(來源="員工檔"))
     pay = salary_history_path()
     if see_private and pay.exists():
-        salary = read_excel(pay, engine="openpyxl")
+        salary = read_excel(pay)
         salary = salary[salary["employee_no"].map(_text) == employee_no]
         if not salary.empty:
             frames.append(salary.assign(來源="薪金"))
@@ -153,86 +156,95 @@ def _history(employee_no, see_private=True):
 def _profile(row, info, locked, salary_locked=None):
     """Show one person. Returns which dialog button was pressed on this run."""
     st.subheader(f"{row['employee_no']} {row['name_zh'] or row['name_en']}")
-    work, pay, personal, history = st.tabs(["工作", "薪金及假期", "個人資料", "修改記錄"])
+    work, pay, personal, history = st.tabs(
+        ["工作", "薪金及假期", "個人資料", "修改記錄"],
+        on_change="rerun",
+        key="staff-profile-tabs",
+    )
     action = None
-    with work:
-        left, right = st.columns(2)
-        left.write(f"職位：{row['position'] or '—'}")
-        left.write(f"部門：{row['department'] or '—'}")
-        left.write(f"就業形式：{row['employment'] or '—'}")
-        left.write(f"入職日期：{_iso(row['join_date']) or '—'}")
-        right.write(f"在職：{row['service_days'] or '—'}")
-        right.write(f"離職日期：{_iso(row['leave_date']) or '—'}")
-        right.write(f"合約完結：{_iso(row['contract_end']) or '—'}")
-        mainland = row.get("group") in {"bg_esl", "md_esl"}
-        contract = _as_date(row.get("contract_end"))
-        if mainland and contract:
-            right.write(f"最後工作日：{(contract - timedelta(days=1)).isoformat()}")
-        frozen = _frozen_note(row)
-        right.write(f"狀況：{_status_text(row)}")
-        if frozen:
-            st.caption(f"{frozen}。不計入出糧、審核和提前出糧。狀況和薪金保持不動。")
-        if mainland:
-            st.caption("內地同事的薪金計到合約完結的前一日。續約時填新合約由哪一日開始。")
-            from payroll.staff.contracts import saved_terms
-            terms = saved_terms(row.get("employee_no"))
-            if len(terms) >= 2:
-                started, ended = terms[-1]
-                previous = terms[-2][1]
-                gap_last = (started - timedelta(days=1)).isoformat() if started else ""
-                st.caption(
-                    f"今次合約由 {started.isoformat() if started else '—'} 至 {ended.isoformat()}。"
-                    f"{previous.isoformat()} 至 {gap_last} 不出糧。"
-                )
-        missing_leave = row["status"] == "已離職" and not _iso(row.get("leave_date"))
-        if missing_leave:
-            st.caption("這位同事已標成離職，但離職日期還沒有寫進員工檔。")
-        if st.button("修改資料", key="staff-edit", disabled=locked):
-            action = "edit"
-        if mainland and row["status"] == "在職" and st.button("續約", key="staff-renew", disabled=locked):
-            action = "renew"
-        if not frozen and (row["status"] == "在職" or missing_leave) and st.button(
-            "填寫離職日期" if missing_leave else "離職", key="staff-resign", disabled=locked,
-        ):
-            action = "resign"
-    with pay:
-        left, right = st.columns(2)
-        office_open = _office_open(row)
-        if office_open:
-            if row["pay_basis"] == "時薪":
-                left.metric("時薪", "—" if row["salary"] is None else hk(row["salary"]))
+    if work.open:
+        with work:
+            left, right = st.columns(2)
+            left.write(f"職位：{row['position'] or '—'}")
+            left.write(f"部門：{row['department'] or '—'}")
+            left.write(f"就業形式：{row['employment'] or '—'}")
+            left.write(f"入職日期：{_iso(row['join_date']) or '—'}")
+            right.write(f"在職：{row['service_days'] or '—'}")
+            right.write(f"離職日期：{_iso(row['leave_date']) or '—'}")
+            right.write(f"合約完結：{_iso(row['contract_end']) or '—'}")
+            mainland = row.get("group") in {"bg_esl", "md_esl"}
+            contract = _as_date(row.get("contract_end"))
+            if mainland and contract:
+                right.write(f"最後工作日：{(contract - timedelta(days=1)).isoformat()}")
+            frozen = _frozen_note(row)
+            right.write(f"狀況：{_status_text(row)}")
+            if frozen:
+                st.caption(f"{frozen}。不計入出糧、審核和提前出糧。狀況和薪金保持不動。")
+            if mainland:
+                st.caption("內地同事的薪金計到合約完結的前一日。續約時填新合約由哪一日開始。")
+                from payroll.staff.contracts import saved_terms
+                terms = saved_terms(row.get("employee_no"))
+                if len(terms) >= 2:
+                    started, ended = terms[-1]
+                    previous = terms[-2][1]
+                    gap_last = (started - timedelta(days=1)).isoformat() if started else ""
+                    st.caption(
+                        f"今次合約由 {started.isoformat() if started else '—'} 至 {ended.isoformat()}。"
+                        f"{previous.isoformat()} 至 {gap_last} 不出糧。"
+                    )
+            missing_leave = row["status"] == "已離職" and not _iso(row.get("leave_date"))
+            if missing_leave:
+                st.caption("這位同事已標成離職，但離職日期還沒有寫進員工檔。")
+            with st.container(horizontal=True):
+                if st.button("修改資料", key="staff-edit", disabled=locked):
+                    action = "edit"
+                if mainland and row["status"] == "在職" and st.button("續約", key="staff-renew", disabled=locked):
+                    action = "renew"
+                if not frozen and (row["status"] == "在職" or missing_leave) and st.button(
+                    "填寫離職日期" if missing_leave else "離職", key="staff-resign", disabled=locked,
+                ):
+                    action = "resign"
+    if pay.open:
+        with pay:
+            left, right = st.columns(2)
+            office_open = _office_open(row)
+            if office_open:
+                if row["pay_basis"] == "時薪":
+                    left.metric("時薪", "—" if row["salary"] is None else hk(row["salary"]))
+                else:
+                    left.metric("月薪", "—" if row["salary"] is None else hk(row["salary"]))
             else:
-                left.metric("月薪", "—" if row["salary"] is None else hk(row["salary"]))
-        else:
-            left.caption("寫字樓薪金只顯示給管理員。")
-        left.metric("本年年假", "—" if row["annual_entitled"] is None else f"{row['annual_entitled']} 日")
-        left.metric("本年已用年假", "—" if row["annual_taken"] is None else f"{row['annual_taken']:g} 日")
-        right.metric("剩餘年假", "—" if row["annual"] is None else f"{row['annual']:g} 日")
-        right.metric("剩餘休假", "—" if row["rest"] is None else f"{row['rest']:g} 日")
-        pay_locked = locked if salary_locked is None else salary_locked
-        if office_open and not _frozen_note(row) and st.button(
-            "調整薪金", key="staff-salary",
-            disabled=pay_locked or is_issued(info["key"]),
-        ):
-            action = "salary"
-        if is_issued(info["key"]):
-            st.caption("這個月已經出糧，不能改這個月的薪金。員工資料和離職仍可修改。")
-    with personal:
-        for key, label in _PERSONAL:
-            if not _office_open(row) and key in {"bank_name", "bank_account"}:
-                continue
-            value = row.get(key)
-            shown = _iso(value) if key == "birth_date" else _text(value)
-            if key == "email":
-                st.write(f"{label}：{shown or '—'}")
-                continue
-            if shown:
-                st.write(f"{label}：{shown}")
-        if row.get("group") in {"bg_esl", "md_esl"} or row.get("sheet") == "內地勞工":
-            code = _text(row.get("briefing"))
-            st.write(f"簡介會：{'已出席（' + code + '）' if code else '未出席'}")
-    with history:
-        _history(row["employee_no"], see_private=_office_open(row))
+                left.caption("寫字樓薪金只顯示給管理員。")
+            left.metric("本年年假", "—" if row["annual_entitled"] is None else f"{row['annual_entitled']} 日")
+            left.metric("本年已用年假", "—" if row["annual_taken"] is None else f"{row['annual_taken']:g} 日")
+            right.metric("剩餘年假", "—" if row["annual"] is None else f"{row['annual']:g} 日")
+            right.metric("剩餘休假", "—" if row["rest"] is None else f"{row['rest']:g} 日")
+            pay_locked = locked if salary_locked is None else salary_locked
+            if office_open and not _frozen_note(row) and st.button(
+                "調整薪金", key="staff-salary",
+                disabled=pay_locked or is_issued(info["key"]),
+            ):
+                action = "salary"
+            if is_issued(info["key"]):
+                st.caption("這個月已經出糧，不能改這個月的薪金。員工資料和離職仍可修改。")
+    if personal.open:
+        with personal:
+            for key, label in _PERSONAL:
+                if not _office_open(row) and key in {"bank_name", "bank_account"}:
+                    continue
+                value = row.get(key)
+                shown = _iso(value) if key == "birth_date" else _text(value)
+                if key == "email":
+                    st.write(f"{label}：{shown or '—'}")
+                    continue
+                if shown:
+                    st.write(f"{label}：{shown}")
+            if row.get("group") in {"bg_esl", "md_esl"} or row.get("sheet") == "內地勞工":
+                code = _text(row.get("briefing"))
+                st.write(f"簡介會：{'已出席（' + code + '）' if code else '未出席'}")
+    if history.open:
+        with history:
+            _history(row["employee_no"], see_private=_office_open(row))
     return action
 
 
@@ -634,115 +646,124 @@ def _export(info, staff):
 
 @st.fragment
 def render(info, readonly, staff, demo, month_label, salary_locked=None):
-    page_header("員工總表", month_label, purpose="查看員工資料。寫字樓薪金只顯示給管理員。")
+    page_header("員工總表", month_label, purpose="管理員工資料、薪金調整與假期餘額。")
     locked = _locked_note(readonly, demo)
-    st.caption(
-        "入職、離職、職位和個人資料儲存在系統裡。下載的 Excel 前面是總表，後面是完整員工檔。"
-        "月薪和時薪寫入所選月份的薪金表。"
-        "本年年假：第一年 10 日，第二年 12 日，之後 14 日。"
-        "剩餘年假和剩餘休假來自結餘。本年已用年假來自假期紀錄。"
-    )
     try:
         from app.context import cached_directory
         rows = cached_directory(info)
     except SystemExit as error:
         st.error(str(error))
         return
-    through = max((row["leave_through"] for row in rows), default=0)
-    if through:
-        st.caption(f"假期紀錄計至 {info['year']}年{through}月。在職日數計至所選月份月底；已離職則計至離職日。")
-    labels = {key: label for key, label in GROUPS}
-    counts = {
-        key: sum(row["group"] == key and row["status"] == "在職" for row in rows)
-        for key, _label in GROUPS
-    }
-    options = [f"{labels[key]} {counts[key]}" for key, _label in GROUPS]
-    if any(not row["group"] for row in rows):
-        options.append("未分類")
-    picked = st.segmented_control(
-        "組別", options, default=options[0], required=True, key="staff-group", label_visibility="collapsed",
-    ) or options[0]
-    group_key = ""
-    for key, _label in GROUPS:
-        if picked.startswith(labels[key]):
-            group_key = key
-            break
-    filters = st.columns([1.15, 2.0, 0.85], vertical_alignment="bottom")
-    with filters[0]:
-        status = st.segmented_control(
-            "狀況", ["全部", "在職", "已離職"], default="在職", required=True, key="staff-status", label_visibility="collapsed",
-        ) or "在職"
-    with filters[1]:
-        query = st.text_input(
-            "搜尋姓名或員工編號",
-            key="staff-query",
-            type="search",
-            live=True,
-            placeholder="輸入姓名或員工編號即時搜尋…",
-            label_visibility="collapsed",
-        )
-    with filters[2]:
-        add_clicked = st.button("新增員工", type="primary", icon=":material/person_add:", disabled=locked, key="staff-add", width="stretch")
-    needle = _text(query).lower()
-    shown = [
-        row for row in rows
-        if row["group"] == group_key
-        and (status == "全部" or row["status"] == status)
-        and (not needle or needle in f"{row['employee_no']} {row['name_zh']} {row['name_en']}".lower())
-    ]
-    table = pd.DataFrame(shown)
-    if table.empty:
-        st.info("這個組別沒有符合的員工。")
-    else:
-        from payroll.core.access import office_numbers, scrub_office_row
-        office = office_numbers()
-        view = pd.DataFrame([scrub_office_row(row, _role(), office) for row in shown]).rename(columns={
-            "employee_no": "員工編號", "name_zh": "中文姓名", "name_en": "英文姓名",
-            "position": "職位", "department": "部門", "status": "狀況",
-            "service_days": "在職", "salary": "薪金", "pay_basis": "計薪",
-        })
-        view["狀況"] = [_status_text(row) for row in shown]
-        order = ["員工編號", "中文姓名", "英文姓名", "職位", "部門", "狀況", "在職", "薪金", "計薪"]
-        if group_key in {"bg_esl", "md_esl"} and "contract_end" in view.columns:
-            view["合約完結"] = view["contract_end"].map(_iso)
-            order.insert(6, "合約完結")
-        if group_key in {"bg_esl", "md_esl"}:
-            view["簡介會"] = ["已出席" if _text(row.get("briefing")) else "未出席" for row in shown]
-            order.append("簡介會")
-        st.dataframe(
-            view, hide_index=True, width="stretch",
-            column_order=order,
-            alt="員工總表",
-        )
-    if rows:
-        _export(info, staff)
-    _restore_backup(readonly)
-    # A dialog stays open on its own after this run. Calling it again from a
-    # saved flag opens a second dialog and Streamlit rejects the page.
-    for stale in ("staff_add", "staff_edit", "staff_resign", "staff_salary", "staff_renew"):
-        st.session_state.pop(stale, None)
-    person = None
-    action = None
-    if shown:
-        labels_people = [f"{row['employee_no']} {row['name_zh'] or row['name_en']}" for row in shown]
-        choice = st.selectbox("員工", labels_people, key="staff-person")
-        person = shown[labels_people.index(choice)] if choice in labels_people else shown[0]
-        action = _profile(person, info, locked, salary_locked=locked if salary_locked is None else salary_locked)
-    if add_clicked:
-        _clear_dialog_state()
-        _add_dialog(group_key, staff, info)
-    elif person is not None and action == "edit":
-        _clear_dialog_state()
-        _edit_dialog(person, staff, info)
-    elif person is not None and action == "resign":
-        _clear_dialog_state()
-        _resign_dialog(person, info)
-    elif person is not None and action == "renew":
-        _clear_dialog_state()
-        _renew_dialog(person, info)
-    elif person is not None and action == "salary":
-        _clear_dialog_state()
-        _salary_dialog(person, info)
+    roster_tab, leave_tab = st.tabs(["員工名單", "假期餘額"], on_change="rerun", key="staff-main-tabs")
+    if leave_tab.open:
+        with leave_tab:
+            from app.views.leave import render_leave_tab
+            render_leave_tab(info, rows=rows)
+    if not roster_tab.open:
+        return
+    with roster_tab:
+        through = max((row["leave_through"] for row in rows), default=0)
+        meta_cols = st.columns([2.4, 0.8], vertical_alignment="center")
+        with meta_cols[0]:
+            if through:
+                st.caption(f"假期紀錄計至 {info['year']}年{through}月；在職日數計至所選月份月底。")
+        with meta_cols[1]:
+            with st.container(horizontal=True, horizontal_alignment="right"):
+                with st.popover("年假及匯出說明", icon=":material/help:"):
+                    st.caption(
+                        "本年年假：第一年 10 日，第二年 12 日，之後 14 日。"
+                        "下載的 Excel 前面為總表，後面附完整員工檔；月薪及時薪自動同步至所選月份薪金表。"
+                    )
+        labels = {key: label for key, label in GROUPS}
+        counts = {
+            key: sum(row["group"] == key and row["status"] == "在職" for row in rows)
+            for key, _label in GROUPS
+        }
+        options = [f"{labels[key]} {counts[key]}" for key, _label in GROUPS]
+        if any(not row["group"] for row in rows):
+            options.append("未分類")
+        picked = st.segmented_control(
+            "組別", options, default=options[0], required=True, key="staff-group", label_visibility="collapsed",
+        ) or options[0]
+        group_key = ""
+        for key, _label in GROUPS:
+            if picked.startswith(labels[key]):
+                group_key = key
+                break
+        filters = st.columns([1.15, 2.0, 0.85], vertical_alignment="bottom")
+        with filters[0]:
+            status = st.segmented_control(
+                "狀況", ["全部", "在職", "已離職"], default="在職", required=True, key="staff-status", label_visibility="collapsed",
+            ) or "在職"
+        with filters[1]:
+            query = st.text_input(
+                "搜尋姓名或員工編號",
+                key="staff-query",
+                type="search",
+                live=True,
+                placeholder="輸入姓名或員工編號即時搜尋…",
+                label_visibility="collapsed",
+            )
+        with filters[2]:
+            add_clicked = st.button("新增員工", type="primary", icon=":material/person_add:", disabled=locked, key="staff-add", width="stretch")
+        needle = _text(query).lower()
+        shown = [
+            row for row in rows
+            if row["group"] == group_key
+            and (status == "全部" or row["status"] == status)
+            and (not needle or needle in f"{row['employee_no']} {row['name_zh']} {row['name_en']}".lower())
+        ]
+        table = pd.DataFrame(shown)
+        if table.empty:
+            st.info("這個組別沒有符合的員工。")
+        else:
+            from payroll.core.access import office_numbers, scrub_office_row
+            office = office_numbers()
+            view = pd.DataFrame([scrub_office_row(row, _role(), office) for row in shown]).rename(columns={
+                "employee_no": "員工編號", "name_zh": "中文姓名", "name_en": "英文姓名",
+                "position": "職位", "department": "部門", "status": "狀況",
+                "service_days": "在職", "salary": "薪金", "pay_basis": "計薪",
+            })
+            view["狀況"] = [_status_text(row) for row in shown]
+            order = ["員工編號", "中文姓名", "英文姓名", "職位", "部門", "狀況", "在職", "薪金", "計薪"]
+            if group_key in {"bg_esl", "md_esl"} and "contract_end" in view.columns:
+                view["合約完結"] = view["contract_end"].map(_iso)
+                order.insert(6, "合約完結")
+            if group_key in {"bg_esl", "md_esl"}:
+                view["簡介會"] = ["已出席" if _text(row.get("briefing")) else "未出席" for row in shown]
+                order.append("簡介會")
+            st.dataframe(
+                view, hide_index=True, width="stretch",
+                column_order=order,
+                alt="員工總表",
+            )
+        if rows:
+            _export(info, staff)
+        _restore_backup(readonly)
+        for stale in ("staff_add", "staff_edit", "staff_resign", "staff_salary", "staff_renew"):
+            st.session_state.pop(stale, None)
+        person = None
+        action = None
+        if shown:
+            labels_people = [f"{row['employee_no']} {row['name_zh'] or row['name_en']}" for row in shown]
+            choice = st.selectbox("查看或編輯員工", labels_people, key="staff-person")
+            person = shown[labels_people.index(choice)] if choice in labels_people else shown[0]
+            action = _profile(person, info, locked, salary_locked=locked if salary_locked is None else salary_locked)
+        if add_clicked:
+            _clear_dialog_state()
+            _add_dialog(group_key, staff, info)
+        elif person is not None and action == "edit":
+            _clear_dialog_state()
+            _edit_dialog(person, staff, info)
+        elif person is not None and action == "resign":
+            _clear_dialog_state()
+            _resign_dialog(person, info)
+        elif person is not None and action == "renew":
+            _clear_dialog_state()
+            _renew_dialog(person, info)
+        elif person is not None and action == "salary":
+            _clear_dialog_state()
+            _salary_dialog(person, info)
 
 
 def page_staff():

@@ -118,7 +118,12 @@ def _month_progress(info):
         missing_files = []
         rosters_ready = False
     try:
-        names_ready = _names_ready(info)
+        from payroll.ingest.store import load_json
+        names_info = load_json(f"names_status:{info['key']}")
+        if isinstance(names_info, dict) and "ready" in names_info:
+            names_ready = bool(names_info["ready"])
+        else:
+            names_ready = _names_ready(info)
     except SystemExit:
         names_ready = False
     except Exception:
@@ -197,22 +202,42 @@ def _names_ready(info):
 
     A spelling saved last month counts. A new month does not start the list again.
     """
+    roster_left, daka_left, has_any = unmatched_names_status(info, use_cache=False)
+    return has_any and not roster_left and not daka_left
+
+
+def unmatched_names_status(info, use_cache=True):
+    """Return (roster_left, daka_left, has_any_names). Reads grainhr.db cache first when available."""
+    if use_cache:
+        try:
+            from payroll.ingest.store import load_json
+            stored = load_json(f"names_status:{info['key']}")
+            if isinstance(stored, dict) and "roster_left" in stored and "daka_left" in stored:
+                roster_left = list(stored.get("roster_left") or [])
+                daka_left = list(stored.get("daka_left") or [])
+                has_any = bool(stored.get("ready") or roster_left or daka_left)
+                return roster_left, daka_left, has_any
+        except Exception:
+            pass
     from payroll.attendance.daka import daka_names, load_daka
     from payroll.attendance.lateness import link_groups
     from payroll.attendance.matching import unmatched_names
     from payroll.core.excel_io import read_excel
+    from payroll.ingest.store import cached_frame
     from payroll.staff.staff import load_staff, pay_table_path
 
     roster = []
-    days = info["system"] / "days.xlsx"
-    if days.exists():
-        frame = read_excel(days)
-        if frame is not None and "Name" in getattr(frame, "columns", []):
-            roster = sorted({_text(name) for name in frame["Name"] if _text(name)})
+    frame = cached_frame("days", info["key"])
+    if frame is None:
+        days = info["system"] / "days.xlsx"
+        if days.exists():
+            frame = read_excel(days)
+    if frame is not None and "Name" in getattr(frame, "columns", []):
+        roster = sorted({_text(name) for name in frame["Name"] if _text(name)})
     punches = load_daka(info["daka"]) if info["daka"].exists() else {}
     seen = {_text(name) for name in daka_names(punches) if _text(name)}
     if not roster and not seen:
-        return False
+        return [], [], False
     try:
         staff = load_staff()
     except SystemExit:
@@ -227,7 +252,7 @@ def _names_ready(info):
             tables.append(read_excel(path))
     links = link_groups(sorted(set(roster) | seen), staff, tables, part)
     roster_left, daka_left = unmatched_names(roster, seen, links)
-    return not roster_left and not daka_left
+    return roster_left, daka_left, True
 
 
 def mark_late_checked(info):

@@ -6,8 +6,8 @@ from app.components.autopay import offer_autopay
 from app.components.cards import mark_step as _mark, page_header
 from app.components.chips import chip, chips
 from app.components.format import hk
-from app.context import _blocked, _context, _drafts, _month_label, _text
-from app.state import format_pay_date, parse_pay_date, step_status
+from app.context import _blocked, _context, _drafts, _month_label, _text, cached_step_status
+from app.state import format_pay_date, parse_pay_date
 from payroll.core.config import book_info, made_slips, parse_month
 from payroll.core.money import bonus_rule_text
 from payroll.pay.part_time import (
@@ -308,45 +308,47 @@ def step_pay(info, status, draft, readonly):
                         "下載津貼過數 CSV",
                         width="stretch",
                     )
-    with st.expander("其他下載：個人糧單及 Excel 報告"):
-        from app.access import see_pay
-        extra_left, extra_right = st.columns(2, gap="medium")
-        with extra_left:
-            if draft is not None and len(draft) and "staff_id" in draft.columns and not readonly:
-                paid = draft[draft["pay_this"].astype(bool)] if "pay_this" in draft.columns else draft
-                if "book" in paid.columns:
-                    paid = paid[paid["book"].map(lambda book: see_pay(book))]
-                labels = [f"{_text(row.slip_name)}（{_text(row.staff_id)}）" for _, row in paid.iterrows()]
-                ids = [_text(row.staff_id) for _, row in paid.iterrows()]
-                books_for = [_text(row.book) for _, row in paid.iterrows()] if "book" in paid.columns else ["bg"] * len(ids)
-                if labels:
-                    chosen = st.selectbox("個人糧單", labels)
-                    if st.button("製作這個人的糧單", icon=":material/person:"):
-                        index = labels.index(chosen)
-                        _confirm_person(info["key"], books_for[index] or "bg", ids[index], labels[index])
-        with extra_right:
-            report = info["output"] / "payroll_draft.xlsx"
-            if see_pay("admin") and not readonly and st.button("匯出 Excel 報告", icon=":material/description:"):
-                try:
-                    with st.spinner("正在匯出 Excel 報告"):
-                        from payroll.documents.report import write_report
-                        write_report(info)
-                except PermissionError:
-                    st.error("請先關閉 Excel 中的 payroll_draft.xlsx，然後再試。")
-                except SystemExit as error:
-                    st.error(str(error))
-                else:
-                    st.toast("報告已匯出")
-            if see_pay("admin") and report.exists():
-                report_path = report
+    extra_box = st.expander("其他下載：個人糧單及 Excel 報告", on_change="rerun")
+    if extra_box.open:
+        with extra_box:
+            from app.access import see_pay
+            extra_left, extra_right = st.columns(2, gap="medium")
+            with extra_left:
+                if draft is not None and len(draft) and "staff_id" in draft.columns and not readonly:
+                    paid = draft[draft["pay_this"].astype(bool)] if "pay_this" in draft.columns else draft
+                    if "book" in paid.columns:
+                        paid = paid[paid["book"].map(lambda book: see_pay(book))]
+                    labels = [f"{_text(row.slip_name)}（{_text(row.staff_id)}）" for _, row in paid.iterrows()]
+                    ids = [_text(row.staff_id) for _, row in paid.iterrows()]
+                    books_for = [_text(row.book) for _, row in paid.iterrows()] if "book" in paid.columns else ["bg"] * len(ids)
+                    if labels:
+                        chosen = st.selectbox("個人糧單", labels)
+                        if st.button("製作這個人的糧單", icon=":material/person:"):
+                            index = labels.index(chosen)
+                            _confirm_person(info["key"], books_for[index] or "bg", ids[index], labels[index])
+            with extra_right:
+                report = info["output"] / "payroll_draft.xlsx"
+                if see_pay("admin") and not readonly and st.button("匯出 Excel 報告", icon=":material/description:"):
+                    try:
+                        with st.spinner("正在匯出 Excel 報告"):
+                            from payroll.documents.report import write_report
+                            write_report(info)
+                    except PermissionError:
+                        st.error("請先關閉 Excel 中的 payroll_draft.xlsx，然後再試。")
+                    except SystemExit as error:
+                        st.error(str(error))
+                    else:
+                        st.toast("報告已匯出")
+                if see_pay("admin") and report.exists():
+                    report_path = report
 
-                def _report_bytes(target=report_path):
-                    return target.read_bytes()
+                    def _report_bytes(target=report_path):
+                        return target.read_bytes()
 
-                st.download_button(
-                    "下載 Excel 報告", data=_report_bytes, file_name=report.name,
-                    icon=":material/download:", key="report-download", on_click="ignore",
-                )
+                    st.download_button(
+                        "下載 Excel 報告", data=_report_bytes, file_name=report.name,
+                        icon=":material/download:", key="report-download", on_click="ignore",
+                    )
     return draft
 
 def _pt_payout(info, readonly):
@@ -430,29 +432,26 @@ def _pt_payout(info, readonly):
                             st.toast("交易編號已儲存")
                             st.rerun()
                     st.warning(f"{label}未填交易編號。總表上的交易編號會是空白。")
-                ready_key = f"pt-summary-{info['key']}-{company}-{stored}"
-                if st.button(f"準備{label}總表", icon=":material/table_view:", key=f"pt-prep-{company}", width="stretch"):
-                    payload = summary_book(info, company, rows, stored)
-                    st.session_state[ready_key] = payload
+                def _pt_summary_bytes(comp=company, ref=stored, all_rows=rows):
+                    payload = summary_book(info, comp, all_rows, ref)
                     try:
-                        out_path = info["output"] / summary_name(info, company)
+                        out_path = info["output"] / summary_name(info, comp)
                         out_path.parent.mkdir(parents=True, exist_ok=True)
                         out_path.write_bytes(payload)
                     except OSError:
                         pass
-                data = st.session_state.get(ready_key)
-                if data:
-                    st.download_button(
-                        f"下載{label}總表",
-                        data,
-                        file_name=summary_name(info, company),
-                        icon=":material/download:",
-                        key=f"pt-down-{company}",
-                        on_click="ignore",
-                        width="stretch",
-                    )
-                else:
-                    st.caption(f"按「準備{label}總表」後才可以下載。")
+                    return payload
+
+                st.download_button(
+                    f"下載{label}總表（Excel）",
+                    data=_pt_summary_bytes,
+                    file_name=summary_name(info, company),
+                    mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                    icon=":material/table_view:",
+                    key=f"pt-down-{company}",
+                    on_click="ignore",
+                    width="stretch",
+                )
                 if unverified:
                     sample = "、".join(
                         f"{name} {item['date']}（{item['reason']}）"
@@ -518,17 +517,55 @@ def _pt_payout(info, readonly):
                             width="stretch",
                         )
 
+@st.dialog("鎖定本月為已出糧")
+def _confirm_close_month(month_key):
+    from payroll.core.settings_write import set_issued_through
+
+    st.write(f"確定將 **{month_key}** 標記為已出糧？鎖定後本月糧單、出勤與薪金將變為唯讀，不再自動重算。")
+    st.caption("如日後確需更正，管理員仍可在「設定 → 月份鎖定管理」解鎖。")
+    if st.button("確定鎖定", type="primary", key=f"confirm-close-{month_key}"):
+        try:
+            set_issued_through(month_key)
+        except SystemExit as error:
+            st.error(str(error))
+            return
+        st.toast(f"已鎖定 {month_key} 為已出糧")
+        st.rerun()
+
+
+def _month_close_panel(info):
+    from app.access import current_role
+    from payroll.core.settings import is_private
+
+    if current_role() != "admin" or not is_private():
+        return
+    box = st.expander("月結鎖定（管理員）", on_change="rerun")
+    if not box.open:
+        return
+    with box:
+        books_present = [b for b in ("bg", "md", "admin") if pay_table_path(b).exists()]
+        slips_done = sum(1 for b in books_present if made_slips(book_info(info, b)) is not None)
+        pt_bg_ref = pt_reference(info, "bg")
+        pt_md_ref = pt_reference(info, "md")
+        chips([
+            (f"全職糧單 {slips_done}/{len(books_present)}", "ok" if slips_done == len(books_present) else "todo"),
+            ("兼職交易編號已填" if (pt_bg_ref or pt_md_ref) else "兼職交易編號未填", "ok" if (pt_bg_ref or pt_md_ref) else "muted"),
+        ])
+        st.caption("完成全職、兼職出糧及 eMPF 申報後，可鎖定本月以防誤改。")
+        if st.button(f"鎖定 {info['key']} 為已出糧", icon=":material/lock:", key=f"close-month-{info['key']}"):
+            _confirm_close_month(info["key"])
+
+
 def page_payout():
     from app.views.records import render_month_archive
     from payroll.core.history import is_issued
     info, readonly, draft, staff, table = _context(steps=True, edit=True)
-    page_header("出糧", _month_label(info["key"]), purpose="選出糧日期、製作糧單，以及下載銀行過數檔案。")
+    page_header("出糧", _month_label(info["key"]), purpose="製作糧單、下載銀行過數 CSV，以及匯出 eMPF 供款檔。")
     if is_issued(info["key"]):
         st.info("這個月已出糧。以下為已保存的糧單及考勤檔案，只供下載。")
         render_month_archive(info)
         return
-    slips_ready = bool(st.session_state.get("slips_ready"))
-    status = step_status(info, draft, staff, table, slips_ready=slips_ready)
+    status = cached_step_status(info, draft, staff, table)
     section = st.segmented_control(
         "出糧類型",
         ["全職出糧", "兼職出糧", "提前出糧", "MPF 供款"],
@@ -547,6 +584,7 @@ def page_payout():
         empf_section(info, draft, staff, readonly)
     else:
         step_pay(info, status, draft, readonly)
+    _month_close_panel(info)
     archive = st.expander("已保存檔案及薪金調整紀錄", on_change="rerun")
     if archive.open:
         with archive:

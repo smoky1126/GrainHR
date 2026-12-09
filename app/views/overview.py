@@ -1,14 +1,14 @@
+"""Monthly command center: workflow progress, cost breakdown, and per-book readiness."""
+
 import pandas as pd
 import streamlit as st
 
-from app.components.cards import empty_state, kpi, mark_step, page_header
+from app.components.cards import empty_state, kpi, page_header
 from app.components.chips import chips
 from app.components.format import hk
-from app.context import _blocked, _context, _month_label
-from app.state import step_status
+from app.context import _blocked, _context, _month_label, cached_step_status
 from payroll.core.config import book_info, made_slips
 
-_mark = mark_step
 
 def _next_page(status, waiting):
     if status["daka"] != "done":
@@ -19,13 +19,14 @@ def _next_page(status, waiting):
         return "screens/review.py", "去審核"
     return "screens/payout.py", "去出糧"
 
+
 def _issued_view(info):
     """Salary figures copied once from the slips that were already issued."""
     from app.access import current_role
     from payroll.core.labels import BOOKS
     from payroll.pay.issued import load_issued, visible_issued
 
-    with st.spinner("正在讀取已發出的糧單，第一次會稍慢。"):
+    with st.spinner("正在讀取已發出的糧單…"):
         frame = visible_issued(load_issued(info), current_role())
     if frame is None or not len(frame):
         empty_state(
@@ -35,7 +36,7 @@ def _issued_view(info):
             "screens/payout.py",
         )
         return
-    st.caption("這是已發出糧單的數字，不能在這裡修改。")
+    st.caption("以下為已發出糧單之存檔數字，只供查看。")
     show = frame.copy()
     show["糧單"] = show["book"].map(lambda book: BOOKS.get(str(book), str(book)))
     names = show["name_zh"].astype(str).str.strip()
@@ -46,6 +47,7 @@ def _issued_view(info):
         kpi("人數", f"{len(show)} 人", "已發出糧單", "info")
     with columns[1]:
         kpi("淨薪金", hk(net), "已發出糧單合計", "ok")
+    st.space("small")
     st.dataframe(
         show[["糧單", "姓名", "basic_salary", "net", "mpf_employee", "mpf_employer"]],
         column_config={
@@ -84,22 +86,46 @@ def _pt_summary(info):
     return len(people), transfer, emp_mpf, er_mpf, unverified, len(checks)
 
 
+def _workflow_strip(info, status, waiting_all, pt_unverified):
+    """Single source of truth for the monthly payroll workflow progress."""
+    from app.state import unmatched_names_status
+
+    roster_left, daka_left, _has_any = unmatched_names_status(info)
+    unmatched = len(roster_left) + len(daka_left)
+    steps = [
+        ("1. 出勤與配對", status["daka"] == "done" and unmatched == 0, "screens/attendance.py", f"欠 {unmatched} 配對" if unmatched else None),
+        ("2. 審核例外", waiting_all == 0 and pt_unverified == 0 and status["daka"] == "done", "screens/review.py", f"待審 {waiting_all + pt_unverified}" if (waiting_all + pt_unverified) else None),
+        ("3. 薪金確認", status["joiners"] == "done" and status["salary"] == "done", "screens/salary.py", f"新同事 {status['joiner_count']}" if status.get("joiner_count") else None),
+        ("4. 製作出糧", status["pay"] == "done", "screens/payout.py", None),
+    ]
+    with st.container(border=True):
+        cols = st.columns(4, gap="small")
+        for col, (title, done, page, hint) in zip(cols, steps):
+            with col:
+                if done:
+                    st.badge(title, icon=":material/check_circle:", color="green")
+                elif hint:
+                    st.badge(f"{title} · {hint}", icon=":material/pending:", color="orange")
+                else:
+                    st.badge(title, icon=":material/radio_button_unchecked:", color="gray")
+                st.page_link(page, label="開啟", icon=":material/arrow_forward:")
+
+
 def page_overview():
     from app.access import books as visible_books
     from app.components.charts import payroll_breakdown_bars
     from payroll.core.history import is_issued
 
     info, _readonly, draft, staff, table = _context(steps=True)
-    slips_ready = bool(st.session_state.get("slips_ready"))
-    status = step_status(info, draft, staff, table, slips_ready=slips_ready)
-    page_header("總覽", _month_label(info["key"]), purpose="一目了然掌握全職及兼職支出與出糧進度。")
+    status = cached_step_status(info, draft, staff, table)
+    page_header("總覽", _month_label(info["key"]), purpose="掌握本月出糧進度、全職及兼職支出結構。")
     if is_issued(info["key"]) and not (info["folder"] / "payroll_draft.xlsx").exists():
         _issued_view(info)
         return
     if draft is None or "book" not in getattr(draft, "columns", []):
         empty_state(
             "未有計算結果",
-            "請先到出勤頁同步打卡和更表。",
+            "請先到出勤紀錄確認打卡和更表同步。",
             "前往出勤紀錄",
             "screens/attendance.py",
         )
@@ -129,15 +155,18 @@ def page_overview():
         if made_slips(book_info(info, book)) is not None:
             made += 1
 
+    if not is_issued(info["key"]):
+        _workflow_strip(info, status, waiting_all, pt_unverified)
+
     pending_total = waiting_all + pt_unverified
     cards = (
-        ("本月出糧人數", f"{ft_count + pt_count} 人", f"全職 {ft_count} · 兼職 {pt_count}", "info"),
-        ("本月總過數", hk(total_outflow), f"淨薪金 {hk(net_all)} · 津貼 {hk(allow_all)}", "ok"),
+        ("出糧人數", f"{ft_count + pt_count} 人", f"全職 {ft_count} · 兼職 {pt_count}", "info"),
+        ("本月總過數", hk(total_outflow), f"淨薪 {hk(net_all)} · 津貼 {hk(allow_all)}", "ok"),
         ("強積金合計", hk(total_mpf), f"僱主供款 {hk(total_er_mpf)}", "info"),
         (
-            "待審核 / 核對",
+            "待處理項目",
             f"{pending_total} 項" if pending_total else f"{made} / {len(shown_books)} 糧單",
-            f"全職 {waiting_all} 人 · 兼職 {pt_unverified} 筆" if pending_total else "已全部批准，可出糧",
+            f"全職 {waiting_all} · 兼職 {pt_unverified}" if pending_total else "已全部批准，可出糧",
             "block" if pending_total else "ok",
         ),
     )
@@ -146,7 +175,7 @@ def page_overview():
         with column:
             kpi(label, value, note, tone)
 
-    st.write("")
+    st.space("small")
     cost_rows = []
     book_cards = []
     for book, label in shown_books.items():
@@ -179,7 +208,7 @@ def page_overview():
             "title": label,
             "chips": card_chips,
             "ratio": ratio,
-            "progress": f"審核 {done_n}/{total_n}" if total_n else "沒有待審核的人",
+            "progress": f"審核 {done_n}/{total_n}" if total_n else "無待審核項目",
             "path": path,
             "link": link,
         })
@@ -209,11 +238,9 @@ def page_overview():
     if cost_rows:
         with st.container(border=True):
             st.markdown("**各糧單本月支出結構**")
-            payroll_breakdown_bars(pd.DataFrame(cost_rows), height=270)
-            st.caption("顯示可見糧單之淨薪金、津貼及強積金合計（未計未批准的改動）。")
+            payroll_breakdown_bars(pd.DataFrame(cost_rows), height=265)
 
-    st.write("")
-    st.markdown("**各糧單進度**")
+    st.space("small")
     cols_per_row = min(3, max(1, len(book_cards)))
     for start in range(0, len(book_cards), cols_per_row):
         row_items = book_cards[start : start + cols_per_row]

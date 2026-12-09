@@ -127,27 +127,29 @@ def _pt_verify_panel(info, company, shown, readonly, key_prefix="salary"):
 
 
 def _pt_editor(info, readonly):
-    st.markdown("**兼職薪金**")
-    st.caption(
-        f"兼職不計入全職糧單。{PT_BOOKS['bg']}和 {PT_BOOKS['md']}各有自己的交易編號。"
-        "工時按實際打卡計算，以 0.25 小時（15 分鐘）為單位；早於更表時間上班不加時，打卡與更表不符須先核對。"
-        "未滿 60 日，或薪金不足 $7,100，僱員強積金是 0。僱主強積金仍是薪金的 5%，除非選了不扣強積金。"
-        "其他時數用來加減工時，例如無薪休息。"
-    )
     try:
         rows = pt_rows(info)
     except SystemExit as error:
         st.error(str(error))
         return
     pt_labels = list(PT_BOOKS.values())
-    chosen = st.segmented_control(
-        "兼職糧單",
-        pt_labels,
-        default=pt_labels[0],
-        required=True,
-        key="pt-book",
-        label_visibility="collapsed",
-    ) or pt_labels[0]
+    top_row = st.columns([2.2, 1.0], vertical_alignment="center")
+    with top_row[0]:
+        chosen = st.segmented_control(
+            "兼職糧單",
+            pt_labels,
+            default=pt_labels[0],
+            required=True,
+            key="pt-book",
+            label_visibility="collapsed",
+        ) or pt_labels[0]
+    with top_row[1]:
+        with st.container(horizontal=True, horizontal_alignment="right"):
+            with st.popover("兼職計薪規則", icon=":material/help:"):
+                st.caption(
+                    f"兼職獨立過數（{PT_BOOKS['bg']}與 {PT_BOOKS['md']}各有交易編號）。"
+                    "工時按實際打卡以 0.25 小時為單位，不計加班。未滿 60 日或薪金不足 $7,100 免僱員強積金；僱主強積金為 5%（不扣強積金者除外）。"
+                )
     company = next(key for key, label in PT_BOOKS.items() if label == chosen)
     shown = [row for row in rows if row["company"] == company]
     if not shown:
@@ -158,15 +160,20 @@ def _pt_editor(info, readonly):
     paid_pt = [row for row in shown if row.get("pay_this") == "Y"]
     pt_transfer = sum(float(row.get("transfer") or 0) for row in paid_pt)
     pt_er_mpf = sum(float(row.get("employer_mpf") or 0) for row in paid_pt)
+    unverified_n = sum(int(row.get("unverified") or 0) for row in paid_pt)
     pt_cols = st.columns(3)
     with pt_cols[0]:
-        kpi("本月出糧人數", f"{len(paid_pt)} / {len(shown)} 人", chosen, "info")
+        kpi("出糧人數", f"{len(paid_pt)} / {len(shown)} 人", chosen, "info")
     with pt_cols[1]:
         kpi("過數合計", hk(pt_transfer), "扣除僱員強積金後", "ok")
     with pt_cols[2]:
         kpi("僱主強積金", hk(pt_er_mpf), "按計薪方式計算", "muted")
-    st.write("")
-    _pt_verify_panel(info, company, shown, readonly)
+    st.space("small")
+    if any(row.get("carried_over") for row in shown):
+        st.caption("已自動沿用上月時薪、強積金及銀行設定，可直接在下表修改並儲存。")
+    if unverified_n:
+        st.warning(f"有 {unverified_n} 筆兼職打卡異常尚未核對，請於「審核 → 兼職」完成核對後再過數。")
+        st.page_link("screens/review.py", label="前往審核核對兼職工時", icon=":material/fact_check:")
     frame, scheme_options = _pt_frame(shown)
     locked = ["employee_no", "name", "hours", "salary", "employer_mpf", "employee_mpf", "transfer"]
     with st.form(f"pt-form-{info['key']}-{company}"):
@@ -397,12 +404,14 @@ def _salary_editor(info, readonly):
                 label, disabled=locked, pinned=pinned, help=help_text,
                 **({"width": "medium"} if pinned else {}),
             )
-    st.caption(
-        "員工編號、姓名、基本薪金，以及本地或內地勞工，跟員工總表。要改請到員工總表（調整薪金）。"
-        + (("租金、水費和電費請填實額。" if utilities else "租金請填實額。水費和電費由員工自己交，不在糧單扣。") if mainland else "")
-        + "交通津貼和健康津貼填每月實額。"
-        + (f"本地員工每月例假 {LOCAL_REST_DAYS} 日，上月有病假則少 1 日。" if fixed_rest else "")
-    )
+    with st.container(horizontal=True, horizontal_alignment="right"):
+        with st.popover("欄位說明", icon=":material/help:"):
+            st.caption(
+                "員工編號、姓名及基本月薪來自員工總表（調整薪金請到員工總表）。"
+                + (("租金、水費及電費填實額。" if utilities else "租金填實額；水電由員工自理。") if mainland else "")
+                + "交通及健康津貼填每月實額。"
+                + (f"本地員工每月例假 {LOCAL_REST_DAYS} 日，上月病假少 1 日。" if fixed_rest else "")
+            )
     view_key = "-".join(books) + ("-mainland" if mainland else "")
     with st.form(f"pay-form-{info['key']}-{view_key}"):
         edited = st.data_editor(

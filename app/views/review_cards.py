@@ -41,11 +41,11 @@ def _confirm_approve_all(month_key, pairs, skipped):
     st.rerun()
 
 @st.cache_data(ttl=600, max_entries=6, show_spinner=False)
-def _cached_lunch_alerts(month_key, daka_stamp, days_stamp):
+def _cached_lunch_alerts(month_key, daka_stamp, days_stamp, limit):
     del daka_stamp, days_stamp
     import pandas as pd
     from app.views.attendance import _load_month_days
-    from payroll.attendance.daka import LUNCH_ALERT_MINUTES, lunch_alerts_from_days, punch_logs
+    from payroll.attendance.daka import lunch_alerts_from_days, punch_logs
     from payroll.attendance.lateness import add_punch_counts
 
     info = parse_month(month_key)
@@ -55,10 +55,17 @@ def _cached_lunch_alerts(month_key, daka_stamp, days_stamp):
     if info["daka"].exists() and ("DAKA clocks" not in days.columns or days["DAKA clocks"].astype(str).str.strip().eq("").all()):
         logs = punch_logs(info["daka"])
         days = add_punch_counts(days, {k: len(v) for k, v in logs.items()}, logs)
-    return lunch_alerts_from_days(days, limit=LUNCH_ALERT_MINUTES)
+    return lunch_alerts_from_days(days, limit=limit)
 
 
 def _month_lunch_alerts(info):
+    from payroll.core.settings import lunch_alert_minutes
+    from payroll.ingest.store import cached_frame
+
+    limit = lunch_alert_minutes()
+    stored = cached_frame("lunch_alerts", info["key"])
+    if isinstance(stored, dict) and stored.get("rows") is not None:
+        return stored["rows"]
     try:
         daka_stamp = info["daka"].stat().st_mtime_ns if info["daka"].exists() else None
     except OSError:
@@ -68,23 +75,23 @@ def _month_lunch_alerts(info):
         days_stamp = days_path.stat().st_mtime_ns if days_path.exists() else None
     except OSError:
         days_stamp = None
-    return _cached_lunch_alerts(info["key"], daka_stamp, days_stamp)
+    return _cached_lunch_alerts(info["key"], daka_stamp, days_stamp, limit)
 
 
 def _render_lunch_alerts_tab(alerts):
     from app.components.cards import kpi
-    from payroll.attendance.daka import LUNCH_ALERT_MINUTES
+    from payroll.core.settings import lunch_alert_minutes
 
+    limit = lunch_alert_minutes()
     st.caption(
-        f"生產及零售（全職及兼職，不含寫字樓）午膳超過 {LUNCH_ALERT_MINUTES} 分鐘（1 小時 + 5 分鐘寬限）的紀錄。"
-        "僅作提示，不會自動扣薪，亦不會阻擋批准出糧。"
+        f"生產及零售（全職及兼職，不含寫字樓）午膳超過 {limit} 分鐘的紀錄；僅作提示，不扣薪、不阻擋出糧。"
     )
     if alerts is None or not len(alerts):
-        st.success(f"這個月生產及零售暫時沒有午膳超過 {LUNCH_ALERT_MINUTES} 分鐘的紀錄。")
+        st.success(f"這個月生產及零售暫時沒有午膳超過 {limit} 分鐘的紀錄。")
         return
     c1, c2, c3 = st.columns(3)
     with c1:
-        kpi("超時次數", f"{len(alerts)} 次", f"超過 {LUNCH_ALERT_MINUTES} 分鐘", "warn")
+        kpi("超時次數", f"{len(alerts)} 次", f"超過 {limit} 分鐘", "warn")
     with c2:
         kpi("涉及同事", f"{alerts['姓名'].nunique()} 人", "生產及零售（FT + PT）", "info")
     with c3:
@@ -270,8 +277,7 @@ def _review_one(info, book, rows, readonly):
             )
             or ""
         ).strip().lower()
-    labels = []
-    ids = []
+    items = []
     for _, row in rows.iterrows():
         staff_id = _text(row.staff_id)
         if not staff_id:
@@ -280,16 +286,15 @@ def _review_one(info, book, rows, readonly):
         shop = _text(row.get("department"))
         if query and query not in name.lower() and query not in shop.lower():
             continue
-        ids.append(staff_id)
         approved = _text(row.approved).upper() in {"Y", "是"}
         if approved:
-            mark = "✓ "
+            priority, mark = 3, "✓ "
         elif _cctv_pending(row) or _absence_pending(row):
-            mark = "🔴 "
+            priority, mark = 0, "🔴 "
         elif _ot_pending(row) or _office_late_pending(row):
-            mark = "🟠 "
+            priority, mark = 1, "🟠 "
         else:
-            mark = "● "
+            priority, mark = 2, "● "
         issue = chinese_note(row.review)
         if not issue:
             early_m = int(_number(row.get("early_mins_detected")))
@@ -304,7 +309,10 @@ def _review_one(info, book, rows, readonly):
                 issue = "有加班"
         if len(issue) > 26:
             issue = issue[:26] + "…"
-        labels.append(f"{mark}{name} · {shop} · {issue}".strip(" ·"))
+        items.append((priority, name, staff_id, f"{mark}{name} · {shop} · {issue}".strip(" ·")))
+    items.sort(key=lambda item: (item[0], item[1]))
+    ids = [item[2] for item in items]
+    labels = [item[3] for item in items]
     if not labels:
         with left:
             st.caption("沒有符合條件的同事。")
@@ -543,10 +551,9 @@ def _clock_panel(booked, draft, row, book, staff_id, readonly):
     if readonly:
         st.caption(f"遲到確認：{current}")
         return
-    choice = st.radio(
-        "遲到確認", labels, index=labels.index(current),
-        horizontal=True, key=f"time-{book}-{staff_id}",
-    )
+    choice = st.segmented_control(
+        "遲到確認", labels, default=current, required=True, key=f"time-{book}-{staff_id}",
+    ) or current
     if codes[choice] == stored or not st.button("儲存遲到確認", key=f"time-save-{book}-{staff_id}"):
         return
     save_one(booked, staff_id, {"time_choice": codes[choice]})
@@ -573,10 +580,9 @@ def _office_slip_late(booked, draft, row, book, staff_id, readonly):
     if readonly:
         st.caption(f"糧單：{current}")
         return
-    choice = st.radio(
-        "是否印在糧單", labels, index=labels.index(current),
-        horizontal=True, key=f"slip-late-{book}-{staff_id}",
-    )
+    choice = st.segmented_control(
+        "是否印在糧單", labels, default=current, required=True, key=f"slip-late-{book}-{staff_id}",
+    ) or current
     if codes[choice] == stored or not st.button("儲存遲到決定", key=f"slip-late-save-{book}-{staff_id}"):
         return
     save_one(booked, staff_id, {"slip_late": codes[choice]})
@@ -689,10 +695,10 @@ def _problem_card(info, book, staff_id, readonly):
         if history:
             st.caption(f"本季已累積：{history}。本月勤工獎 {hk(row.get('bonus'))}。")
         if "已累積，未發放" in _text(row.get("review")) and not readonly:
-            choice = st.radio(
+            choice = st.segmented_control(
                 "離職前已累積的勤工獎", ["未決定", "發放", "不發放"],
-                horizontal=True, key=f"leaver-bonus-{book}-{staff_id}",
-            )
+                default="未決定", required=True, key=f"leaver-bonus-{book}-{staff_id}",
+            ) or "未決定"
             if choice != "未決定" and st.button("儲存勤工獎決定", key=f"leaver-save-{book}-{staff_id}"):
                 save_one(booked, staff_id, {"bonus_leaver": "pay" if choice == "發放" else "skip"})
                 st.session_state["dirty"] = True
@@ -702,10 +708,10 @@ def _problem_card(info, book, staff_id, readonly):
         detected = _number(row.ot_hours_detected)
         if detected > 0 and not readonly:
             stored = "支薪" if _text(row.ot_choice) in {"Pay", "支薪"} else "補鐘"
-            choice = st.radio(
-                "加班", ["補鐘", "支薪"], index=0 if stored == "補鐘" else 1,
-                horizontal=True, key=f"ot-{book}-{staff_id}",
-            )
+            choice = st.segmented_control(
+                "加班處理", ["補鐘", "支薪"], default=stored, required=True,
+                key=f"ot-{book}-{staff_id}",
+            ) or stored
             paid_hours = None
             if choice == "支薪":
                 current = _number(row.ot_hours_paid) or detected

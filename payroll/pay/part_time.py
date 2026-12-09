@@ -148,12 +148,13 @@ def load_pt(info):
         key = None
     if key is not None and _PT.get("key") == key:
         return _PT["lines"].copy(), _PT["meta"].copy()
+    from payroll.core.excel_io import read_excel
     try:
-        lines = pd.read_excel(path, sheet_name="lines", engine="openpyxl")
+        lines = read_excel(path, sheet_name="lines")
     except ValueError:
         lines = pd.DataFrame(columns=PT_COLUMNS)
     try:
-        meta = pd.read_excel(path, sheet_name="meta", engine="openpyxl")
+        meta = read_excel(path, sheet_name="meta")
     except ValueError:
         meta = pd.DataFrame([{"bg_reference": "", "md_reference": ""}])
     for column in PT_COLUMNS:
@@ -172,12 +173,13 @@ def load_pt(info):
 
 
 def _load_checks_frame(path):
+    from payroll.core.excel_io import read_excel
     from payroll.pay.pt_verify import CHECK_COLUMNS
 
     if not path.exists():
         return pd.DataFrame(columns=CHECK_COLUMNS)
     try:
-        frame = pd.read_excel(path, sheet_name="checks", engine="openpyxl")
+        frame = read_excel(path, sheet_name="checks")
     except ValueError:
         return pd.DataFrame(columns=CHECK_COLUMNS)
     for col in CHECK_COLUMNS:
@@ -356,7 +358,8 @@ def _load_facts(info, facts):
     path = info["system"] / "daily_facts.xlsx"
     if not path.exists():
         return pd.DataFrame(columns=["name", "date", "roster"])
-    return pd.read_excel(path, engine="openpyxl")
+    from payroll.core.excel_io import read_excel
+    return read_excel(path)
 
 
 def _load_days(info, days):
@@ -370,7 +373,8 @@ def _load_days(info, days):
     if not path.exists():
         return None
     try:
-        return pd.read_excel(path, engine="openpyxl")
+        from payroll.core.excel_io import read_excel
+        return read_excel(path)
     except Exception:
         return None
 
@@ -461,6 +465,54 @@ def _shop_label(department, company):
     return text.split("-")[0].strip().split()[0]
 
 
+def _prior_month_keys(year, month, count=6):
+    keys = []
+    y, m = int(year), int(month)
+    for _ in range(count):
+        m -= 1
+        if m == 0:
+            m = 12
+            y -= 1
+        keys.append(f"{y:04d}-{m:02d}")
+    return keys
+
+
+def prior_pt_defaults(info, max_back=6):
+    """Carry over per-employee rate/scheme/bank/account from the latest prior month's pay_table_pt.xlsx.
+
+    Never copies extra_hours, extra_amount, extra_note, checks, or transaction references.
+    """
+    from payroll.core.config import parse_month
+
+    defaults = {}
+    if not isinstance(info, dict) or not info.get("year") or not info.get("month"):
+        return defaults
+    for key in _prior_month_keys(info["year"], info["month"], max_back):
+        try:
+            prev_info = parse_month(key)
+        except Exception:
+            continue
+        prev_path = pt_path(prev_info)
+        if not prev_path.is_file():
+            continue
+        prev_lines, _meta = load_pt(prev_info)
+        for row in prev_lines.to_dict("records"):
+            emp = _text(row.get("employee_no"))
+            if not emp or emp in defaults:
+                continue
+            scheme = SCHEME_STORED.get(_text(row.get("scheme")), _text(row.get("scheme")) or "mpf")
+            if scheme not in {"mpf", "none"}:
+                scheme = "mpf"
+            defaults[emp] = {
+                "rate": _num(row.get("rate"), 60),
+                "scheme": scheme,
+                "bank": _text(row.get("bank")),
+                "account": _text(row.get("account")),
+                "source_month": key,
+            }
+    return defaults
+
+
 def build_pt(info, staff, facts=None, lines=None, days=None):
     """One row per part-time person employed this month."""
     from payroll.pay.pt_verify import pt_days_and_checks
@@ -468,8 +520,10 @@ def build_pt(info, staff, facts=None, lines=None, days=None):
     use_days = days is not None or facts is None
     facts = _load_facts(info, facts)
     days_frame = _load_days(info, days) if use_days else None
+    carry_defaults = {}
     if lines is None:
         lines, _meta = load_pt(info)
+        carry_defaults = prior_pt_defaults(info)
     saved_checks = load_pt_checks(info) if days_frame is not None else {}
     saved = {_text(row.get("employee_no")): row for row in lines.to_dict("records")}
     people = staff[employed_in(staff, info) & staff["part_time"]].to_dict("records")
@@ -491,14 +545,20 @@ def build_pt(info, staff, facts=None, lines=None, days=None):
     for person in people:
         number = _text(person.get("employee_no"))
         company = pt_company(person)
-        stored = saved.get(number, {})
-        scheme = SCHEME_STORED.get(_text(stored.get("scheme")), _text(stored.get("scheme")) or "mpf")
+        stored = saved.get(number)
+        inherited = carry_defaults.get(number) if stored is None else None
+        carried_over = inherited is not None
+        base = stored if stored is not None else (inherited or {})
+        scheme = SCHEME_STORED.get(_text(base.get("scheme")), _text(base.get("scheme")) or "mpf")
         if scheme not in {"mpf", "none"}:
             scheme = "mpf"
-        rate = Decimal(str(_num(stored.get("rate"), 60)))
-        extra = Decimal(str(_num(stored.get("extra_hours"), 0)))
-        extra_amt = Decimal(str(_num(stored.get("extra_amount"), 0)))
-        pay = _text(stored.get("pay_this")) != "N" and number not in paid_early
+        fallback_rate = _num(person.get("salary"), 60)
+        if fallback_rate <= 0:
+            fallback_rate = 60.0
+        rate = Decimal(str(_num(base.get("rate"), fallback_rate)))
+        extra = Decimal(str(_num((stored or {}).get("extra_hours"), 0)))
+        extra_amt = Decimal(str(_num((stored or {}).get("extra_amount"), 0)))
+        pay = _text((stored or {}).get("pay_this")) != "N" and number not in paid_early
         if days_frame is not None and not days_frame.empty:
             day_map, checks, day_punches = pt_days_and_checks(
                 days_frame, linked.get(number, []), info["year"], info["month"],
@@ -532,7 +592,7 @@ def build_pt(info, staff, facts=None, lines=None, days=None):
             "total_hours": float(total_hours),
             "extra_hours": float(extra),
             "extra_amount": float(extra_amt),
-            "extra_note": _text(stored.get("extra_note")),
+            "extra_note": _text((stored or {}).get("extra_note")),
             "rate": float(rate),
             "scheme": scheme,
             "pay_this": "Y" if pay else "N",
@@ -540,8 +600,9 @@ def build_pt(info, staff, facts=None, lines=None, days=None):
             "employer_mpf": employer,
             "employee_mpf": employee,
             "transfer": transfer,
-            "bank": _text(stored.get("bank")),
-            "account": _text(stored.get("account")),
+            "bank": _text(base.get("bank")),
+            "account": _text(base.get("account")),
+            "carried_over": carried_over,
             "days": {day: float(amount) for day, amount in day_map.items()},
             "day_punches": day_punches,
             "checks": checks,

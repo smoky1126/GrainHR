@@ -16,23 +16,18 @@ def _pages():
     # This folder must not be named pages. Streamlit would then use the file
     # names as the menu and drop these titles when a page is refreshed.
     return {
-        "每日": [
+        "日常": [
             st.Page("screens/today.py", title="今日出勤", icon=":material/today:", default=True),
         ],
-        "員工": [
-            st.Page("screens/staff.py", title="員工總表", icon=":material/groups:"),
-            st.Page("screens/leave.py", title="假期", icon=":material/beach_access:"),
-            st.Page("screens/names.py", title="名字配對", icon=":material/link:"),
-        ],
         "每月出糧": [
+            st.Page("screens/overview.py", title="總覽", icon=":material/dashboard:"),
             st.Page("screens/attendance.py", title="出勤紀錄", icon=":material/calendar_month:"),
             st.Page("screens/review.py", title="審核", icon=":material/fact_check:"),
             st.Page("screens/salary.py", title="薪金表", icon=":material/table:"),
             st.Page("screens/payout.py", title="出糧", icon=":material/payments:"),
-            st.Page("screens/overview.py", title="總覽", icon=":material/dashboard:"),
         ],
-        "系統": [
-            st.Page("screens/guide.py", title="使用說明", icon=":material/menu_book:"),
+        "人事與系統": [
+            st.Page("screens/staff.py", title="員工總表", icon=":material/groups:"),
             st.Page("screens/settings.py", title="設定", icon=":material/settings:"),
         ],
     }
@@ -69,8 +64,8 @@ def _presence_month():
 
 @st.fragment(run_every="60s")
 def _who_is_here():
-    """Heartbeat plus the people using GrainHR in the last few minutes."""
-    from app.presence import active, ago, beat
+    """Lightweight 1-line heartbeat + active users indicator in the sidebar."""
+    from app.presence import active, beat
 
     page = st.session_state.get("grainhr-page") or ""
     try:
@@ -78,19 +73,15 @@ def _who_is_here():
         people = active()
     except OSError:
         people = []
+    if not people:
+        return
+    names = "、".join(
+        str(person.get("name") or person.get("user") or "—")
+        for person in people[:4]
+    )
+    extra = f" 等 {len(people)} 人" if len(people) > 4 else ""
     with st.sidebar:
-        st.markdown("**現在使用中**")
-        if not people:
-            st.caption("暫時沒有人在線。")
-            return
-        for person in people:
-            bits = [person.get("name") or person.get("user") or "—", person.get("page") or "—"]
-            if person.get("month"):
-                bits.append(person["month"])
-            when = person.get("when")
-            if when is not None:
-                bits.append(ago(when))
-            st.caption(" · ".join(str(bit) for bit in bits if bit))
+        st.caption(f"在線：{names}{extra}")
 
 
 def main():

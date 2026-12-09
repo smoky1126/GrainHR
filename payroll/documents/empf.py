@@ -91,9 +91,54 @@ def template_path():
     return home() / "data" / "templates" / "empf_template_v1_5_1.xlsx"
 
 
+EMPF_MEMBER_COLUMNS = ["employee_no", "hkid", "mpf_join_date", "member_account_no", "note"]
+
+
 def empf_members_path():
     """Separate MPF-only member record overrides (never alters HR 員工總表 join dates)."""
     return home() / "data" / "empf_members.xlsx"
+
+
+def load_empf_members_frame(path=None):
+    """Load raw empf_members.xlsx as a clean string DataFrame for the in-app override editor."""
+    from payroll.core.excel_io import read_excel
+
+    target = Path(path) if path else empf_members_path()
+    if not target.is_file():
+        return pd.DataFrame(columns=EMPF_MEMBER_COLUMNS)
+    try:
+        frame = read_excel(target, dtype=str)
+    except Exception:
+        return pd.DataFrame(columns=EMPF_MEMBER_COLUMNS)
+    out = pd.DataFrame()
+    for col in EMPF_MEMBER_COLUMNS:
+        if col in frame.columns:
+            out[col] = frame[col].map(_text)
+        else:
+            out[col] = ""
+    return out
+
+
+def save_empf_members_frame(frame, path=None):
+    """Save edited MPF-only overrides to data/empf_members.xlsx (drops fully blank rows)."""
+    from payroll.core.excel_io import save_excel
+
+    target = Path(path) if path else empf_members_path()
+    rows = []
+    for rec in frame.to_dict("records") if frame is not None else []:
+        cleaned = {col: _text(rec.get(col)) for col in EMPF_MEMBER_COLUMNS}
+        if cleaned["hkid"]:
+            cleaned["hkid"] = clean_hkid(cleaned["hkid"])
+        if cleaned["member_account_no"]:
+            cleaned["member_account_no"] = re.sub(r"\D", "", cleaned["member_account_no"])
+        if cleaned["mpf_join_date"]:
+            parsed = _as_date(cleaned["mpf_join_date"])
+            if parsed is not None:
+                cleaned["mpf_join_date"] = parsed.isoformat()
+        if any(cleaned.values()):
+            rows.append(cleaned)
+    out = pd.DataFrame(rows, columns=EMPF_MEMBER_COLUMNS)
+    return save_excel(target, out)
 
 
 def load_empf_members(path=None):
@@ -101,13 +146,9 @@ def load_empf_members(path=None):
 
     Returns (by_emp, by_hkid) mapping to {'mpf_join_date': date|None, 'member_account_no': str}.
     """
-    target = Path(path) if path else empf_members_path()
+    frame = load_empf_members_frame(path)
     by_emp, by_hkid = {}, {}
-    if not target.is_file():
-        return by_emp, by_hkid
-    try:
-        frame = pd.read_excel(target, engine="openpyxl", dtype=str)
-    except Exception:
+    if frame.empty:
         return by_emp, by_hkid
     for _, rec in frame.iterrows():
         emp = _text(rec.get("employee_no"))

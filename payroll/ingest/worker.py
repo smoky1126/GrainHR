@@ -296,12 +296,127 @@ def _store_page_cache(key, refresh):
     except SystemExit:
         return False
     wrote = False
-    for name, keep in (("carry", _store_carry), ("sheet", _store_sheets)):
+    for name, keep in (
+        ("carry", _store_carry),
+        ("sheet", _store_sheets),
+        ("names", _store_names_status),
+        ("lunch", _store_lunch_alerts),
+    ):
         try:
             wrote = keep(info, refresh) or wrote
         except (Exception, SystemExit) as error:
             print(f"GRAINHR_INGEST {name} {key} not stored: {error}", flush=True)
     return wrote
+
+
+def _store_names_status(info, refresh):
+    """Pre-compute unmatched roster/DAKA names so Today and Attendance skip Excel reads."""
+    from payroll.attendance.daka import daka_names, load_daka
+    from payroll.attendance.lateness import link_groups
+    from payroll.attendance.matching import unmatched_names
+    from payroll.core.coerce import as_text
+    from payroll.core.excel_io import file_stamp, read_excel
+    from payroll.core.settings import name_aliases
+    from payroll.staff.staff import load_staff, pay_table_path
+    from payroll.staff.store import revision as staff_rev
+
+    key = info["key"]
+    days = store.cached_frame("days", key)
+    if days is None:
+        days_path = info["system"] / "days.xlsx"
+        if days_path.exists():
+            days = read_excel(days_path)
+    daka_stamp = None
+    try:
+        if info["daka"].exists():
+            daka_stamp = file_stamp(info["daka"])
+    except OSError:
+        daka_stamp = None
+    pay_stamps = []
+    for book in ("bg", "md", "admin"):
+        path = pay_table_path(book)
+        try:
+            pay_stamps.append(file_stamp(path) if path.exists() else None)
+        except OSError:
+            pay_stamps.append(None)
+    aliases = name_aliases()
+    stamp = repr((
+        staff_rev(),
+        daka_stamp,
+        tuple(pay_stamps),
+        sorted(aliases.items()),
+        len(days) if days is not None else 0,
+    ))
+    stored = store.load_json(f"names_status:{key}")
+    if not refresh and isinstance(stored, dict) and stored.get("stamp") == stamp:
+        return False
+
+    roster = []
+    if days is not None and "Name" in getattr(days, "columns", []):
+        roster = sorted({as_text(name) for name in days["Name"] if as_text(name)})
+    punches = load_daka(info["daka"]) if info["daka"].exists() else {}
+    seen = {as_text(name) for name in daka_names(punches) if as_text(name)}
+    if not roster and not seen:
+        payload = {"ready": False, "roster_left": [], "daka_left": [], "stamp": stamp}
+    else:
+        try:
+            staff = load_staff()
+        except SystemExit:
+            staff = None
+        part = []
+        if staff is not None and "part_time" in getattr(staff, "columns", []):
+            part = staff[staff["part_time"].fillna(False).astype(bool)].to_dict("records")
+        tables = []
+        for book in ("bg", "md", "admin"):
+            path = pay_table_path(book)
+            if path.exists():
+                tables.append(read_excel(path))
+        links = link_groups(sorted(set(roster) | seen), staff, tables, part)
+        roster_left, daka_left = unmatched_names(roster, seen, links, aliases=aliases)
+        payload = {
+            "ready": not roster_left and not daka_left,
+            "roster_left": roster_left,
+            "daka_left": daka_left,
+            "stamp": stamp,
+        }
+    store.save_json(f"names_status:{key}", payload)
+    return True
+
+
+def _store_lunch_alerts(info, refresh):
+    """Pre-compute midday break (>limit min) alerts for Production & Retail."""
+    from payroll.attendance.daka import lunch_alerts_from_days, punch_logs
+    from payroll.attendance.lateness import add_punch_counts
+    from payroll.core.excel_io import file_stamp, read_excel
+    from payroll.core.settings import lunch_alert_minutes
+
+    limit = lunch_alert_minutes()
+    key = info["key"]
+    days = store.cached_frame("days", key)
+    if days is None:
+        days_path = info["system"] / "days.xlsx"
+        if days_path.exists():
+            days = read_excel(days_path)
+    if days is None or not len(days):
+        return False
+    daka_stamp = None
+    try:
+        if info["daka"].exists():
+            daka_stamp = file_stamp(info["daka"])
+    except OSError:
+        daka_stamp = None
+    stamp = repr((daka_stamp, len(days), limit))
+    stored = store.get_frame("lunch_alerts", key)
+    if not refresh and isinstance(stored, dict) and stored.get("stamp") == stamp:
+        return False
+    if info["daka"].exists() and (
+        "DAKA clocks" not in days.columns or days["DAKA clocks"].astype(str).str.strip().eq("").all()
+    ):
+        logs = punch_logs(info["daka"])
+        days = add_punch_counts(days, {k: len(v) for k, v in logs.items()}, logs)
+    alerts = lunch_alerts_from_days(days, limit=limit)
+    store.put_frame("lunch_alerts", key, {"stamp": stamp, "rows": alerts})
+    return True
 
 
 def _store_carry(info, refresh):

@@ -1,12 +1,11 @@
-"""Leave balances for one group at a time."""
+"""Leave balances tab embedded inside 員工總表."""
 
 from datetime import date
 
 import pandas as pd
 import streamlit as st
 
-from app.components.cards import page_header
-from app.context import _context, _month_label, cached_directory, cached_rest
+from app.context import cached_directory, cached_rest
 from payroll.staff.directory import GROUPS
 from payroll.staff.staff import _as_date
 
@@ -24,20 +23,20 @@ def leave_visible(row, year, month):
     return "show"
 
 
-def page_leave():
-    info, _readonly, _draft, _staff, _table = _context(payroll=False)
-    page_header("假期", _month_label(info["key"]), "年假和休假餘額。這頁只供查看。")
+def render_leave_tab(info, rows=None):
+    """Render leave balances cleanly inside 員工總表."""
     from payroll.staff.carry import carry_note
+
     rests = cached_rest(info)
     note = carry_note(info)
-    st.caption("休假是這個月更表已經寫上的休假日。還沒排的日子不算。")
     if note:
         st.caption(note)
-    try:
-        rows = cached_directory(info)
-    except SystemExit as error:
-        st.error(str(error))
-        return
+    if rows is None:
+        try:
+            rows = cached_directory(info)
+        except SystemExit as error:
+            st.error(str(error))
+            return
     visible = []
     hidden = 0
     for row in rows:
@@ -47,7 +46,7 @@ def page_leave():
         else:
             visible.append((row, kind))
     if hidden:
-        st.caption(f"已隱藏 {hidden} 位早前離職員工")
+        st.caption(f"休假僅計本月更表已排休假日；已自動隱藏 {hidden} 位早前離職員工。")
     _leave_groups(visible, rests)
 
 

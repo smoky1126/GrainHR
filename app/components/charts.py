@@ -111,7 +111,7 @@ def payroll_breakdown_bars(frame, height=270):
     if frame is None or frame.empty:
         return
     option = {
-        "tooltip": {"trigger": "axis", "axisPointer": {"type": "shadow"}, "valueFormatter": "dollar"},
+        "tooltip": {"trigger": "axis", "axisPointer": {"type": "shadow"}},
         "legend": {
             "bottom": 0,
             "icon": "roundRect",
@@ -186,35 +186,3 @@ def lateness_group_bars(frame, height=230):
         ],
     }
     st.echarts_chart(option, height=height, alt="各組別本月遲到總分鐘比較")
-
-
-# Legacy Altair helpers kept for backwards compatibility
-def chart(spec):
-    return spec.configure(background="transparent").configure_axis(
-        grid=False, labelColor="#6B6B6B", titleColor="#3A3A3A", labelFont="Noto Sans TC",
-    ).configure_legend(labelColor="#3A3A3A", title=None).configure_view(strokeWidth=0)
-
-
-def doughnut(frame, name, value, title, colors=None):
-    import altair as alt
-
-    spec = alt.Chart(frame).mark_arc(innerRadius=48).encode(
-        theta=alt.Theta(value, type="quantitative"),
-        color=alt.Color(
-            name, type="nominal",
-            scale=alt.Scale(range=colors or SERIES),
-            legend=alt.Legend(orient="bottom"),
-        ),
-        tooltip=[name, value],
-    ).properties(height=210, title=title)
-    return chart(spec)
-
-
-def bars(frame, x, y, color=None, title=""):
-    import altair as alt
-
-    encoding = {"x": alt.X(x, type="nominal", title=None), "y": alt.Y(y, type="quantitative", title=None)}
-    if color:
-        encoding["color"] = alt.Color(color, type="nominal", scale=alt.Scale(range=SERIES))
-    spec = alt.Chart(frame).mark_bar(cornerRadiusEnd=4).encode(**encoding).properties(height=200, title=title)
-    return chart(spec)

@@ -83,7 +83,7 @@ def test_the_form_saves_normal_minutes_or_leave_and_skips_a_blank_day():
     app.checkbox[0].set_value(True)
     app.number_input[2].set_value(30)
     app.number_input[3].set_value(15)
-    app.radio[2].set_value("無薪假")
+    app.segmented_control[2].set_value("無薪假")
     app.button[0].click().run(timeout=60)
     if app.exception:
         raise SystemExit(app.exception)

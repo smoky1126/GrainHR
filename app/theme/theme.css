@@ -1,16 +1,15 @@
-/* Core Streamlit chrome overrides (brand palette lives in product.css). */
+/* Core Streamlit chrome adjustments (brand colors & radii live in .streamlit/config.toml). */
 [data-testid="stHeader"] {
     background: rgba(250, 247, 242, 0.92);
     backdrop-filter: blur(8px);
     overflow: visible;
     z-index: 1000001;
 }
-#MainMenu, [data-testid="stStatusWidget"],
-.stDeployButton, [data-testid="stDecoration"] { display: none; }
+#MainMenu, .stDeployButton, [data-testid="stDecoration"] { display: none; }
 
 [data-testid="stSidebarHeader"] {
     height: auto !important;
-    min-height: 3.6rem;
+    min-height: 3.4rem;
     align-items: center;
     background: #FFFFFF;
     border-radius: 10px;
@@ -18,7 +17,7 @@
 }
 img[data-testid="stSidebarLogo"] {
     height: auto !important;
-    width: 185px !important;
+    width: 175px !important;
     max-width: 100% !important;
 }
 [data-testid="stSidebarCollapseButton"] {
@@ -42,7 +41,7 @@ img[data-testid="stSidebarLogo"] {
     min-width: 2.4rem !important;
     min-height: 2.1rem !important;
     padding: 0.15rem 0.6rem 0.15rem 0.35rem !important;
-    box-shadow: 0 2px 6px rgba(43, 43, 43, 0.12);
+    box-shadow: 0 2px 6px rgba(43, 43, 43, 0.10);
 }
 [data-testid="stExpandSidebarButton"]::after {
     content: "選單";
