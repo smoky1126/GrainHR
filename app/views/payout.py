@@ -472,6 +472,51 @@ def _pt_payout(info, readonly):
                         "下載過數 CSV",
                         width="stretch",
                     )
+                paid_pt = [r for r in people if float(r.get("salary") or 0) > 0]
+                if paid_pt:
+                    from payroll.documents.pt_slip_pdf import (
+                        pt_slip_file_name,
+                        pt_slips_zip,
+                        render_pt_slip_pdf,
+                    )
+                    st.divider()
+                    st.markdown("**兼職糧單（PDF，含每日上下班打卡及工時）**")
+                    labels_pt = [
+                        f"{r['employee_no']} {r['name_zh'] or r['name_en']} · {r['total_hours']:g} hr · {hk(r['transfer'])}"
+                        for r in paid_pt
+                    ]
+                    picked_idx = st.selectbox(
+                        f"選擇{label}員工",
+                        range(len(paid_pt)),
+                        format_func=lambda idx, lbls=labels_pt: lbls[idx],
+                        key=f"pt-slip-pick-{info['key']}-{company}",
+                        label_visibility="collapsed",
+                    )
+                    chosen_pt = paid_pt[picked_idx]
+                    dl_left, dl_right = st.columns(2)
+                    with dl_left:
+                        st.download_button(
+                            "下載個人糧單 (PDF)",
+                            data=lambda r=chosen_pt, ref=stored: render_pt_slip_pdf(r, info, staff=staff, reference=ref),
+                            file_name=pt_slip_file_name(chosen_pt, info),
+                            mime="application/pdf",
+                            icon=":material/description:",
+                            key=f"pt-slip-one-{info['key']}-{company}-{chosen_pt['employee_no']}",
+                            on_click="ignore",
+                            width="stretch",
+                        )
+                    with dl_right:
+                        ym_tag = info["key"].replace("-", "")
+                        st.download_button(
+                            f"全部糧單 (ZIP · {len(paid_pt)}份)",
+                            data=lambda grp=paid_pt, ref=stored: pt_slips_zip(grp, info, staff=staff, reference=ref),
+                            file_name=f"PT_Slips_{company}_{ym_tag}.zip",
+                            mime="application/zip",
+                            icon=":material/folder_zip:",
+                            key=f"pt-slip-zip-{info['key']}-{company}",
+                            on_click="ignore",
+                            width="stretch",
+                        )
 
 def page_payout():
     from app.views.records import render_month_archive
