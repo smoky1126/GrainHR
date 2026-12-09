@@ -127,17 +127,28 @@ def test_build_empf_statuses_60day_and_workbook():
     assert n_rows and all(ws.cell(r, 12).value == 20260907 for r in n_rows)
     wb.close()
 
-    # Verify separate MPF member record overrides (keeps HR join_date untouched)
+    # Verify separate MPF member record overrides (keeps HR join_date untouched + fills HKID for unfiled directors)
     override_file = ROOT / "_tmp" / "test_empf_members.xlsx"
     override_file.parent.mkdir(parents=True, exist_ok=True)
     pd.DataFrame([
         {"employee_no": "A010", "hkid": "B234567(8)", "mpf_join_date": "2023-06-01", "member_account_no": "99887766", "note": "MPF form"},
+        {"employee_no": "未入檔-243-1", "hkid": "X123456(7)", "mpf_join_date": "", "member_account_no": "", "note": "Director"},
     ]).to_excel(override_file, index=False)
     try:
-        over_rows, _, _ = build_empf_rows(info, "bg", cfg, draft, pt_rows, staff, members_path=override_file)
+        draft_with_dir = pd.concat([
+            draft,
+            pd.DataFrame([{
+                "book": "bg", "employee_no": "未入檔-243-1", "name_zh": "董事", "slip_name": "董事",
+                "scheme": "mpf", "pay_this": True, "net": 10450.0, "mpf_employee": 550.0, "mpf_employer": 550.0,
+            }]),
+        ], ignore_index=True)
+        over_rows, _, _ = build_empf_rows(info, "bg", cfg, draft_with_dir, pt_rows, staff, members_path=override_file)
         a010 = next(r for r in over_rows if r["staff_no"] == "A010")
         assert a010["employment_date"] == "20230601", a010
         assert a010["member_account_no"] == "99887766", a010
+        director = next(r for r in over_rows if "未入檔-243-1" in r["remark"])
+        assert director["id_no"] == "X1234567", director
+        assert validate_empf_rows(over_rows) == []
         wb2 = openpyxl.load_workbook(BytesIO(write_empf_workbook(over_rows, tpl_path=ROOT / "no_such_template.xlsx")))
         ws2 = wb2["Template"]
         assert ws2.cell(10, 12).value == 20230601

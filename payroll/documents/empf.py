@@ -106,7 +106,7 @@ def load_empf_members(path=None):
     if not target.is_file():
         return by_emp, by_hkid
     try:
-        frame = pd.read_excel(target, engine="openpyxl")
+        frame = pd.read_excel(target, engine="openpyxl", dtype=str)
     except Exception:
         return by_emp, by_hkid
     for _, rec in frame.iterrows():
@@ -114,9 +114,9 @@ def load_empf_members(path=None):
         hkid = clean_hkid(rec.get("hkid"))
         mpf_join = _as_date(rec.get("mpf_join_date"))
         acct = re.sub(r"\D", "", _text(rec.get("member_account_no")))
-        if not (emp or hkid) or (mpf_join is None and not acct):
+        if not (emp or hkid) or (mpf_join is None and not acct and not (emp and hkid)):
             continue
-        entry = {"mpf_join_date": mpf_join, "member_account_no": acct}
+        entry = {"mpf_join_date": mpf_join, "member_account_no": acct, "hkid": hkid}
         if emp:
             by_emp[emp] = entry
         if hkid:
@@ -449,6 +449,8 @@ def build_empf_rows(info, company_key, cfg, draft, pt_rows, staff, members_path=
         leave_date = _as_date(rec.get("leave_date")) if rec is not None else None
         id_no = _text(rec.get("hkid")) if rec is not None else ""
         mpf_rec = mpf_by_emp.get(emp) or mpf_by_hkid.get(clean_hkid(id_no)) or {}
+        if not id_no:
+            id_no = mpf_rec.get("hkid") or ""
         mpf_join_date = mpf_rec.get("mpf_join_date") or join_date
         mpf_acct = mpf_rec.get("member_account_no") or ""
         mpf_override_note = "沿用 MPF 登記受僱日" if mpf_rec.get("mpf_join_date") else ""
