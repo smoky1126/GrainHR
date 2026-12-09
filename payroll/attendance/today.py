@@ -11,7 +11,7 @@ from payroll.core.config import parse_month, roster_sheet_dir, roster_sources
 from payroll.core.settings import locations as location_rows
 from payroll.core.settings import punch_places
 from payroll.attendance.days import SHIFT, classify, merge_days, shop_code
-from payroll.attendance.daka import load_daka
+from payroll.attendance.daka import format_clocks, load_daka, lunch_span
 from payroll.core.names import chinese
 from payroll.attendance.rosters import _matches
 
@@ -154,6 +154,8 @@ def facts_from_book(path, sheet, shop, day):
 
 
 def _punch(name, when, punch):
+    clocks = punch.get("clocks") or []
+    l_out, l_in, l_mins = lunch_span(clocks)
     return {
         "Name": name,
         "Date": when,
@@ -162,6 +164,10 @@ def _punch(name, when, punch):
         "Roster cell": "",
         "DAKA in": punch.get("in") or "",
         "DAKA out": punch.get("out") or "",
+        "DAKA clocks": format_clocks(clocks),
+        "DAKA count": len(clocks),
+        "Lunch": f"{l_out}–{l_in}" if l_mins else "",
+        "Lunch mins": int(l_mins) if l_mins else 0,
         "DAKA place": punch.get("place") or "",
         "DAKA in place": punch.get("in_place") or punch.get("place") or "",
         "DAKA out place": punch.get("out_place") or "",

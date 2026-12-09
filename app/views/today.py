@@ -158,17 +158,37 @@ def _match(frame, test):
     return frame[frame.apply(test, axis=1)]
 
 
+def _lunch_info(row):
+    from payroll.attendance.daka import LUNCH_ALERT_MINUTES, is_office_shift, lunch_span
+
+    if is_office_shift(
+        row.get("Chosen shop"),
+        row.get("DAKA in place") or row.get("DAKA place"),
+        row.get("Rosters"),
+    ):
+        return "", "", 0, False
+    mins = int(_minutes(row.get("Lunch mins")))
+    lunch_text = str(row.get("Lunch") or "").strip()
+    if mins > 0 and "–" in lunch_text:
+        l_out, l_in = [part.strip() for part in lunch_text.split("–", 1)]
+    else:
+        l_out, l_in, mins = lunch_span(row.get("DAKA clocks") or "")
+    return l_out, l_in, mins, mins > LUNCH_ALERT_MINUTES
+
+
 def _buckets(frame, day):
-    """The four cards. Each one opens the names, roster facts, and punch evidence."""
+    """The KPI cards. Each one opens the names, roster facts, and punch evidence."""
     due = _match(frame, expected)
     absent = _match(frame, lambda row: missed(row, day))
     arrived = _match(frame, lambda row: expected(row) and not missed(row, day))
     late = _match(frame, lambda row: _minutes(row.get("Late")) > 0)
+    long_lunch = _match(frame, lambda row: _lunch_info(row)[3])
     return (
         ("due", "應出勤", due, "info"),
         ("here", "已到", arrived, "ok"),
         ("late", "遲到", late, "block"),
         ("miss", "缺勤", absent, "block"),
+        ("lunch", "午膳超時", long_lunch, "block"),
     )
 
 
@@ -202,6 +222,9 @@ def _evidence(row):
     overtime = _minutes(row.get("OT"))
     if overtime:
         parts.append(f"加班 {overtime:g} 小時")
+    l_out, l_in, l_mins, l_over = _lunch_info(row)
+    if l_over:
+        parts.append(f"午膳超時 {l_mins} 分鐘（{l_out}–{l_in}）")
     status = str(row.get("Status") or "").strip()
     if status and status.lower() != "nan" and status not in " ".join(parts):
         parts.append(status)

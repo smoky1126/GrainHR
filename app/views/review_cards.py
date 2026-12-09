@@ -40,6 +40,90 @@ def _confirm_approve_all(month_key, pairs, skipped):
     st.toast(f"已批准 {count} 人")
     st.rerun()
 
+@st.cache_data(ttl=600, max_entries=6, show_spinner=False)
+def _cached_lunch_alerts(month_key, daka_stamp, days_stamp):
+    del daka_stamp, days_stamp
+    import pandas as pd
+    from app.views.attendance import _load_month_days
+    from payroll.attendance.daka import LUNCH_ALERT_MINUTES, lunch_alerts_from_days, punch_logs
+    from payroll.attendance.lateness import add_punch_counts
+
+    info = parse_month(month_key)
+    days, _note = _load_month_days(info, info, DEMO)
+    if days is None or not len(days):
+        return pd.DataFrame()
+    if info["daka"].exists() and ("DAKA clocks" not in days.columns or days["DAKA clocks"].astype(str).str.strip().eq("").all()):
+        logs = punch_logs(info["daka"])
+        days = add_punch_counts(days, {k: len(v) for k, v in logs.items()}, logs)
+    return lunch_alerts_from_days(days, limit=LUNCH_ALERT_MINUTES)
+
+
+def _month_lunch_alerts(info):
+    try:
+        daka_stamp = info["daka"].stat().st_mtime_ns if info["daka"].exists() else None
+    except OSError:
+        daka_stamp = None
+    days_path = info["system"] / "days.xlsx"
+    try:
+        days_stamp = days_path.stat().st_mtime_ns if days_path.exists() else None
+    except OSError:
+        days_stamp = None
+    return _cached_lunch_alerts(info["key"], daka_stamp, days_stamp)
+
+
+def _render_lunch_alerts_tab(alerts):
+    from app.components.cards import kpi
+    from payroll.attendance.daka import LUNCH_ALERT_MINUTES
+
+    st.caption(
+        f"生產及零售（全職及兼職，不含寫字樓）午膳超過 {LUNCH_ALERT_MINUTES} 分鐘（1 小時 + 5 分鐘寬限）的紀錄。"
+        "僅作提示，不會自動扣薪，亦不會阻擋批准出糧。"
+    )
+    if alerts is None or not len(alerts):
+        st.success(f"這個月生產及零售暫時沒有午膳超過 {LUNCH_ALERT_MINUTES} 分鐘的紀錄。")
+        return
+    c1, c2, c3 = st.columns(3)
+    with c1:
+        kpi("超時次數", f"{len(alerts)} 次", f"超過 {LUNCH_ALERT_MINUTES} 分鐘", "warn")
+    with c2:
+        kpi("涉及同事", f"{alerts['姓名'].nunique()} 人", "生產及零售（FT + PT）", "info")
+    with c3:
+        kpi("最長午膳", f"{int(alerts['午膳分鐘'].max())} 分鐘", f"超出 +{int(alerts['超時(+分)'].max())} 分鐘", "block")
+    query = (
+        st.text_input(
+            "搜尋午膳超時同事或地點",
+            key="review-lunch-search",
+            type="search",
+            live=True,
+            placeholder="搜尋姓名或地點…",
+            label_visibility="collapsed",
+        )
+        or ""
+    ).strip().lower()
+    shown = alerts
+    if query:
+        mask = (
+            alerts["姓名"].astype(str).str.lower().str.contains(query, regex=False)
+            | alerts["地點"].astype(str).str.lower().str.contains(query, regex=False)
+        )
+        shown = alerts[mask]
+    st.dataframe(
+        shown,
+        hide_index=True,
+        width="stretch",
+        column_config={
+            "日期": st.column_config.TextColumn("日期", width="small"),
+            "姓名": st.column_config.TextColumn("姓名", width="medium", pinned=True),
+            "地點": st.column_config.TextColumn("地點", width="medium"),
+            "午膳開始": st.column_config.TextColumn("午膳開始", width="small"),
+            "午膳結束": st.column_config.TextColumn("午膳結束", width="small"),
+            "午膳分鐘": st.column_config.NumberColumn("午膳分鐘", format="%d 分"),
+            "超時(+分)": st.column_config.NumberColumn("超出 1 小時", format="+%d 分"),
+            "打卡紀錄": st.column_config.TextColumn("全日打卡", width="large"),
+        },
+    )
+
+
 def step_problems(info, status, draft, readonly):
     if status["problems"] == "wait":
         if status.get("problems_reason") == "joiners":
@@ -113,10 +197,17 @@ def step_problems(info, status, draft, readonly):
             left_n = int((~people["approved"].astype(str).str.strip().str.upper().isin(["Y", "是"])).sum())
             chosen = [("bg", f"{BOOKS['bg']} ({left_n})" if left_n else BOOKS["bg"], people)]
     show_pt_tab = bool(pt_rows_list)
-    section_keys = [book for book, _label, _group in chosen] + (["pt"] if show_pt_tab else [])
+    lunch_alerts = _month_lunch_alerts(info)
+    lunch_count = len(lunch_alerts) if lunch_alerts is not None else 0
+    section_keys = (
+        [book for book, _label, _group in chosen]
+        + (["pt"] if show_pt_tab else [])
+        + ["lunch"]
+    )
     section_labels = {book: label for book, label, _group in chosen}
     if show_pt_tab:
         section_labels["pt"] = f"兼職 ({pt_unverified})" if pt_unverified else "兼職"
+    section_labels["lunch"] = f"午膳超時 ({lunch_count})" if lunch_count else "午膳超時"
     if section_keys:
         active_key = st.segmented_control(
             "審核範圍",
@@ -127,7 +218,9 @@ def step_problems(info, status, draft, readonly):
             key=f"review-book-{info['key']}",
             label_visibility="collapsed",
         ) or section_keys[0]
-        if active_key == "pt":
+        if active_key == "lunch":
+            _render_lunch_alerts_tab(lunch_alerts)
+        elif active_key == "pt":
             from app.views.salary_editor import _pt_verify_panel
             st.caption("工時按實際打卡計算，以 0.25 小時（15 分鐘）為單位；核對完成後才能在「出糧」下載兼職過數 CSV。")
             for company, comp_label in PT_BOOKS.items():

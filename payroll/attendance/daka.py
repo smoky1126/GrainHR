@@ -1,6 +1,7 @@
 """Clock punches from the DAKA export. These are what actually happened."""
 
 from datetime import datetime
+import re
 
 import pandas as pd
 
@@ -130,6 +131,109 @@ def _clocks(columns, values):
         if clock:
             found.append(("上班" if kind == "in" else "下班", clock))
     return found
+
+
+LUNCH_ALERT_MINUTES = 65
+_CLOCK_PAIR_RE = re.compile(r"(上班|下班)\s+(\d{1,2}:\d{2})")
+
+
+def _clock_to_mins(clock):
+    parts = str(clock or "").strip().split(":")
+    if len(parts) < 2 or not parts[0].isdigit() or not parts[1].isdigit():
+        return None
+    return int(parts[0]) * 60 + int(parts[1])
+
+
+def parse_clocks_text(text):
+    """Parse formatted '上班 07:00、下班 12:00、...' text back into [(kind, clock), ...]."""
+    if not text:
+        return []
+    return [(kind, clock) for kind, clock in _CLOCK_PAIR_RE.findall(str(text))]
+
+
+def lunch_span(clocks):
+    """Extract midday lunch break (out_time, in_time, minutes) from a day's DAKA punches.
+
+    Requires a 4+ punch day starting with 上班 and ending with 下班, with at least
+    30 minutes worked before lunch out and after lunch return (filters double-taps).
+    Returns ('', '', 0) when no clean midday lunch pair is present.
+    """
+    if clocks is None or isinstance(clocks, float):
+        return "", "", 0
+    if isinstance(clocks, str):
+        clocks = parse_clocks_text(clocks)
+    if not isinstance(clocks, (list, tuple)) or len(clocks) < 4:
+        return "", "", 0
+    if clocks[0][0] != "上班" or clocks[-1][0] != "下班":
+        return "", "", 0
+    first_m = _clock_to_mins(clocks[0][1])
+    last_m = _clock_to_mins(clocks[-1][1])
+    if first_m is None or last_m is None:
+        return "", "", 0
+    for idx in range(1, len(clocks) - 2):
+        if clocks[idx][0] != "下班" or clocks[idx + 1][0] != "上班":
+            continue
+        out_m = _clock_to_mins(clocks[idx][1])
+        in_m = _clock_to_mins(clocks[idx + 1][1])
+        if out_m is None or in_m is None:
+            continue
+        if out_m - first_m < 30 or last_m - in_m < 30:
+            continue
+        diff = in_m - out_m
+        if 1 <= diff <= 300:
+            return clocks[idx][1], clocks[idx + 1][1], diff
+    return "", "", 0
+
+
+def is_office_shift(shop="", place="", department=""):
+    """True when a shift belongs to Office (11F), which is excluded from shop lunch alerts."""
+    joined = " ".join(str(x or "") for x in (shop, place, department)).upper()
+    return any(tok in joined for tok in ("11F", "11/F", "OFFICE", "寫字樓"))
+
+
+def lunch_alerts_from_days(days_frame, limit=LUNCH_ALERT_MINUTES):
+    """Return Production & Retail (FT & PT, excluding Office) rows whose lunch exceeded `limit` minutes."""
+    columns = ["日期", "姓名", "地點", "午膳開始", "午膳結束", "午膳分鐘", "超時(+分)", "打卡紀錄"]
+    if days_frame is None or len(days_frame) == 0:
+        return pd.DataFrame(columns=columns)
+    from payroll.core.settings import shop_label
+
+    rows = []
+    for _, row in days_frame.iterrows():
+        shop = str(row.get("Chosen shop") or "").strip()
+        place = str(row.get("DAKA in place") or row.get("DAKA place") or "").strip()
+        rosters = str(row.get("Rosters") or "").strip()
+        if is_office_shift(shop, place, rosters):
+            continue
+        mins = 0
+        raw_mins = row.get("Lunch mins")
+        if raw_mins is not None and not pd.isna(raw_mins):
+            try:
+                mins = int(float(raw_mins))
+            except (TypeError, ValueError):
+                mins = 0
+        lunch_text = str(row.get("Lunch") or "").strip()
+        if mins > 0 and "–" in lunch_text:
+            l_out, l_in = [part.strip() for part in lunch_text.split("–", 1)]
+        else:
+            l_out, l_in, mins = lunch_span(row.get("DAKA clocks") or "")
+        if mins <= limit:
+            continue
+        label = shop_label(shop) if shop else (place or "—")
+        rows.append({
+            "日期": str(row.get("Date") or "")[:10],
+            "姓名": str(row.get("Name") or "").strip() or "—",
+            "地點": label,
+            "午膳開始": l_out,
+            "午膳結束": l_in,
+            "午膳分鐘": mins,
+            "超時(+分)": mins - 60,
+            "打卡紀錄": str(row.get("DAKA clocks") or ""),
+        })
+    if not rows:
+        return pd.DataFrame(columns=columns)
+    out = pd.DataFrame(rows, columns=columns)
+    return out.sort_values(["日期", "午膳分鐘"], ascending=[False, False]).reset_index(drop=True)
 
 
 def format_clocks(clocks):
