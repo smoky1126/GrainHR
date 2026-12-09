@@ -219,7 +219,7 @@ def unmatched_names_status(info, use_cache=True):
                 return roster_left, daka_left, has_any
         except Exception:
             pass
-    from payroll.attendance.daka import daka_names, load_daka
+    from payroll.attendance.daka import active_daka_names, load_daka
     from payroll.attendance.lateness import link_groups
     from payroll.attendance.matching import unmatched_names
     from payroll.core.excel_io import read_excel
@@ -235,7 +235,7 @@ def unmatched_names_status(info, use_cache=True):
     if frame is not None and "Name" in getattr(frame, "columns", []):
         roster = sorted({_text(name) for name in frame["Name"] if _text(name)})
     punches = load_daka(info["daka"]) if info["daka"].exists() else {}
-    seen = {_text(name) for name in daka_names(punches) if _text(name)}
+    seen = {_text(name) for name in active_daka_names(punches) if _text(name)}
     if not roster and not seen:
         return [], [], False
     try:

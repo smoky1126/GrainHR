@@ -91,7 +91,7 @@ def _workflow_strip(info, status, waiting_all, pt_unverified):
     from app.state import unmatched_names_status
 
     roster_left, daka_left, _has_any = unmatched_names_status(info)
-    unmatched = len(roster_left) + len(daka_left)
+    unmatched = len(dict.fromkeys(roster_left + daka_left))
     steps = [
         ("1. 出勤與配對", status["daka"] == "done" and unmatched == 0, "screens/attendance.py", f"欠 {unmatched} 配對" if unmatched else None),
         ("2. 審核例外", waiting_all == 0 and pt_unverified == 0 and status["daka"] == "done", "screens/review.py", f"待審 {waiting_all + pt_unverified}" if (waiting_all + pt_unverified) else None),

@@ -434,3 +434,16 @@ def punch_for(punches, name, date):
 
 def daka_names(punches):
     return punches.get("__names__", set())
+
+
+def active_daka_names(punches):
+    """Names in DAKA that actually recorded at least one clock-in, clock-out, or punch."""
+    found = set()
+    for key, rec in (punches or {}).items():
+        if not isinstance(key, tuple) or len(key) != 2 or not isinstance(rec, dict):
+            continue
+        if rec.get("in") or rec.get("out") or rec.get("clocks"):
+            name = str(key[0] or "").strip()
+            if name:
+                found.add(name)
+    return found

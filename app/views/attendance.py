@@ -690,9 +690,10 @@ def page_attendance():
     if not issued:
         month_alert(draft)
     roster_left, daka_left, _has_any = unmatched_names_status(info)
-    unmatched_n = len(roster_left) + len(daka_left)
+    unmatched = list(dict.fromkeys(roster_left + daka_left))
+    unmatched_n = len(unmatched)
     if unmatched_n and not issued:
-        sample = "、".join((roster_left + daka_left)[:5])
+        sample = "、".join(unmatched[:5])
         more = f" 等共 {unmatched_n} 個" if unmatched_n > 5 else ""
         st.warning(
             f"系統自動配對後仍有未識別名字：{sample}{more}。請切換至「名字配對」分頁確認。",

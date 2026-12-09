@@ -170,9 +170,26 @@ def test_empf_members_frame_roundtrip():
         _fail((by_emp, by_hkid))
 
 
+def test_active_daka_names_skips_zero_punch_ghosts():
+    from payroll.attendance.daka import active_daka_names, daka_names
+
+    punches = {
+        ("__names__"): {"Ghost (PT)", "Real (PT)", "OnlyOut"},
+        ("Ghost (PT)", "2026-11-01"): {"in": "", "out": "", "clocks": []},
+        ("Ghost (PT)", "2026-11-02"): {"in": "", "out": "", "clocks": []},
+        ("Real (PT)", "2026-11-04"): {"in": "16:46", "out": "21:46", "clocks": [("上班", "16:46"), ("下班", "21:46")]},
+        ("OnlyOut", "2026-11-09"): {"in": "", "out": "13:26", "clocks": [("下班", "13:26")]},
+    }
+    if daka_names(punches) != {"Ghost (PT)", "Real (PT)", "OnlyOut"}:
+        _fail("daka_names should still report all accounts")
+    if active_daka_names(punches) != {"Real (PT)", "OnlyOut"}:
+        _fail(f"zero-punch ghost should be excluded: {active_daka_names(punches)}")
+
+
 if __name__ == "__main__":
     test_pt_month_auto_carryover_and_override()
     test_fuzzy_name_suggestions()
     test_settings_write_rules_caps_and_issued()
     test_empf_members_frame_roundtrip()
+    test_active_daka_names_skips_zero_punch_ghosts()
     print("automation ok")

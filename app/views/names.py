@@ -5,7 +5,7 @@ from datetime import date
 import streamlit as st
 
 from app.context import _text
-from payroll.attendance.daka import daka_names, load_daka
+from payroll.attendance.daka import active_daka_names, load_daka
 from payroll.attendance.lateness import link_groups
 from payroll.attendance.matching import suggest_matches, unmatched_names
 from payroll.core.aliases import LEFT, drop_name_alias, ignore_left_name, set_name_alias
@@ -161,20 +161,31 @@ def render_names_panel(info, staff, readonly):
     part_time = []
     if staff is not None and "part_time" in getattr(staff, "columns", []):
         part_time = staff[staff["part_time"].fillna(False).astype(bool)].to_dict("records")
-    seen_daka = daka_names(punches)
+    seen_daka = active_daka_names(punches)
     spellings = sorted(set(roster_names) | {_text(name) for name in seen_daka if _text(name)})
     if not roster_names and not seen_daka:
         st.info("這個月尚未有更表或打卡資料，暫無名字需要配對。")
         return
     links = link_groups(spellings, staff, _tables(), part_time)
     roster_left, daka_left = unmatched_names(roster_names, seen_daka, links)
-    pending = [("更表", name) for name in roster_left] + [("DAKA", name) for name in daka_left]
+    roster_set = set(roster_left)
+    daka_set = set(daka_left)
+    unique_names = list(dict.fromkeys(roster_left + daka_left))
+    pending = []
+    for name in unique_names:
+        if name in roster_set and name in daka_set:
+            kind = "更表＋DAKA"
+        elif name in roster_set:
+            kind = "更表"
+        else:
+            kind = "DAKA"
+        pending.append((kind, name))
     if not pending:
         st.success("全部更表及 DAKA 名字已自動配對完成。", icon=":material/check_circle:")
         _ignored(info, roster_names, seen_daka, roster_shops, daka_places, readonly)
         return
 
-    st.caption(f"待配對：更表 {len(roster_left)} 個 · DAKA {len(daka_left)} 個（儲存後往後月份會自動沿用）")
+    st.caption(f"待配對：{len(pending)} 個名字（儲存後往後月份會自動沿用）")
     labels = []
     for kind, name in pending:
         found = where_found(name, roster_shops, daka_places)

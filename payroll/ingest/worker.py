@@ -311,7 +311,7 @@ def _store_page_cache(key, refresh):
 
 def _store_names_status(info, refresh):
     """Pre-compute unmatched roster/DAKA names so Today and Attendance skip Excel reads."""
-    from payroll.attendance.daka import daka_names, load_daka
+    from payroll.attendance.daka import active_daka_names, load_daka
     from payroll.attendance.lateness import link_groups
     from payroll.attendance.matching import unmatched_names
     from payroll.core.coerce import as_text
@@ -355,7 +355,7 @@ def _store_names_status(info, refresh):
     if days is not None and "Name" in getattr(days, "columns", []):
         roster = sorted({as_text(name) for name in days["Name"] if as_text(name)})
     punches = load_daka(info["daka"]) if info["daka"].exists() else {}
-    seen = {as_text(name) for name in daka_names(punches) if as_text(name)}
+    seen = {as_text(name) for name in active_daka_names(punches) if as_text(name)}
     if not roster and not seen:
         payload = {"ready": False, "roster_left": [], "daka_left": [], "stamp": stamp}
     else:
