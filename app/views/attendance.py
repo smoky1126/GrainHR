@@ -117,19 +117,22 @@ def _days_frame(info):
     return read_excel(path)
 
 
+_DAYS_GROUPS = {"key": None, "groups": None}
+
+
 def _days_for(info, roster_name):
     if not _text(roster_name):
         return None
     frame = _days_frame(info)
     if frame is None or "Name" not in frame.columns:
         return None
-    groups = frame.attrs.get("by_name")
-    if groups is None:
-        groups = {
+    cache_key = (id(frame), len(frame))
+    if _DAYS_GROUPS["key"] != cache_key or _DAYS_GROUPS["groups"] is None:
+        _DAYS_GROUPS["key"] = cache_key
+        _DAYS_GROUPS["groups"] = {
             name: rows for name, rows in frame.groupby(frame["Name"].astype(str), sort=False)
         }
-        frame.attrs["by_name"] = groups
-    return groups.get(str(roster_name))
+    return _DAYS_GROUPS["groups"].get(str(roster_name))
 
 
 def _month_starts(start, end):

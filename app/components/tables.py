@@ -42,6 +42,7 @@ def style_days(days):
         "DAKA place": "打卡地點", "Status": "情況",
     }
     shown = days.loc[:, [column for column in names if column in days.columns]].rename(columns=names)
+    shown.attrs = {}
     if "工時" in days.columns and "下班" in shown.columns:
         shown.insert(shown.columns.get_loc("下班") + 1, "工時", list(days["工時"]))
     elif "工時" in days.columns:

@@ -186,10 +186,25 @@ def test_active_daka_names_skips_zero_punch_ghosts():
         _fail(f"zero-punch ghost should be excluded: {active_daka_names(punches)}")
 
 
+def test_style_days_safe_with_dataframe_attrs():
+    from app.components.tables import style_days
+
+    df = pd.DataFrame([{
+        "Name": "甲", "Date": "2026-12-10", "Chosen shop": "S1", "Roster cell": "09:00-18:00",
+        "DAKA in": "09:00", "DAKA out": "18:00", "DAKA clocks": "上班 09:00、下班 12:00、上班 13:15、下班 18:00",
+        "Late": 0, "Early": 0, "OT": 0, "Status": "正常",
+    }])
+    # Even if an upstream DataFrame carries non-scalar attrs, style_days must clear attrs so pandas 3.1 astype(str) never fails.
+    df.attrs["poison"] = {"a": df.copy()}
+    styler = style_days(df)
+    _ = styler.data.astype(str)
+
+
 if __name__ == "__main__":
     test_pt_month_auto_carryover_and_override()
     test_fuzzy_name_suggestions()
     test_settings_write_rules_caps_and_issued()
     test_empf_members_frame_roundtrip()
     test_active_daka_names_skips_zero_punch_ghosts()
+    test_style_days_safe_with_dataframe_attrs()
     print("automation ok")
