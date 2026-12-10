@@ -29,11 +29,17 @@ def test_lunch_span_and_filters():
     # Formatted text parsing works identically
     txt = format_clocks([("上班", "07:27"), ("下班", "11:46"), ("上班", "13:14"), ("下班", "17:17")])
     assert lunch_span(txt) == ("11:46", "13:14", 88)
-    # Live in-progress 3-punch day (morning in -> lunch out -> lunch back, not yet clocked out) -> detected!
-    assert lunch_span([("上班", "11:58"), ("下班", "13:45"), ("上班", "14:56")]) == ("13:45", "14:56", 71)
-    # 3-punch missing morning clock-in (下班 -> 上班 -> 下班) -> still ignored
+    # Wrong 上班/下班 button labels are ignored; chronological 2nd -> 3rd is always lunch
+    assert lunch_span([("上班", "07:22"), ("上班", "12:41"), ("下班", "13:44"), ("上班", "17:01")]) == ("12:41", "13:44", 63)
+    # Double-tap at end of day collapses cleanly
+    assert lunch_span([("上班", "11:54"), ("下班", "13:44"), ("上班", "14:54"), ("上班", "21:45"), ("下班", "21:45")]) == ("13:44", "14:54", 70)
+    # Live in-progress 3-punch day (even with wrong labels) -> detected!
+    assert lunch_span([("上班", "11:58"), ("上班", "13:45"), ("下班", "14:56")]) == ("13:45", "14:56", 71)
+    # 3-punch missed-lunch day (afternoon gap >150m) -> ignored
+    assert lunch_span([("上班", "06:50"), ("下班", "12:54"), ("上班", "12:54"), ("下班", "16:30")]) == ("", "", 0)
+    # 3-punch missing morning clock-in (afternoon gap >150m) -> ignored
     assert lunch_span([("下班", "12:00"), ("上班", "13:15"), ("下班", "17:00")]) == ("", "", 0)
-    # 3-punch double-tap morning artifact -> still ignored
+    # 3-punch double-tap morning artifact -> ignored
     assert lunch_span([("上班", "12:00"), ("下班", "12:05"), ("上班", "13:20")]) == ("", "", 0)
     # Double-tap morning missing punch artifact -> ignored
     assert lunch_span([("上班", "12:32"), ("下班", "12:32"), ("上班", "13:44"), ("下班", "16:30")]) == ("", "", 0)

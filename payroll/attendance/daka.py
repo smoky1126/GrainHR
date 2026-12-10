@@ -152,13 +152,12 @@ def parse_clocks_text(text):
 
 
 def lunch_span(clocks):
-    """Extract midday lunch break (out_time, in_time, minutes) from a day's DAKA punches.
+    """Extract midday lunch break (out_time, in_time, minutes) by chronological punch order.
 
-    Supports both completed 4+ punch days (上班 → 下班 → 上班 → 下班) and in-progress
-    3-punch live days where staff have already returned from lunch but not yet clocked
-    out for the day (上班 → 下班 → 上班). Requires at least 30 minutes worked before
-    lunch out (and after lunch return when a final clock-out exists) to filter double-taps.
-    Returns ('', '', 0) when no clean midday lunch pair is present.
+    Ignores 上班/下班 labels because staff often tap the wrong button. Instead sorts
+    punch times, collapses accidental double-taps (<= 10 min apart), and reads the
+    standard sequence: 1st = clock in, 2nd = lunch out, 3rd = lunch back, 4th = off work.
+    Works for both completed 4+ punch days and live 3-punch days still on shift.
     """
     if clocks is None or isinstance(clocks, float):
         return "", "", 0
@@ -166,51 +165,35 @@ def lunch_span(clocks):
         clocks = parse_clocks_text(clocks)
     if not isinstance(clocks, (list, tuple)) or len(clocks) < 3:
         return "", "", 0
-    if clocks[0][0] != "上班":
-        return "", "", 0
-    first_m = _clock_to_mins(clocks[0][1])
-    if first_m is None:
-        return "", "", 0
-    # In-progress shift (3 punches: morning in -> lunch out -> lunch back)
-    if len(clocks) == 3:
-        if clocks[1][0] != "下班" or clocks[2][0] != "上班":
-            return "", "", 0
-        out_m = _clock_to_mins(clocks[1][1])
-        in_m = _clock_to_mins(clocks[2][1])
-        if out_m is None or in_m is None or out_m - first_m < 30:
-            return "", "", 0
-        diff = in_m - out_m
-        if 1 <= diff <= 300:
-            return clocks[1][1], clocks[2][1], diff
-        return "", "", 0
-    if clocks[-1][0] != "下班":
-        # 5+ punches mid-day (still on shift): check pairs up to the last punch
-        for idx in range(1, len(clocks) - 1):
-            if clocks[idx][0] != "下班" or clocks[idx + 1][0] != "上班":
-                continue
-            out_m = _clock_to_mins(clocks[idx][1])
-            in_m = _clock_to_mins(clocks[idx + 1][1])
-            if out_m is None or in_m is None or out_m - first_m < 30:
-                continue
-            diff = in_m - out_m
-            if 1 <= diff <= 300:
-                return clocks[idx][1], clocks[idx + 1][1], diff
-        return "", "", 0
-    last_m = _clock_to_mins(clocks[-1][1])
-    if last_m is None:
-        return "", "", 0
-    for idx in range(1, len(clocks) - 2):
-        if clocks[idx][0] != "下班" or clocks[idx + 1][0] != "上班":
+    pts = []
+    for item in clocks:
+        clock = item[1] if isinstance(item, (list, tuple)) and len(item) >= 2 else item
+        mins = _clock_to_mins(clock)
+        if mins is not None:
+            pts.append((mins, str(clock).strip()))
+    pts.sort(key=lambda pair: pair[0])
+    clean = []
+    for mins, text in pts:
+        if clean and (mins - clean[-1][0]) <= 10:
             continue
-        out_m = _clock_to_mins(clocks[idx][1])
-        in_m = _clock_to_mins(clocks[idx + 1][1])
-        if out_m is None or in_m is None:
-            continue
-        if out_m - first_m < 30 or last_m - in_m < 30:
-            continue
-        diff = in_m - out_m
-        if 1 <= diff <= 300:
-            return clocks[idx][1], clocks[idx + 1][1], diff
+        clean.append((mins, text))
+    if len(clean) < 3:
+        return "", "", 0
+    # Must have worked at least 30 min before lunch out
+    if clean[1][0] - clean[0][0] < 30:
+        return "", "", 0
+    diff = clean[2][0] - clean[1][0]
+    if len(clean) == 3:
+        # In-progress shift (1st=in, 2nd=lunch out, 3rd=lunch back):
+        # Cap at 150 min so a missed-lunch 3-punch day (e.g. 07:00 -> 12:30 -> 16:30) isn't misread as lunch.
+        if 15 <= diff <= 150:
+            return clean[1][1], clean[2][1], diff
+        return "", "", 0
+    # Completed 4+ punch shift: must have worked at least 30 min after lunch return
+    if clean[-1][0] - clean[2][0] < 30:
+        return "", "", 0
+    if 15 <= diff <= 180:
+        return clean[1][1], clean[2][1], diff
     return "", "", 0
 
 
