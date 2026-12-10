@@ -1,6 +1,6 @@
 # GrainHR handoff
 
-Current code version: **1.8.3** (`VERSION`, git tag `v1.8.3`).
+Current code version: **1.8.4** (`VERSION`, git tag `v1.8.4`).
 GitHub: `https://github.com/smoky1126/GrainHR` branch `main`.
 The next agent should clone that repo. This file is the map. `CHANGELOG.md` stops at 1.6.32, so use `git log` and `VERSION` for anything newer.
 
@@ -133,8 +133,8 @@ Menu is built in `app/main.py` (7 self-explanatory pages across 3 groups).
 |---|---|---|
 | 今日出勤 | `app/views/today.py` | Daily board: who should be in, who punched, lunch alerts, unified lookup. |
 | 總覽 | `app/views/overview.py` | Monthly command center: workflow progress, cost breakdown, per-book status. |
-| 出勤紀錄 | `app/views/attendance.py`, `names.py` | Daily attendance grid, lateness summary, and inline fuzzy name matching (alerts only when unmatched). |
-| 審核 | `app/views/review.py`, `review_cards.py` | Priority-triaged FT exceptions, PT punch verification, and alert-only lunch checks. |
+| 出勤紀錄 | `app/views/attendance.py`, `names.py` | Daily attendance grid (with inline lunch duration), lateness summary, period lunch log (non-office), and inline fuzzy name matching. |
+| 審核 | `app/views/review.py`, `review_cards.py` | Priority-triaged FT exceptions and PT punch verification. |
 | 薪金表 | `app/views/salary.py`, `salary_editor.py` | FT & PT pay editors (with automatic PT month-to-month rate/scheme carryover) and new joiners. |
 | 出糧 | `app/views/payout.py`, `early_pay.py`, `empf.py`, `records.py` | FT/PT PDF slips & ZIP, HSBC autopay CSVs, early leaver pay, eMPF (v1.5.1 + in-app overrides), archives, and Admin month close. |
 | 員工總表 | `app/views/staff.py`, `leave.py` | Staff master (join/leave/salary/renew/backups) and integrated leave balances tab. |

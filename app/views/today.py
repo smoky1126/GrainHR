@@ -135,14 +135,20 @@ def _lunch_info(row, limit=None):
         row.get("Chosen shop"),
         row.get("DAKA in place") or row.get("DAKA place"),
         row.get("Rosters"),
+        row.get("DAKA out place"),
     ):
         return "", "", 0, False
-    mins = int(_minutes(row.get("Lunch mins")))
-    lunch_text = str(row.get("Lunch") or "").strip()
-    if mins > 0 and "–" in lunch_text:
-        l_out, l_in = [part.strip() for part in lunch_text.split("–", 1)]
+    clocks = row.get("DAKA clocks")
+    clocks_text = "" if (clocks is None or (isinstance(clocks, float) and pd.isna(clocks))) else str(clocks).strip()
+    if clocks_text:
+        l_out, l_in, mins = lunch_span(clocks_text)
     else:
-        l_out, l_in, mins = lunch_span(row.get("DAKA clocks") or "")
+        mins = int(_minutes(row.get("Lunch mins")))
+        lunch_text = str(row.get("Lunch") or "").strip()
+        if mins > 0 and "–" in lunch_text:
+            l_out, l_in = [part.strip() for part in lunch_text.split("–", 1)]
+        else:
+            l_out, l_in, mins = "", "", 0
     return l_out, l_in, mins, mins > limit
 
 
@@ -432,7 +438,7 @@ def _board_explorer(frame, missing, picked):
 
     if shown is None or not len(shown):
         if picked_bucket == "lunch":
-            st.info(f"這一天沒有午膳超過 {lunch_alert_minutes()} 分鐘的紀錄（可按上方「昨天」或到「審核 → 午膳超時」查看整月紀錄）。")
+            st.info(f"這一天沒有午膳超過 {lunch_alert_minutes()} 分鐘的紀錄（可按上方「昨天」或到「出勤紀錄 → 午膳紀錄」查看任何時段）。")
         else:
             st.info("這個篩選條件下沒有紀錄。")
         return

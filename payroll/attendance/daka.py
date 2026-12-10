@@ -197,14 +197,18 @@ def lunch_span(clocks):
     return "", "", 0
 
 
-def is_office_shift(shop="", place="", department=""):
-    """True when a shift belongs to Office (11F), which is excluded from shop lunch alerts."""
-    joined = " ".join(str(x or "") for x in (shop, place, department)).upper()
+def is_office_shift(shop="", place="", department="", out_place=""):
+    """True when a shift belongs to Office (11F), which is excluded from shop lunch checks."""
+    joined = " ".join(str(x or "") for x in (shop, place, department, out_place)).upper()
     return any(tok in joined for tok in ("11F", "11/F", "OFFICE", "寫字樓"))
 
 
-def lunch_alerts_from_days(days_frame, limit=LUNCH_ALERT_MINUTES):
-    """Return Production & Retail (FT & PT, excluding Office) rows whose lunch exceeded `limit` minutes."""
+def lunch_records_from_days(days_frame, limit=LUNCH_ALERT_MINUTES, only_over=False):
+    """Return Production & Retail (FT & PT, strictly excluding Office) lunch records.
+
+    When `only_over=True`, keeps only rows exceeding `limit` minutes.
+    Prefers chronological `lunch_span(DAKA clocks)` whenever punch logs exist.
+    """
     columns = ["日期", "姓名", "地點", "午膳開始", "午膳結束", "午膳分鐘", "超時(+分)", "打卡紀錄"]
     if days_frame is None or len(days_frame) == 0:
         return pd.DataFrame(columns=columns)
@@ -214,22 +218,30 @@ def lunch_alerts_from_days(days_frame, limit=LUNCH_ALERT_MINUTES):
     for _, row in days_frame.iterrows():
         shop = str(row.get("Chosen shop") or "").strip()
         place = str(row.get("DAKA in place") or row.get("DAKA place") or "").strip()
+        out_place = str(row.get("DAKA out place") or "").strip()
         rosters = str(row.get("Rosters") or "").strip()
-        if is_office_shift(shop, place, rosters):
+        if is_office_shift(shop, place, rosters, out_place):
             continue
-        mins = 0
-        raw_mins = row.get("Lunch mins")
-        if raw_mins is not None and not pd.isna(raw_mins):
-            try:
-                mins = int(float(raw_mins))
-            except (TypeError, ValueError):
-                mins = 0
-        lunch_text = str(row.get("Lunch") or "").strip()
-        if mins > 0 and "–" in lunch_text:
-            l_out, l_in = [part.strip() for part in lunch_text.split("–", 1)]
+        clocks_raw = row.get("DAKA clocks")
+        clocks_text = "" if (clocks_raw is None or (isinstance(clocks_raw, float) and pd.isna(clocks_raw))) else str(clocks_raw).strip()
+        if clocks_text:
+            l_out, l_in, mins = lunch_span(clocks_text)
         else:
-            l_out, l_in, mins = lunch_span(row.get("DAKA clocks") or "")
-        if mins <= limit:
+            mins = 0
+            raw_mins = row.get("Lunch mins")
+            if raw_mins is not None and not pd.isna(raw_mins):
+                try:
+                    mins = int(float(raw_mins))
+                except (TypeError, ValueError):
+                    mins = 0
+            lunch_text = str(row.get("Lunch") or "").strip()
+            if mins > 0 and "–" in lunch_text:
+                l_out, l_in = [part.strip() for part in lunch_text.split("–", 1)]
+            else:
+                l_out, l_in, mins = "", "", 0
+        if mins <= 0:
+            continue
+        if only_over and mins <= limit:
             continue
         label = shop_label(shop) if shop else (place or "—")
         rows.append({
@@ -238,14 +250,19 @@ def lunch_alerts_from_days(days_frame, limit=LUNCH_ALERT_MINUTES):
             "地點": label,
             "午膳開始": l_out,
             "午膳結束": l_in,
-            "午膳分鐘": mins,
-            "超時(+分)": mins - 60,
-            "打卡紀錄": str(row.get("DAKA clocks") or ""),
+            "午膳分鐘": int(mins),
+            "超時(+分)": max(0, int(mins) - 60),
+            "打卡紀錄": clocks_text,
         })
     if not rows:
         return pd.DataFrame(columns=columns)
     out = pd.DataFrame(rows, columns=columns)
     return out.sort_values(["日期", "午膳分鐘"], ascending=[False, False]).reset_index(drop=True)
+
+
+def lunch_alerts_from_days(days_frame, limit=LUNCH_ALERT_MINUTES):
+    """Return Production & Retail (FT & PT, excluding Office) rows whose lunch exceeded `limit` minutes."""
+    return lunch_records_from_days(days_frame, limit=limit, only_over=True)
 
 
 def format_clocks(clocks):

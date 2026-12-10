@@ -13,6 +13,7 @@ from payroll.attendance.daka import (
     format_clocks,
     is_office_shift,
     lunch_alerts_from_days,
+    lunch_records_from_days,
     lunch_span,
 )
 from payroll.attendance.days import merge_days
@@ -89,6 +90,11 @@ def test_lunch_alerts_from_merge_days_and_zero_salary_impact():
     assert alerts.iloc[0]["姓名"] == "阿明"
     assert int(alerts.iloc[0]["午膳分鐘"]) == 75
     assert int(alerts.iloc[0]["超時(+分)"]) == 15
+
+    # Full lunch records (only_over=False) includes 阿明 (75m) & 阿美 (65m), STILL strictly excludes Office (寫字樓甲)!
+    all_records = lunch_records_from_days(evidence, only_over=False)
+    assert set(all_records["姓名"]) == {"阿明", "阿美"}, all_records
+    assert "寫字樓甲" not in set(all_records["姓名"])
 
 
 if __name__ == "__main__":

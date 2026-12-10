@@ -338,6 +338,10 @@ def _day_table(frame):
                 "工時", width="medium",
                 help="平常是更表時數加加班，減早退。休息日有打卡則按上班到下班計算。",
             ),
+            "午膳": st.column_config.TextColumn(
+                "午膳", width="medium",
+                help="生產及零售同事午膳時段及分鐘（不含寫字樓）；超時會以紅色標示。",
+            ),
             "全部打卡": st.column_config.TextColumn(
                 "全部打卡", width="medium", help="DAKA 當日每一次打卡。",
             ),
@@ -680,10 +684,175 @@ def _late_report(info, staff):
         _show_late_notes(person["ot_dates"])
 
 
+def _lunch_excel_bytes(records, summary_df):
+    from payroll.core.excel_io import safe_frame
+
+    buffer = BytesIO()
+    with pd.ExcelWriter(buffer, engine="xlsxwriter") as writer:
+        if summary_df is not None and len(summary_df):
+            safe_frame(summary_df).to_excel(writer, index=False, sheet_name="各同事統計")
+            ws_sum = writer.sheets["各同事統計"]
+            for idx, col in enumerate(summary_df.columns):
+                ws_sum.set_column(idx, idx, max(12, len(str(col)) * 2 + 4))
+        safe_frame(records).to_excel(writer, index=False, sheet_name="每日午膳明細")
+        ws_det = writer.sheets["每日午膳明細"]
+        for idx, col in enumerate(records.columns):
+            width = 38 if col == "打卡紀錄" else max(12, len(str(col)) * 2 + 4)
+            ws_det.set_column(idx, idx, width)
+    return buffer.getvalue()
+
+
+@st.fragment
+def _lunch_report(info):
+    from payroll.attendance.daka import lunch_records_from_days
+    from payroll.core.settings import lunch_alert_minutes
+
+    limit = lunch_alert_minutes()
+    st.caption(f"僅統計生產及零售同事（全職及兼職，不含寫字樓）；超過 {limit} 分鐘為超時提示，不扣薪、不阻擋出糧。")
+    today = date.today()
+    month_start = date(info["year"], info["month"], 1)
+    month_end = date(info["year"], info["month"], info["days"])
+    default_end = min(today, month_end)
+    default_start = max(month_start, default_end - timedelta(days=6))
+
+    with st.container(border=True):
+        c_whole, c_range, c_over = st.columns([0.75, 1.85, 1.4], vertical_alignment="bottom")
+        whole = c_whole.checkbox("整月", value=True, key="lunch-whole")
+        picked = c_range.date_input(
+            "查看日期",
+            value=(default_start, default_end),
+            disabled=whole,
+            key="lunch-range",
+            format="YYYY-MM-DD",
+        )
+        only_over = c_over.toggle(f"只看超時（>{limit} 分鐘）", value=True, key="lunch-only-over")
+
+    start, end = _range_bounds(picked, default_end)
+    days, note = _days_for_range(info, start, end, whole, DEMO)
+    if days is None or not len(days):
+        empty_state("沒有出勤紀錄", note or "這段期間還沒有打卡紀錄。")
+        return
+    if note:
+        st.info(note)
+
+    # Ensure DAKA clocks are populated when reading older cached days.xlsx
+    if "DAKA clocks" not in days.columns or days["DAKA clocks"].astype(str).str.strip().eq("").all():
+        if whole and info["daka"].exists():
+            days = _counted_days(days, info["daka"], info["daka"].stat().st_mtime_ns)
+
+    all_lunch = lunch_records_from_days(days, limit=limit, only_over=False)
+    if all_lunch.empty:
+        _empty("沒有午膳紀錄", "這段期間生產及零售同事暫未有完整的午膳打卡（不含寫字樓）。")
+        return
+
+    places = ["全部地點", *sorted(all_lunch["地點"].dropna().astype(str).unique().tolist())]
+    f_place, f_query = st.columns([1.2, 2.0], vertical_alignment="bottom")
+    picked_place = f_place.selectbox("地點", places, key="lunch-place", label_visibility="collapsed")
+    query = (
+        f_query.text_input(
+            "搜尋姓名",
+            key="lunch-query",
+            type="search",
+            live=True,
+            placeholder="輸入姓名即時篩選…",
+            label_visibility="collapsed",
+        )
+        or ""
+    ).strip().lower()
+
+    scoped = all_lunch
+    if picked_place != "全部地點":
+        scoped = scoped[scoped["地點"].astype(str).eq(picked_place)]
+    if query:
+        scoped = scoped[scoped["姓名"].astype(str).str.lower().str.contains(query, regex=False)]
+
+    shown = scoped[scoped["午膳分鐘"] > limit] if only_over else scoped
+    over_count = int((scoped["午膳分鐘"] > limit).sum()) if len(scoped) else 0
+    avg_mins = round(float(shown["午膳分鐘"].mean()), 1) if len(shown) else 0.0
+    max_mins = int(shown["午膳分鐘"].max()) if len(shown) else 0
+
+    cols = st.columns(4)
+    cards = (
+        ("超時次數" if only_over else "午膳筆數", f"{len(shown)} 次", f"共 {len(scoped)} 筆午膳紀錄" if only_over else f"其中超時 {over_count} 次", "warn" if over_count else "ok"),
+        ("涉及同事", f"{shown['姓名'].nunique() if len(shown) else 0} 人", "生產及零售（不含寫字樓）", "info"),
+        ("平均午膳", f"{avg_mins:g} 分" if len(shown) else "—", "所選條件平均", "muted"),
+        ("最長午膳", f"{max_mins} 分" if len(shown) else "—", f"超出 +{max(0, max_mins - 60)} 分" if max_mins > 60 else "正常範圍", "block" if max_mins > limit else "ok"),
+    )
+    for col, (lbl, val, sub, tone) in zip(cols, cards):
+        with col:
+            kpi(lbl, val, sub, tone)
+
+    if shown.empty:
+        st.success(f"所選期間及條件下沒有午膳超過 {limit} 分鐘的紀錄。關閉「只看超時」可查看全部午膳時間。")
+        return
+
+    # Per-staff rollup over the selected period
+    summary_df = (
+        shown.groupby("姓名", as_index=False)
+        .agg(
+            地點=("地點", lambda s: "、".join(dict.fromkeys(str(x) for x in s if x))),
+            紀錄次數=("午膳分鐘", "count"),
+            超時次數=("午膳分鐘", lambda s: int((s > limit).sum())),
+            平均分鐘=("午膳分鐘", lambda s: round(float(s.mean()), 1)),
+            最長分鐘=("午膳分鐘", "max"),
+        )
+        .sort_values(["超時次數", "最長分鐘", "平均分鐘"], ascending=[False, False, False])
+        .reset_index(drop=True)
+    )
+    if len(summary_df) > 1:
+        st.space("small")
+        st.markdown("**各同事午膳統計**")
+        st.dataframe(
+            summary_df,
+            hide_index=True,
+            width="stretch",
+            alt="各同事所選期間午膳統計",
+            column_config={
+                "姓名": st.column_config.TextColumn("姓名", width="medium", pinned=True),
+                "地點": st.column_config.TextColumn("地點", width="medium"),
+                "紀錄次數": st.column_config.NumberColumn("紀錄次數", format="%d 次"),
+                "超時次數": st.column_config.NumberColumn(f"超時(>{limit}分)", format="%d 次"),
+                "平均分鐘": st.column_config.NumberColumn("平均", format="%.1f 分"),
+                "最長分鐘": st.column_config.NumberColumn("最長", format="%d 分"),
+            },
+        )
+
+    st.space("small")
+    st.markdown("**每日午膳明細**")
+    detail = shown.copy()
+    detail.insert(3, "午膳時段", detail["午膳開始"].astype(str) + "–" + detail["午膳結束"].astype(str))
+    detail_view = detail[["日期", "姓名", "地點", "午膳時段", "午膳分鐘", "超時(+分)", "打卡紀錄"]]
+    st.dataframe(
+        detail_view,
+        hide_index=True,
+        width="stretch",
+        alt="所選期間每日午膳明細",
+        column_config={
+            "日期": st.column_config.TextColumn("日期", width="small"),
+            "姓名": st.column_config.TextColumn("姓名", width="medium", pinned=True),
+            "地點": st.column_config.TextColumn("地點", width="medium"),
+            "午膳時段": st.column_config.TextColumn("午膳時段", width="small"),
+            "午膳分鐘": st.column_config.NumberColumn("午膳分鐘", format="%d 分"),
+            "超時(+分)": st.column_config.NumberColumn("超出 1 小時", format="+%d 分"),
+            "打卡紀錄": st.column_config.TextColumn("全日打卡", width="large"),
+        },
+    )
+    tag = info["key"] if whole else f"{start.isoformat()}_{end.isoformat()}"
+    st.download_button(
+        "下載午膳紀錄 (Excel)",
+        data=lambda d=detail_view, s=summary_df: _lunch_excel_bytes(d, s),
+        file_name=f"午膳紀錄_{tag}.xlsx",
+        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        icon=":material/download:",
+        key="lunch-export",
+        on_click="ignore",
+    )
+
+
 def page_attendance():
     info, readonly, draft, staff, _table = _context(steps=True, edit=True, build=False)
     status = cached_step_status(info, draft, staff, _table)
-    page_header("出勤紀錄", _month_label(info["key"]), purpose="核對每日打卡、遲到統計，以及自動名字配對。")
+    page_header("出勤紀錄", _month_label(info["key"]), purpose="核對每日打卡、遲到統計、午膳時間及名字配對。")
     from app.views.cctv import month_alert
     from payroll.core.history import is_issued
     issued = is_issued(info["key"])
@@ -701,8 +870,8 @@ def page_attendance():
             icon=":material/link_off:",
         )
     names_tab_label = f"名字配對 ({unmatched_n})" if unmatched_n else "名字配對"
-    daily, late, names_tab = st.tabs(
-        ["每日紀錄", "遲到統計", names_tab_label],
+    daily, late, lunch_tab, names_tab = st.tabs(
+        ["每日紀錄", "遲到統計", "午膳紀錄", names_tab_label],
         on_change="rerun",
         key="attendance-tabs",
     )
@@ -712,6 +881,9 @@ def page_attendance():
     if late.open:
         with late:
             _late_report(info, staff)
+    if lunch_tab.open:
+        with lunch_tab:
+            _lunch_report(info)
     if names_tab.open:
         with names_tab:
             from app.views.names import render_names_panel

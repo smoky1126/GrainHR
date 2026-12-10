@@ -300,7 +300,6 @@ def _store_page_cache(key, refresh):
         ("carry", _store_carry),
         ("sheet", _store_sheets),
         ("names", _store_names_status),
-        ("lunch", _store_lunch_alerts),
     ):
         try:
             wrote = keep(info, refresh) or wrote
@@ -380,42 +379,6 @@ def _store_names_status(info, refresh):
             "stamp": stamp,
         }
     store.save_json(f"names_status:{key}", payload)
-    return True
-
-
-def _store_lunch_alerts(info, refresh):
-    """Pre-compute midday break (>limit min) alerts for Production & Retail."""
-    from payroll.attendance.daka import lunch_alerts_from_days, punch_logs
-    from payroll.attendance.lateness import add_punch_counts
-    from payroll.core.excel_io import file_stamp, read_excel
-    from payroll.core.settings import lunch_alert_minutes
-
-    limit = lunch_alert_minutes()
-    key = info["key"]
-    days = store.cached_frame("days", key)
-    if days is None:
-        days_path = info["system"] / "days.xlsx"
-        if days_path.exists():
-            days = read_excel(days_path)
-    if days is None or not len(days):
-        return False
-    daka_stamp = None
-    try:
-        if info["daka"].exists():
-            daka_stamp = file_stamp(info["daka"])
-    except OSError:
-        daka_stamp = None
-    stamp = repr((daka_stamp, len(days), limit))
-    stored = store.get_frame("lunch_alerts", key)
-    if not refresh and isinstance(stored, dict) and stored.get("stamp") == stamp:
-        return False
-    if info["daka"].exists() and (
-        "DAKA clocks" not in days.columns or days["DAKA clocks"].astype(str).str.strip().eq("").all()
-    ):
-        logs = punch_logs(info["daka"])
-        days = add_punch_counts(days, {k: len(v) for k, v in logs.items()}, logs)
-    alerts = lunch_alerts_from_days(days, limit=limit)
-    store.put_frame("lunch_alerts", key, {"stamp": stamp, "rows": alerts})
     return True
 
 
