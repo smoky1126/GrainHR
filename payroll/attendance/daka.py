@@ -154,21 +154,50 @@ def parse_clocks_text(text):
 def lunch_span(clocks):
     """Extract midday lunch break (out_time, in_time, minutes) from a day's DAKA punches.
 
-    Requires a 4+ punch day starting with 上班 and ending with 下班, with at least
-    30 minutes worked before lunch out and after lunch return (filters double-taps).
+    Supports both completed 4+ punch days (上班 → 下班 → 上班 → 下班) and in-progress
+    3-punch live days where staff have already returned from lunch but not yet clocked
+    out for the day (上班 → 下班 → 上班). Requires at least 30 minutes worked before
+    lunch out (and after lunch return when a final clock-out exists) to filter double-taps.
     Returns ('', '', 0) when no clean midday lunch pair is present.
     """
     if clocks is None or isinstance(clocks, float):
         return "", "", 0
     if isinstance(clocks, str):
         clocks = parse_clocks_text(clocks)
-    if not isinstance(clocks, (list, tuple)) or len(clocks) < 4:
+    if not isinstance(clocks, (list, tuple)) or len(clocks) < 3:
         return "", "", 0
-    if clocks[0][0] != "上班" or clocks[-1][0] != "下班":
+    if clocks[0][0] != "上班":
         return "", "", 0
     first_m = _clock_to_mins(clocks[0][1])
+    if first_m is None:
+        return "", "", 0
+    # In-progress shift (3 punches: morning in -> lunch out -> lunch back)
+    if len(clocks) == 3:
+        if clocks[1][0] != "下班" or clocks[2][0] != "上班":
+            return "", "", 0
+        out_m = _clock_to_mins(clocks[1][1])
+        in_m = _clock_to_mins(clocks[2][1])
+        if out_m is None or in_m is None or out_m - first_m < 30:
+            return "", "", 0
+        diff = in_m - out_m
+        if 1 <= diff <= 300:
+            return clocks[1][1], clocks[2][1], diff
+        return "", "", 0
+    if clocks[-1][0] != "下班":
+        # 5+ punches mid-day (still on shift): check pairs up to the last punch
+        for idx in range(1, len(clocks) - 1):
+            if clocks[idx][0] != "下班" or clocks[idx + 1][0] != "上班":
+                continue
+            out_m = _clock_to_mins(clocks[idx][1])
+            in_m = _clock_to_mins(clocks[idx + 1][1])
+            if out_m is None or in_m is None or out_m - first_m < 30:
+                continue
+            diff = in_m - out_m
+            if 1 <= diff <= 300:
+                return clocks[idx][1], clocks[idx + 1][1], diff
+        return "", "", 0
     last_m = _clock_to_mins(clocks[-1][1])
-    if first_m is None or last_m is None:
+    if last_m is None:
         return "", "", 0
     for idx in range(1, len(clocks) - 2):
         if clocks[idx][0] != "下班" or clocks[idx + 1][0] != "上班":

@@ -431,7 +431,41 @@ def _board_explorer(frame, missing, picked):
             st.caption(f"找不到更表：{name}")
 
     if shown is None or not len(shown):
-        st.info("這個篩選條件下沒有紀錄。")
+        if picked_bucket == "lunch":
+            st.info(f"這一天沒有午膳超過 {lunch_alert_minutes()} 分鐘的紀錄（可按上方「昨天」或到「審核 → 午膳超時」查看整月紀錄）。")
+        else:
+            st.info("這個篩選條件下沒有紀錄。")
+        return
+    if picked_bucket == "lunch":
+        from payroll.core.settings import shop_label
+        lunch_rows = []
+        for _, row in shown.iterrows():
+            l_out, l_in, l_mins, _over = _lunch_info(row)
+            shop = str(row.get("Chosen shop") or "").strip()
+            place = str(row.get("DAKA in place") or row.get("DAKA place") or "").strip()
+            lunch_rows.append({
+                "姓名": str(row.get("Name") or "").strip() or "—",
+                "地點": shop_label(shop) if shop else (place or "—"),
+                "午膳時段": f"{l_out}–{l_in}" if l_out and l_in else "—",
+                "午膳分鐘": int(l_mins),
+                "超出 1 小時": max(0, int(l_mins) - 60),
+                "全日打卡": str(row.get("DAKA clocks") or ""),
+            })
+        lunch_df = pd.DataFrame(lunch_rows).sort_values("午膳分鐘", ascending=False)
+        st.dataframe(
+            lunch_df,
+            hide_index=True,
+            width="stretch",
+            alt="今日午膳超時名單",
+            column_config={
+                "姓名": st.column_config.TextColumn("姓名", width="medium", pinned=True),
+                "地點": st.column_config.TextColumn("地點", width="medium"),
+                "午膳時段": st.column_config.TextColumn("午膳時段", width="small"),
+                "午膳分鐘": st.column_config.NumberColumn("午膳分鐘", format="%d 分"),
+                "超出 1 小時": st.column_config.NumberColumn("超出 1 小時", format="+%d 分"),
+                "全日打卡": st.column_config.TextColumn("全日打卡", width="large"),
+            },
+        )
         return
     st.dataframe(
         style_days(_sort_attendance(shown)),
