@@ -728,7 +728,7 @@ def _lunch_report(info):
             key="lunch-range",
             format="YYYY-MM-DD",
         )
-        only_over = c_over.toggle(f"只看超時（>{limit} 分鐘）", value=True, key="lunch-only-over")
+        only_over = c_over.toggle(f"只看超時（>{limit} 分鐘）", value=False, key="lunch-only-over")
 
     start, end = _range_bounds(picked, default_end)
     days, note = _days_for_range(info, start, end, whole, DEMO)
@@ -824,9 +824,20 @@ def _lunch_report(info):
     st.markdown("**每日午膳明細**")
     detail = shown.copy()
     detail.insert(3, "午膳時段", detail["午膳開始"].astype(str) + "–" + detail["午膳結束"].astype(str))
-    detail_view = detail[["日期", "姓名", "地點", "午膳時段", "午膳分鐘", "超時(+分)", "打卡紀錄"]]
+    detail_view = detail[["日期", "姓名", "地點", "午膳時段", "午膳分鐘", "超時(+分)", "打卡紀錄"]].copy()
+    detail_view.attrs = {}
+
+    def _paint_lunch(row):
+        styles = [""] * len(row)
+        if int(row.get("午膳分鐘") or 0) > limit:
+            red = "color: #C00000; font-weight: 700"
+            for col_name in ("午膳時段", "午膳分鐘", "超時(+分)"):
+                if col_name in row.index:
+                    styles[list(row.index).index(col_name)] = red
+        return styles
+
     st.dataframe(
-        detail_view,
+        detail_view.style.apply(_paint_lunch, axis=1),
         hide_index=True,
         width="stretch",
         alt="所選期間每日午膳明細",

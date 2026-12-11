@@ -325,9 +325,26 @@ def _join(dates):
     return "、".join(dates)
 
 
+def _distinct_punch_count(clocks):
+    """Count distinct punch times ignoring 上班/下班 labels (collapses double-taps <= 10 min)."""
+    pts = sorted(m for m in (_minutes(t) for _kind, t in (clocks or [])) if m is not None)
+    clean = []
+    for m in pts:
+        if clean and (m - clean[-1]) <= 10:
+            continue
+        clean.append(m)
+    return len(clean)
+
+
 def _real_early_leave(roster, clock_out, clocks):
-    """After a lunch pair (2+ 下班 punches), leaving 61-240 min early is a real early leave, not lunch."""
-    if not clocks or sum(1 for kind, _time in clocks if kind in {"下班", "out"}) < 2:
+    """After a lunch pair (4+ distinct punches or 2+ 下班 punches), leaving 61-240 min early is a real early leave."""
+    if not clocks:
+        return 0
+    has_lunch_pair = (
+        _distinct_punch_count(clocks) >= 4
+        or sum(1 for kind, _time in clocks if kind in {"下班", "out"}) >= 2
+    )
+    if not has_lunch_pair:
         return 0
     match = SHIFT.search(_text(roster))
     if not match:

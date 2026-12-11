@@ -475,6 +475,26 @@ def test_early_leave_after_lunch_pair_is_early_not_missing_clock_out():
     if eu["early_text"] != "15/11 86分鐘" or eu["cctv_out_dates"] != "16/11 下班 13:06":
         raise SystemExit(eu)
 
+    # Wrong button labels (3x 上班 + 1x 下班 = 4 distinct punches) must still count as real early leave, not 下班缺卡
+    wrong_lbl = pd.DataFrame([
+        {"shop": "3F_Bread", "name": "阿雲 (PT)", "date": "2026-12-08", "roster": "8:00-17:00"},
+    ])
+    wrong_p = {
+        "__names__": {"阿雲 (PT)"},
+        ("阿雲 (PT)", "2026-12-08"): {
+            "in": "7:47", "out": "15:32", "place": "", "code": "",
+            "clocks": [("上班", "7:47"), ("上班", "12:28"), ("上班", "13:21"), ("下班", "15:32")],
+        },
+    }
+    s2, ev2 = merge_days(wrong_lbl, wrong_p)
+    row2 = ev2.iloc[0]
+    if int(row2["Early"]) != 88 or "缺卡" in str(row2["Status"]):
+        raise SystemExit(f"4 distinct punches with wrong labels should be early leave, got: {row2.to_dict()}")
+    from payroll.attendance.days import day_hours
+    hrs2 = day_hours(row2["Roster cell"], row2["OT"], row2["Early"], row2["DAKA in"], row2["DAKA out"], row2["Status"])
+    if hrs2 != "7.5":
+        raise SystemExit(f"expected 7.5 hours, got {hrs2!r}")
+
 
 def test_half_day_leave_with_punch_counts_as_half_day_leave():
     facts = pd.DataFrame([
