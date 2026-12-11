@@ -781,9 +781,12 @@ def merge_days(facts, punches, assume_until=None):
                     early = real_early
                     left_very_early = False
             if left_very_early:
-                status = STATUS["missing clock-out"]
-                person["missing"].append(punch_label(label, "out"))
-                cctv_out = f"下班 {clock_out}"
+                if str(date)[:10] >= today_iso:
+                    status = "在工作"
+                else:
+                    status = STATUS["missing clock-out"]
+                    person["missing"].append(punch_label(label, "out"))
+                    cctv_out = f"下班 {clock_out}"
             else:
                 person["worked"] += 1
                 person["worked_shops"][chosen_shop] += 1
@@ -840,8 +843,9 @@ def merge_days(facts, punches, assume_until=None):
             if has_out:
                 early, overtime, left_very_early = _departure(chosen.get("roster"), clock_out)
                 if left_very_early:
-                    cctv_out = f"下班 {clock_out}"
-                    status = f"{status}、{STATUS['missing clock-out']}"
+                    if str(date)[:10] < today_iso:
+                        cctv_out = f"下班 {clock_out}"
+                        status = f"{status}、{STATUS['missing clock-out']}"
                 elif early:
                     person["early"] += early
                     person["early_dates"].append(f"{label} {int(early)}分鐘")

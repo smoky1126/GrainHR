@@ -172,6 +172,10 @@ def test_a_missing_or_lunch_clock_out_is_flagged():
     summaries, _days = merge_days(_facts([(today, "07:00-23:59")]), _punches([(today, "07:00", "")]))
     if summaries["Ada"]["cctv_out_dates"] or summaries["Ada"]["missing_dates"]:
         raise SystemExit("a shift still going today is not a missing clock-out yet")
+    # Clocking out for lunch mid-shift today must also say 在工作, NOT 下班缺卡 / missing_dates
+    summaries, lunch_days = merge_days(_facts([(today, "05:30-15:00")]), _punches([(today, "05:16", "10:45")]))
+    if summaries["Ada"]["cctv_out_dates"] or summaries["Ada"]["missing_dates"] or list(lunch_days["Status"]) != ["在工作"]:
+        raise SystemExit(("a lunch punch on today's ongoing shift must not flag missing clock-out", summaries["Ada"], list(lunch_days["Status"])))
     summaries, days = merge_days(_facts([(today, "23:00-23:59")]), _punches([(today, "", "")]))
     if summaries["Ada"]["missing_dates"] or summaries["Ada"]["cctv_dates"] or list(days["Status"]) != ["未上班"]:
         raise SystemExit(("a shift that has not started today is not flagged", summaries["Ada"], list(days["Status"])))
