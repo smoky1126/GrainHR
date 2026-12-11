@@ -105,6 +105,10 @@ def test_record_is_kept_and_a_second_pay_is_refused():
             "name": "甲", "leave_date": date(2026, 11, 21),
         }
         record_early(info, person, date(2026, 11, 22), 480, root / "slip.xlsx")
+        from payroll.pay.early import latest_early, update_early_reference
+        update_early_reference(info, "P1", "REF-PT-001")
+        if latest_early(info)["P1"].get("reference") != "REF-PT-001":
+            raise SystemExit(f"reference was not saved: {latest_early(info)['P1']}")
         ids, numbers = early_keys(info)
         if numbers != {"P1"} or ids:
             raise SystemExit((ids, numbers))

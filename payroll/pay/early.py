@@ -16,7 +16,7 @@ from payroll.staff.staff import _as_date, _text
 EARLY_NOTE = "已提前出糧，月結不再發放。"
 COLUMNS = [
     "time", "user", "kind", "book", "employee_no", "staff_id", "name",
-    "leave_date", "pay_date", "net", "slip",
+    "leave_date", "pay_date", "net", "slip", "reference",
 ]
 _MONTHS = [
     "", "Jan", "Feb", "Mar", "Apr", "May", "Jun",
@@ -555,6 +555,31 @@ def revise_issued_net(info, employee_no, net):
         return
     frame.at[matches[-1], "net"] = amount
     save_excel(early_path(info), frame.reindex(columns=COLUMNS))
+    _EARLY.clear()
+
+
+def update_early_reference(info, employee_no, reference):
+    """Save or update the bank transaction reference on an issued early-pay record."""
+    from payroll.core.excel_io import save_excel
+    from payroll.pay.review import log_changes
+
+    frame = load_early(info)
+    if frame.empty or "employee_no" not in frame.columns:
+        return
+    number = _text(employee_no)
+    matches = [index for index, value in frame["employee_no"].items() if _text(value) == number]
+    if not matches:
+        return
+    idx = matches[-1]
+    old = _text(frame.at[idx, "reference"]) if "reference" in frame.columns else ""
+    new = _text(reference)
+    if "reference" in frame.columns and frame["reference"].dtype != object:
+        frame["reference"] = frame["reference"].astype(object)
+    frame.at[idx, "reference"] = new
+    save_excel(early_path(info), frame.reindex(columns=COLUMNS))
+    _EARLY.clear()
+    if old != new:
+        log_changes(info.get("key", ""), number, [("salary_reference", old, new)])
 
 
 def record_early(info, person, pay_date, net, slip):
@@ -585,9 +610,11 @@ def record_early(info, person, pay_date, net, slip):
         "pay_date": pay_text,
         "net": amount,
         "slip": str(slip),
+        "reference": _text(person.get("reference")),
     }
     frame = pd.concat([frame, pd.DataFrame([row])], ignore_index=True)
     save_excel(early_path(info), frame.reindex(columns=COLUMNS))
+    _EARLY.clear()
 
 
 def _find(info, employee_no, book, kind):
@@ -630,16 +657,21 @@ def slip_pdf(info, row):
     return write_office_pdf(Path(info["output"]) / "個別" / slip_file_name(row, info), row, info)
 
 
-def _issue_part(info, person):
+def _issue_part(info, person, pay_date=None):
+    from payroll.documents.pt_slip_pdf import pt_slip_file_name, render_pt_slip_pdf
     from payroll.pay.part_time import pt_reference, summary_book
+    from payroll.staff.staff import load_staff
 
     clipped, row = _part_calculation(info, person)
-    data = summary_book(info, person["book"], [clipped], pt_reference(info, person["book"]))
+    ref = pt_reference(info, person["book"])
     folder = Path(info["output"]) / "個別"
     folder.mkdir(parents=True, exist_ok=True)
-    path = folder / f"PT_{person['employee_no']}_{_safe_name(person['name'], person['employee_no'])}.xlsx"
-    path.write_bytes(data)
-    return path, clipped["transfer"], row
+    xlsx_path = folder / f"PT_{person['employee_no']}_{_safe_name(person['name'], person['employee_no'])}.xlsx"
+    xlsx_path.write_bytes(summary_book(info, person["book"], [clipped], ref))
+    pdf_path = folder / pt_slip_file_name(clipped, info)
+    pay_text = format_pay_date(pay_date) if hasattr(pay_date, "day") else _text(pay_date)
+    pdf_path.write_bytes(render_pt_slip_pdf(clipped, info, staff=load_staff(), reference=ref, pay_date=pay_text))
+    return pdf_path, clipped["transfer"], row
 
 
 def _mark_part_unpaid(info, row):
@@ -649,6 +681,7 @@ def _mark_part_unpaid(info, row):
         "rate": row["rate"],
         "scheme": row["scheme"],
         "extra_hours": row["extra_hours"],
+        "extra_amount": row.get("extra_amount", 0),
         "extra_note": row.get("extra_note", ""),
         "bank": row.get("bank", ""),
         "account": row.get("account", ""),
@@ -674,7 +707,7 @@ def issue_early(info, employee_no, pay_date, book=None, kind=None, last_day=None
         raise SystemExit("已經提前出糧，不會再發一次。")
     part_row = None
     if person["kind"] == "part":
-        path, net, part_row = _issue_part(info, person)
+        path, net, part_row = _issue_part(info, person, pay_date=pay_date)
     else:
         path, net = _issue_full(info, person, pay_date)
     record_early(info, person, pay_date, net, path)

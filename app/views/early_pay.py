@@ -35,7 +35,7 @@ def _card(info, draft, person, record, part_rows, readonly):
             panel = st.expander("查看、修改及下載糧單", key=f"early-open-{key}", on_change="rerun")
             with panel:
                 if panel.open:
-                    _issued_editor(info, draft, person, record, readonly, key)
+                    _issued_editor(info, draft, person, record, readonly, key, part_row=part_rows.get(person["employee_no"]))
             return
         amount = None
         reason = ""
@@ -100,7 +100,99 @@ def _card(info, draft, person, record, part_rows, readonly):
             )
 
 
-def _issued_editor(info, draft, person, record, readonly, key):
+def _issued_part_editor(info, person, record, part_row, readonly, key):
+    from app.components.autopay import offer_autopay
+    from app.components.chips import chips
+    from payroll.documents.autopay_csv import payments_from_part_time
+    from payroll.documents.pt_slip_pdf import pt_slip_file_name, render_pt_slip_pdf
+    from payroll.pay.early import update_early_reference
+    from payroll.pay.part_time import build_pt, clip_days, summary_book
+    from payroll.staff.staff import _as_date, load_staff
+
+    staff = load_staff()
+    row = part_row
+    if row is None:
+        built = {item["employee_no"]: item for item in build_pt(info, staff)}
+        base = built.get(person["employee_no"])
+        if base is not None:
+            left = _as_date(record.get("leave_date")) or person.get("leave_date")
+            row = clip_days(base, left, base, info) if left is not None else base
+
+    if row is not None:
+        chips([
+            (f"總工時 {float(row.get('total_hours') or 0):g} hr", "info"),
+            (f"時薪 {hk(row.get('rate'))}", "muted"),
+            (f"薪金 {hk(row.get('salary'))}", "muted"),
+            (f"過數 {hk(row.get('transfer'))}", "ok"),
+        ])
+        er = float(row.get("employer_mpf") or 0)
+        ee = float(row.get("employee_mpf") or 0)
+        if er or ee:
+            st.caption(f"強積金：僱主 {hk(er)} · 僱員 {hk(ee)}")
+
+    stored_ref = _text(record.get("reference"))
+    ref_key = f"early-pt-ref-{key}"
+    if ref_key not in st.session_state:
+        st.session_state[ref_key] = stored_ref
+    with st.form(f"early-pt-ref-form-{key}", border=False):
+        typed_ref = st.text_input("交易編號", key=ref_key, disabled=readonly, placeholder="輸入銀行交易編號（會印在糧單及 CSV）")
+        save_ref = st.form_submit_button("儲存交易編號", disabled=readonly)
+    if save_ref and not readonly:
+        try:
+            update_early_reference(info, person["employee_no"], typed_ref.strip())
+        except (PermissionError, SystemExit) as error:
+            st.error(str(error))
+        else:
+            st.toast("已儲存交易編號")
+            st.rerun()
+
+    active_ref = _text(typed_ref) or stored_ref
+    pay_date = _text(record.get("pay_date"))
+    if row is None:
+        st.warning("找不到這位兼職同事的本月工時紀錄，未能產生 PDF 糧單。")
+        return
+    payable_row = {**row, "pay_this": "Y"}
+
+    c_pdf, c_xlsx = st.columns(2)
+    with c_pdf:
+        st.download_button(
+            "下載兼職糧單 (PDF)",
+            data=lambda r=payable_row, ref=active_ref, pd_txt=pay_date: render_pt_slip_pdf(
+                r, info, staff=staff, reference=ref, pay_date=pd_txt,
+            ),
+            file_name=pt_slip_file_name(payable_row, info),
+            mime="application/pdf",
+            type="primary",
+            icon=":material/description:",
+            key=f"early-pt-pdf-{key}",
+            on_click="ignore",
+            width="stretch",
+        )
+    with c_xlsx:
+        st.download_button(
+            "下載兼職摘要 (Excel)",
+            data=lambda r=payable_row, ref=active_ref: summary_book(info, person["book"], [r], ref),
+            file_name=f"PT_{person['employee_no']}_{info['key'].replace('-', '')}.xlsx",
+            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            icon=":material/table_view:",
+            key=f"early-pt-xlsx-{key}",
+            on_click="ignore",
+            width="stretch",
+        )
+    offer_autopay(
+        payments_from_part_time([payable_row], staff),
+        active_ref,
+        f"autopay_pt_{person['employee_no']}_{info['key']}.csv",
+        f"early-pt-csv-{key}",
+        "下載過數 CSV",
+        width="stretch",
+    )
+
+
+def _issued_editor(info, draft, person, record, readonly, key, part_row=None):
+    if person["kind"] == "part":
+        _issued_part_editor(info, person, record, part_row, readonly, key)
+        return
     st.caption("可以再改這份糧單。儲存調整後，下載的 PDF 和過數金額會更新。不會再出一次糧。")
     paid_row = _paid_row(info, draft, person, record)
     if person["kind"] == "full" and paid_row is not None:
