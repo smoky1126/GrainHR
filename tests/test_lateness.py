@@ -351,8 +351,8 @@ def test_attendance_table_lists_every_clock_once():
     if list(shown["全部打卡"]) != ["7:40、11:12、12:12、16:30", ""]:
         raise SystemExit(f"every clock should be listed once: {list(shown['全部打卡'])}")
     columns = list(shown.columns)
-    if columns.index("全部打卡") != columns.index("工時") + 1:
-        raise SystemExit(f"全部打卡 should follow 工時: {columns}")
+    if columns.index("午膳") != columns.index("工時") + 1 or columns.index("全部打卡") != columns.index("午膳") + 1:
+        raise SystemExit(f"午膳 and 全部打卡 should follow 工時: {columns}")
 
 
 if __name__ == "__main__":

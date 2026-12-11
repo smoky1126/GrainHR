@@ -4,8 +4,10 @@ from datetime import date
 
 import pandas as pd
 
-from payroll.attendance.daka import load_daka
-from payroll.attendance.days import empty_summary, merge_days, problem_lines
+from payroll.attendance.daka import daka_names, load_daka
+from payroll.attendance.days import (
+    canonical_name_map, empty_summary, fold_roster_aliases, merge_days, problem_lines,
+)
 from payroll.core.coerce import as_date as _as_date
 from payroll.core.coerce import as_float as _num
 from payroll.core.coerce import as_text as _text
@@ -142,8 +144,14 @@ def _build_draft(info, facts, book, only_names=None):
         planned = _planned_last(info, number)
         if roster_name and planned is not None and planned >= date.today():
             assume[roster_name] = planned
-    facts = _clip_facts(facts, windows)
     punches = load_daka(info["daka"]) if info["daka"].exists() else {"__names__": set()}
+    seen_daka = daka_names(punches)
+    if facts is not None and not facts.empty and "name" in facts.columns:
+        facts = fold_roster_aliases(facts, daka_names=seen_daka)
+    if only_names is not None:
+        expanded = canonical_name_map(only_names, daka_names=seen_daka)
+        only_names = set(only_names) | set(expanded.values())
+    facts = _clip_facts(facts, windows)
     if facts is not None and not facts.empty and "name" in facts.columns:
         from payroll.attendance.today import _alias_punches
         punches = _alias_punches(punches, sorted({_text(name) for name in facts["name"] if _text(name)}))

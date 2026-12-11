@@ -187,19 +187,28 @@ def _record_fact(facts, name, day1, roster_raw, result, working_hours,
 
 
 def _daka_rows(by_name, name):
-    """DAKA rows for a roster name. A variant character (錫/鍚) or a saved alias still finds the person."""
+    """DAKA rows for a roster name. A variant character (錫/鍚), saved alias, or unique nickname still finds the person."""
     found = by_name.get(name)
     if found is not None:
         return found
+    from payroll.attendance.days import canonical_name_map
     from payroll.core.aliases import LEFT
     from payroll.core.names import chinese
     from payroll.core.settings import name_aliases
+
+    folded = canonical_name_map([name], daka_names=set(by_name)).get(str(name).strip())
+    if folded:
+        direct = by_name.get(folded)
+        if direct is not None:
+            return direct
 
     aliases = name_aliases()
     target = aliases.get(name, "")
     spellings = {name} | {source for source, linked in aliases.items() if linked in {name, target} and linked}
     if target and target != LEFT:
         spellings.add(target)
+    if folded:
+        spellings.add(folded)
     wanted = {chinese(text) for text in spellings} - {""}
     keys = [key for key in by_name if key in spellings or chinese(str(key)) in wanted]
     return by_name[keys[0]] if len(keys) == 1 else None

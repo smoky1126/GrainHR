@@ -1,6 +1,6 @@
 # GrainHR handoff
 
-Current code version: **1.8.6** (`VERSION`, git tag `v1.8.6`).
+Current code version: **1.8.7** (`VERSION`, git tag `v1.8.7`).
 GitHub: `https://github.com/smoky1126/GrainHR` branch `main`.
 The next agent should clone that repo. This file is the map. `CHANGELOG.md` stops at 1.6.32, so use `git log` and `VERSION` for anything newer.
 

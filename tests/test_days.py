@@ -496,6 +496,95 @@ def test_early_leave_after_lunch_pair_is_early_not_missing_clock_out():
         raise SystemExit(f"expected 7.5 hours, got {hrs2!r}")
 
 
+def test_cross_shop_alias_folds_nickname_into_home_roster():
+    import os
+    from payroll.core.config import scratch_dir
+    from payroll.core.settings import load
+
+    tmp = scratch_dir("cross-shop-alias")
+    toml_path = tmp / "company.toml"
+    toml_path.write_text('[name_aliases]\n"Zoe" = "陳大文 Zoe"\n', encoding="utf-8")
+    old_company = os.environ.get("PAYROLL_COMPANY")
+    os.environ["PAYROLL_COMPANY"] = str(toml_path)
+    load.cache_clear()
+    try:
+        # 1. Home shop has marker "S2", visiting shop uses nickname "Zoe" (even with blanked roster + roster_shown)
+        facts = pd.DataFrame([
+            {"shop": "S1_Shop", "name": "陳大文 Zoe", "date": "2026-12-01", "roster": "S2", "roster_shown": "S2"},
+            {"shop": "S2_Shop", "name": "Zoe", "date": "2026-12-01", "roster": "", "roster_shown": "11:15-20:45"},
+        ])
+        punches = {
+            "__names__": {"陳大文 Zoe"},
+            ("陳大文 Zoe", "2026-12-01"): {
+                "in": "11:02", "out": "20:45", "place": "2 S2", "code": "S2",
+                "in_place": "2 S2", "out_place": "2 S2", "in_code": "S2", "out_code": "S2",
+                "clocks": [("上班", "11:02"), ("下班", "13:54"), ("上班", "14:52"), ("下班", "20:45")],
+            },
+        }
+        summaries, ev = merge_days(facts, punches)
+        if "Zoe" in summaries or "陳大文 Zoe" not in summaries:
+            raise SystemExit(f"Zoe should fold into 陳大文 Zoe: {list(summaries)}")
+        row = ev.iloc[0]
+        if row["Status"] != "正常" or row["Chosen shop"] != "S2_Shop":
+            raise SystemExit(f"expected 正常 at S2_Shop, got: {row.to_dict()}")
+
+        # 2. Single-day / single-person frame (today.py): nickname alone still folds to DAKA name
+        solo = pd.DataFrame([
+            {"shop": "S2_Shop", "name": "Zoe", "date": "2026-12-02", "roster": "11:15-20:45"},
+        ])
+        punches[("陳大文 Zoe", "2026-12-02")] = {
+            "in": "11:05", "out": "20:45", "place": "2 S2", "code": "S2",
+            "in_place": "2 S2", "out_place": "2 S2", "in_code": "S2", "out_code": "S2",
+            "clocks": [("上班", "11:05"), ("下班", "20:45")],
+        }
+        s_solo, ev_solo = merge_days(solo, punches)
+        if list(s_solo) != ["陳大文 Zoe"] or ev_solo.iloc[0]["Status"] != "正常":
+            raise SystemExit(f"single-row nickname should fold onto DAKA name: {ev_solo.to_dict('records')}")
+    finally:
+        if old_company is None:
+            os.environ.pop("PAYROLL_COMPANY", None)
+        else:
+            os.environ["PAYROLL_COMPANY"] = old_company
+        load.cache_clear()
+
+
+def test_cross_shop_midday_transfer_and_future_shift_not_flagged():
+    from datetime import date, timedelta
+    from payroll.attendance.days import problem_lines
+
+    tomorrow = (date.today() + timedelta(days=1)).isoformat()
+    facts = _facts([
+        # Scheduled at S1_Shop, clocked in at S2 and clocked out at S1 (mid-day shop transfer)
+        {"shop": "S1_Shop", "name": "Ada", "date": "2026-11-02", "roster": "07:00-16:30", "wrong_site": 1},
+        # Scheduled at S1_Shop, BOTH punches at S2 (genuinely wrong site)
+        {"shop": "S1_Shop", "name": "Ada", "date": "2026-11-03", "roster": "07:00-16:30", "wrong_site": 1},
+        # Future scheduled shift at S2_Shop must NOT trigger 出現在多於一份更表
+        {"shop": "S2_Shop", "name": "Ada", "date": tomorrow, "roster": "07:00-16:30", "wrong_site": 0},
+    ])
+    punches = {
+        "__names__": {"Ada"},
+        ("Ada", "2026-11-02"): {
+            "in": "06:52", "out": "16:30", "place": "2 S2", "code": "S2",
+            "in_place": "2 S2", "out_place": "1 S1", "in_code": "S2", "out_code": "S1",
+        },
+        ("Ada", "2026-11-03"): {
+            "in": "06:52", "out": "16:30", "place": "2 S2", "code": "S2",
+            "in_place": "2 S2", "out_place": "2 S2", "in_code": "S2", "out_code": "S2",
+        },
+    }
+    summaries, ev = merge_days(facts, punches)
+    ada = summaries["Ada"]
+    r2 = ev[ev["Date"] == "2026-11-02"].iloc[0]
+    r3 = ev[ev["Date"] == "2026-11-03"].iloc[0]
+    if "異地" in str(r2["Status"]):
+        raise SystemExit(f"mid-day transfer ending at scheduled shop should not be 異地: {r2.to_dict()}")
+    if "異地" not in str(r3["Status"]):
+        raise SystemExit(f"both punches at wrong shop should still be 異地: {r3.to_dict()}")
+    probs = problem_lines(ada)
+    if any("多於一份更表" in line for line in probs):
+        raise SystemExit(f"future cross-shop shift should not flag roster_only: {probs}")
+
+
 def test_half_day_leave_with_punch_counts_as_half_day_leave():
     facts = pd.DataFrame([
         {"shop": "S1", "name": "Ada", "date": "2026-11-17", "roster": "病假 (PM)"},
@@ -517,6 +606,8 @@ def test_half_day_leave_with_punch_counts_as_half_day_leave():
 
 
 def main():
+    test_cross_shop_alias_folds_nickname_into_home_roster()
+    test_cross_shop_midday_transfer_and_future_shift_not_flagged()
     test_half_day_leave_with_punch_counts_as_half_day_leave()
     test_early_leave_after_lunch_pair_is_early_not_missing_clock_out()
     test_two_half_day_shifts_count_as_one_rest_day()

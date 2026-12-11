@@ -10,7 +10,7 @@ import pandas as pd
 from payroll.core.config import parse_month, roster_sheet_dir, roster_sources
 from payroll.core.settings import locations as location_rows
 from payroll.core.settings import punch_places
-from payroll.attendance.days import SHIFT, classify, merge_days, shop_code
+from payroll.attendance.days import SHIFT, classify, fold_roster_aliases, merge_days, shop_code
 from payroll.attendance.daka import format_clocks, load_daka, lunch_span
 from payroll.core.names import chinese
 from payroll.attendance.rosters import _matches
@@ -258,7 +258,9 @@ def _stored_day(day):
     report = load_json(f"roster_report:{key}") or {}
     missing = list(report.get("files") or [])
     frame = pd.DataFrame(facts)
-    punches = _alias_punches(punches, [row["name"] for row in facts])
+    if len(frame):
+        frame = fold_roster_aliases(frame, daka_names=punches.get("__names__", set()))
+    punches = _alias_punches(punches, sorted({_text(n) for n in frame["name"] if _text(n)}) if len(frame) else [])
     _summaries, evidence = merge_days(frame, punches) if len(frame) else ({}, pd.DataFrame())
     evidence = _with_unrostered(evidence, punches, day)
     return evidence, missing
@@ -290,7 +292,9 @@ def load_day(day, punches=None, files=None):
             except SystemExit:
                 punches = {}
     frame = pd.DataFrame(facts)
-    punches = _alias_punches(punches, [row["name"] for row in facts])
+    if len(frame):
+        frame = fold_roster_aliases(frame, daka_names=punches.get("__names__", set()))
+    punches = _alias_punches(punches, sorted({_text(n) for n in frame["name"] if _text(n)}) if len(frame) else [])
     _summaries, evidence = merge_days(frame, punches) if len(frame) else ({}, pd.DataFrame())
     evidence = _with_unrostered(evidence, punches, day)
     return evidence, missing

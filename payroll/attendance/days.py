@@ -3,6 +3,7 @@
 import re
 from collections import Counter
 from datetime import date
+from pathlib import Path
 
 import pandas as pd
 
@@ -423,6 +424,241 @@ def _open_shift(iso, name, assume_until):
     return date.today().isoformat() <= str(iso)[:10] <= last_iso
 
 
+_PT_SUFFIX = re.compile(r"\s*[\(（]\s*PT\s*[\)）]\s*$", re.I)
+
+
+def _strip_pt_suffix(name):
+    return _PT_SUFFIX.sub("", _text(name)).strip()
+
+
+_ALIAS_CACHE = {"key": None, "value": None}
+
+
+def _alias_lookup():
+    """Load alias, pay-table canonical name, and active staff name/nickname indexes."""
+    from payroll.core.aliases import LEFT
+    from payroll.core.config import home
+    from payroll.core.names import chinese
+    from payroll.core.settings import load as load_settings
+    from payroll.core.settings import name_aliases
+    from payroll.staff.staff import pay_table_path
+
+    cfg = load_settings()
+    cfg_path = str(cfg.get("_path") or "")
+    try:
+        cfg_stat = Path(cfg_path).stat() if cfg_path else None
+        cfg_stamp = (cfg_stat.st_mtime_ns, cfg_stat.st_size) if cfg_stat else None
+    except OSError:
+        cfg_stamp = None
+
+    table_paths = {}
+    table_stamps = []
+    for book in ("bg", "md", "admin"):
+        try:
+            path = pay_table_path(book)
+            table_paths[book] = path
+            if path.exists():
+                st = path.stat()
+                table_stamps.append((book, str(path), st.st_mtime_ns, st.st_size))
+        except Exception:
+            continue
+
+    staff_rev = None
+    try:
+        from payroll.staff.store import revision
+        staff_rev = revision()
+    except Exception:
+        pass
+
+    cache_key = (cfg_path, cfg_stamp, str(home()), tuple(table_stamps), staff_rev)
+    if _ALIAS_CACHE["key"] == cache_key and _ALIAS_CACHE["value"] is not None:
+        return _ALIAS_CACHE["value"]
+
+    aliases = {
+        _text(k): _text(v)
+        for k, v in (name_aliases() or {}).items()
+        if _text(k) and _text(v) and _text(v) != LEFT
+    }
+    emp_to_roster = {}
+    canonical_rosters = set()
+    try:
+        from payroll.core.excel_io import read_table
+
+        for book, path in table_paths.items():
+            if not path.exists():
+                continue
+            tbl = read_table(path, dtype={"employee_no": str, "roster_name": str})
+            if tbl is None or not len(tbl):
+                continue
+            if "employee_no" in tbl.columns and "roster_name" in tbl.columns:
+                for _, rec in tbl.iterrows():
+                    emp = _text(rec.get("employee_no"))
+                    rname = _text(rec.get("roster_name"))
+                    if emp and rname:
+                        emp_to_roster[emp] = rname
+                        canonical_rosters.add(rname)
+    except (Exception, SystemExit):
+        pass
+
+    zh_to_emps = {}
+    hint_to_emps = {}
+    emp_to_zh = {}
+    try:
+        from payroll.staff.staff import load_staff
+
+        staff = load_staff()
+        if staff is not None and len(staff):
+            active = staff[staff["status"].astype(str) != "已離職"] if "status" in staff.columns else staff
+            for rec in active.to_dict("records"):
+                emp = _text(rec.get("employee_no"))
+                if not emp:
+                    continue
+                zh = chinese(_text(rec.get("name_zh")))
+                hint = _text(rec.get("roster_hint")).lower()
+                if zh:
+                    emp_to_zh[emp] = zh
+                    zh_to_emps.setdefault(zh, set()).add(emp)
+                if hint:
+                    hint_to_emps.setdefault(hint, set()).add(emp)
+    except (Exception, SystemExit):
+        pass
+
+    result = (aliases, emp_to_roster, canonical_rosters, zh_to_emps, hint_to_emps, emp_to_zh)
+    _ALIAS_CACHE["key"] = cache_key
+    _ALIAS_CACHE["value"] = result
+    return result
+
+
+def canonical_name_map(raw_names, daka_names=None):
+    """Map cross-shop nickname/alias roster spellings onto each employee's canonical name.
+
+    When production/retail staff cover another shop, that shop's roster often lists
+    their nickname or Chinese-only name. Resolves explicit [name_aliases] (both direct
+    names and employee_no targets), unambiguous active staff Chinese names, and
+    unambiguous active staff nicknames (roster_hint).
+    """
+    raw_set = {_text(v) for v in (raw_names or ()) if _text(v)}
+    if not raw_set:
+        return {}
+    daka_set = {_text(v) for v in (daka_names or ()) if _text(v)}
+    known_set = raw_set | daka_set
+
+    from payroll.core.names import chinese
+
+    aliases, emp_to_roster, canonical_rosters, zh_to_emps, hint_to_emps, emp_to_zh = _alias_lookup()
+
+    known_by_zh = {}
+    for rn in sorted(known_set):
+        cz = chinese(rn)
+        if cz:
+            known_by_zh.setdefault(cz, []).append(rn)
+
+    def _pick_hit(hits, preferred=""):
+        if preferred and preferred in hits:
+            return preferred
+        if daka_set:
+            in_daka = [h for h in hits if h in daka_set]
+            if len(in_daka) == 1:
+                return in_daka[0]
+        if len(hits) == 1:
+            return hits[0]
+        canon = [h for h in hits if h in canonical_rosters]
+        if len(canon) == 1:
+            return canon[0]
+        return max(hits, key=len) if hits else ""
+
+    def _target_for_emp(emp):
+        cand = emp_to_roster.get(emp, "")
+        if cand and cand in known_set:
+            return cand
+        cz = emp_to_zh.get(emp, "")
+        if cz:
+            hits = known_by_zh.get(cz, [])
+            if hits:
+                return _pick_hit(hits, preferred=cand)
+        return cand or ""
+
+    def _can_fold(source, target):
+        if not target or target == source:
+            return False
+        if daka_set and source in daka_set and target not in daka_set and target not in canonical_rosters:
+            return False
+        return True
+
+    fold = {}
+    for name in sorted(raw_set):
+        if name in canonical_rosters:
+            continue
+        # 1. Explicit alias in company.toml [name_aliases]
+        if name in aliases:
+            target = aliases[name]
+            resolved = _target_for_emp(target)
+            if resolved and resolved in known_set and _can_fold(name, resolved):
+                fold[name] = resolved
+                continue
+            if target in known_set and _can_fold(name, target):
+                fold[name] = target
+                continue
+            if resolved and not daka_set and _can_fold(name, resolved):
+                fold[name] = resolved
+                continue
+        # 2. Unambiguous Chinese name match to a canonical/DAKA name in this month/day
+        cz = chinese(name)
+        if cz and len(zh_to_emps.get(cz, ())) == 1:
+            emp = next(iter(zh_to_emps[cz]))
+            resolved = _target_for_emp(emp)
+            if resolved and resolved in known_set and _can_fold(name, resolved):
+                fold[name] = resolved
+                continue
+        # 3. Unambiguous nickname (roster_hint) match to a canonical/DAKA name in this month/day
+        low = _strip_pt_suffix(name).lower()
+        if low and low in hint_to_emps and len(hint_to_emps[low]) == 1:
+            emp = next(iter(hint_to_emps[low]))
+            resolved = _target_for_emp(emp)
+            if resolved and resolved in known_set and _can_fold(name, resolved):
+                fold[name] = resolved
+                continue
+
+    return fold
+
+
+def fold_roster_aliases(facts, daka_names=None):
+    """Fold cross-shop nickname/alias roster rows onto the employee's canonical roster name.
+
+    Also restores shift text from roster_shown when an aliased cross-shop row had its
+    roster blanked by attendance.py before the nickname was resolved.
+    """
+    if facts is None or len(facts) == 0 or "name" not in facts.columns:
+        return facts
+    raw_names = {_text(v) for v in facts["name"] if _text(v)}
+    fold = canonical_name_map(raw_names, daka_names=daka_names)
+    if not fold:
+        return facts
+    out = facts.copy()
+    orig_names = out["name"].map(_text)
+    out["name"] = orig_names.map(lambda v: fold.get(v, v))
+    if "roster" in out.columns and "roster_shown" in out.columns:
+        daka_set = {_text(v) for v in (daka_names or ()) if _text(v)}
+        healed = []
+        for orig, canon, roster_val, shown_val in zip(
+            orig_names, out["name"], out["roster"], out["roster_shown"],
+        ):
+            if (
+                orig in fold
+                and not _text(roster_val)
+                and _text(shown_val)
+                and (not daka_set or canon in daka_set)
+            ):
+                healed.append(shown_val)
+            else:
+                healed.append(roster_val)
+        out["roster"] = healed
+    return out
+
+
+_fold_roster_aliases = fold_roster_aliases
+
+
 def merge_days(facts, punches, assume_until=None):
     """Return a summary per roster name, and one evidence row per person per date.
 
@@ -436,6 +672,7 @@ def merge_days(facts, punches, assume_until=None):
     from payroll.core.money import CCTV_LATE_MINUTES
 
     names_in_daka = daka_names(punches)
+    facts = fold_roster_aliases(facts, daka_names=names_in_daka)
     grouped = {}
     for _, row in facts.iterrows():
         name = _text(row.get("name"))
@@ -467,10 +704,12 @@ def merge_days(facts, punches, assume_until=None):
             if kind == "shift":
                 shifts.append(row)
                 person["assigned"][shop] += 1
+                if str(date)[:10] < today_iso:
+                    person["past_shifts"][shop] += 1
             elif kind == "leave":
                 leaves.append((row, detail))
                 person["assigned"][shop] += 1
-        if has_in and has_out:
+        if has_in or has_out:
             for row in shifts:
                 shop = _text(row.get("shop"))
                 if shop:
@@ -567,7 +806,6 @@ def merge_days(facts, punches, assume_until=None):
                 person["early"] += early
                 person["early_dates"].append(f"{label} {int(early)}分鐘")
             cctv = late >= CCTV_LATE_MINUTES
-            punch_code = in_code or punch.get("code") or ""
             shift_codes = {shop_code(row.get("shop")) for row in shifts} or {shop_code(chosen_shop)}
             mismatched = []
             if two_shifts and (in_code or out_code):
@@ -575,10 +813,14 @@ def merge_days(facts, punches, assume_until=None):
                     mismatched.append(label)
                 if out_code and not _place_ok(out_code, shift_codes):
                     mismatched.append(label)
-            elif int(_num(chosen.get("wrong_site"))) or (
-                punch_code and shop_code(chosen_shop) and not _place_ok(punch_code, {shop_code(chosen_shop)})
-            ):
-                mismatched.append(label)
+            else:
+                chosen_code = shop_code(chosen_shop)
+                punch_codes = [c for c in (in_code, out_code, punch.get("code") or "") if c]
+                if punch_codes and chosen_code:
+                    if not any(_place_ok(c, {chosen_code}) for c in punch_codes):
+                        mismatched.append(label)
+                elif int(_num(chosen.get("wrong_site"))):
+                    mismatched.append(label)
             if mismatched and not jumped:
                 person["wrong"].append(label)
                 if "異地" not in status:
@@ -712,6 +954,7 @@ def merge_days(facts, punches, assume_until=None):
 def _fresh():
     return {
         "assigned": Counter(),
+        "past_shifts": Counter(),
         "worked_shops": Counter(),
         "worked": 0,
         "missing": [],
@@ -746,7 +989,8 @@ def _fresh():
 def _finish(person):
     assigned = [(shop, count) for shop, count in sorted(person["assigned"].items()) if count]
     roster_only = [
-        (shop, count) for shop, count in assigned if shop not in person["punched_shops"]
+        (shop, count) for shop, count in assigned
+        if shop not in person["punched_shops"] and person["past_shifts"].get(shop, 0) > 0
     ]
     leave_parts = []
     for kind, count in (
