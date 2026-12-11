@@ -50,7 +50,12 @@ def editor(booked, row, prefix, readonly):
     if not pending:
         return False
     staff_id = _text(row.get("staff_id"))
-    st.markdown("**沒有打卡的日子**")
+    hdr = st.columns([3.0, 1.0], vertical_alignment="center")
+    hdr[0].markdown("**沒有打卡的日子**")
+    with hdr[1]:
+        with st.container(horizontal=True, horizontal_alignment="right"):
+            with st.popover("說明", icon=":material/help:"):
+                st.caption(INTRO)
     if _text(row.get("hours_only")).upper() == "Y":
         st.caption("離職／短期試工同事只紀錄工時（正常 9.5 小時，扣除遲到早走），不自動扣薪。")
     saved_hours = _text(row.get("worked_hours"))
@@ -61,24 +66,25 @@ def editor(booked, row, prefix, readonly):
             st.caption(f"{label}：未確認")
         return False
     answers = {}
-    with st.form(f"abs-form-{prefix}", border=False):
+    with st.form(f"abs-form-{prefix}", border=True):
         for label in pending:
-            st.markdown(f"**{label}**")
-            normal = st.checkbox("正常工時", key=f"abs-normal-{prefix}-{label}")
-            late = st.number_input(
-                f"{label} 遲到分鐘", min_value=0, step=1, value=None, placeholder="未填",
+            cols = st.columns([0.85, 1.05, 1.0, 1.0, 1.55], vertical_alignment="bottom")
+            cols[0].markdown(f"**{label}**")
+            normal = cols[1].checkbox("正常工時", key=f"abs-normal-{prefix}-{label}")
+            late = cols[2].number_input(
+                "遲到(分)", min_value=0, step=1, value=None, placeholder="未填",
                 key=f"abs-late-{prefix}-{label}",
             )
-            early = st.number_input(
-                f"{label} 早走分鐘", min_value=0, step=1, value=None, placeholder="未填",
+            early = cols[3].number_input(
+                "早走(分)", min_value=0, step=1, value=None, placeholder="未填",
                 key=f"abs-early-{prefix}-{label}",
             )
-            leave = st.segmented_control(
-                f"{label} 如沒有上班", ["無薪假", "病假"],
+            leave = cols[4].segmented_control(
+                "如沒上班", ["無薪假", "病假"],
                 key=f"abs-leave-{prefix}-{label}",
             )
             answers[label] = (normal, late, early, leave)
-        saved = st.form_submit_button("儲存出勤確認")
+        saved = st.form_submit_button("儲存出勤確認", type="primary")
     if not saved:
         return False
     from payroll.pay.payroll import absence_text, update_worked_time

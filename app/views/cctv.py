@@ -164,8 +164,12 @@ def editor(booked, row, prefix, readonly, days=None, has_ot=False):
     staff_id = _text(row.get("staff_id"))
     facts = day_facts(days)
     gaps = real_gaps(days)
-    st.markdown("**CCTV 核對**")
-    st.caption(INTRO)
+    hdr = st.columns([3.0, 1.0], vertical_alignment="center")
+    hdr[0].markdown("**CCTV 核對**")
+    with hdr[1]:
+        with st.container(horizontal=True, horizontal_alignment="right"):
+            with st.popover("說明", icon=":material/help:"):
+                st.caption(INTRO)
     if readonly or not staff_id:
         for (_flag, _field, part, word, _hint), flagged, stored in groups:
             for label, shown in flagged:
@@ -184,7 +188,7 @@ def editor(booked, row, prefix, readonly, days=None, has_ot=False):
         return False
     values = {}
     extra_labels = {label for label, _shown in extra_early}
-    with st.form(f"cctv-form-{prefix}", border=False):
+    with st.form(f"cctv-form-{prefix}", border=True):
         for (_flag, field, part, word, hint), flagged, stored in groups:
             standard = [item for item in flagged if item[0] not in extra_labels]
             added = [item for item in flagged if item[0] in extra_labels]
@@ -195,23 +199,25 @@ def editor(booked, row, prefix, readonly, days=None, has_ot=False):
                     unsure = saved_minutes == CCTV_UNSURE
                     covered = saved_minutes == CCTV_COVER
                     gap = gaps.get(label)
-                    values[(field, label)] = st.number_input(
-                        f"{label} {part}（{word}分鐘）　{facts.get(label) or shown}",
+                    detail = facts.get(label) or shown
+                    st.markdown(f"**{label} {part}** · {detail}")
+                    cols = st.columns([1.25, 0.9, 0.9, 1.45], vertical_alignment="bottom")
+                    values[(field, label)] = cols[0].number_input(
+                        f"實際{word}分鐘",
                         min_value=0, step=1, value=None if unsure or covered else saved_minutes,
-                        placeholder="未看", key=f"cctv-{prefix}-{field}-{label}",
+                        placeholder="0 = 準時", key=f"cctv-{prefix}-{field}-{label}",
                     )
-                    choices = st.columns(3)
-                    values[(field, label, "unsure")] = choices[0].checkbox(
+                    values[(field, label, "unsure")] = cols[1].checkbox(
                         "不確定", value=unsure, key=f"cctv-unsure-{prefix}-{field}-{label}",
                     )
                     if allow_cover and (has_ot or covered):
-                        values[(field, label, "cover")] = choices[1].checkbox(
+                        values[(field, label, "cover")] = cols[2].checkbox(
                             "補鐘", value=covered, disabled=not has_ot,
                             key=f"cctv-cover-{prefix}-{field}-{label}",
                         )
                     side = None if gap is None else (gap[0] if field == "cctv_late" else gap[1])
                     if side is not None:
-                        values[(field, label, "punch")] = choices[2].checkbox(
+                        values[(field, label, "punch")] = cols[3].checkbox(
                             _punch_caption(word, side), value=False,
                             key=f"cctv-punch-{prefix}-{field}-{label}",
                         )
@@ -220,9 +226,9 @@ def editor(booked, row, prefix, readonly, days=None, has_ot=False):
                 st.caption(hint)
                 draw(standard, True)
             if added:
-                st.caption("上面的早退沒有勾補鐘。這裡只確認這一天的早退。")
+                st.caption("上面的早退沒有勾補鐘，這裡確認當日早退：")
                 draw(added, False)
-        saved = st.form_submit_button("儲存 CCTV 核對")
+        saved = st.form_submit_button("儲存 CCTV 核對", type="primary")
     if not saved:
         return False
     changes = {}

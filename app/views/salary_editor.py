@@ -42,10 +42,20 @@ def _pt_verify_panel(info, company, shown, readonly, key_prefix="salary"):
         return
     unverified = sum(1 for item in items if not item["verified"])
     with st.container(border=True):
-        if unverified:
-            st.warning(f"有 **{unverified} 筆**兼職打卡與更表不符尚未核對（共 {len(items)} 筆）。核對完成後才能下載過數 CSV。")
-        else:
-            st.success(f"共 {len(items)} 筆打卡異常已全部核對，可以下載過數 CSV。")
+        top_l, top_r = st.columns([2.6, 1.0], vertical_alignment="center")
+        with top_l:
+            if unverified:
+                st.warning(f"有 **{unverified} 筆**兼職打卡與更表不符尚未核對（共 {len(items)} 筆）。核對完成後才能下載過數 CSV。")
+            else:
+                st.success(f"共 {len(items)} 筆打卡異常已全部核對，可以下載過數 CSV。")
+        with top_r:
+            only_pending = st.toggle(
+                "只看未核對",
+                value=bool(unverified),
+                key=f"{key_prefix}-pt-only-pending-{info['key']}-{company}",
+                disabled=unverified == 0,
+            )
+        visible_items = [item for item in items if not item["verified"]] if (only_pending and unverified) else items
         table = pd.DataFrame([{
             "employee_no": item["employee_no"],
             "day": item["day"],
@@ -58,7 +68,7 @@ def _pt_verify_panel(info, company, shown, readonly, key_prefix="salary"):
             "punch_hours": item["punch_hours"],
             "chosen_hours": item["chosen_hours"],
             "verified": item["verified"],
-        } for item in items])
+        } for item in visible_items])
         with st.form(f"{key_prefix}-pt-verify-form-{info['key']}-{company}"):
             edited = st.data_editor(
                 table,
