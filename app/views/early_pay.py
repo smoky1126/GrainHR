@@ -137,6 +137,13 @@ def early_section(info, draft, readonly):
         st.error(str(error))
         return
     if not people and not waiting:
+        from app.components.cards import empty_state
+        empty_state(
+            "本月沒有離職提前出糧的員工",
+            "如同事於月中離職，請先到「員工總表」填寫離職日期。",
+            "前往員工總表",
+            "screens/staff.py",
+        )
         return
     st.markdown("**離職提前出糧**")
     st.caption("可以在最後工作日之前幾天先計算和出糧。月結時不會再發一次。")

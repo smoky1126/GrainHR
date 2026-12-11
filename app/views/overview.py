@@ -157,6 +157,12 @@ def page_overview():
 
     if not is_issued(info["key"]):
         _workflow_strip(info, status, waiting_all, pt_unverified)
+        from app.access import current_role
+        if current_role() == "admin" and waiting_all == 0 and pt_unverified == 0 and made == len(shown_books) and shown_books:
+            note_l, note_r = st.columns([3.2, 0.9], vertical_alignment="center")
+            note_l.info("本月全職糧單已全部製作且無待處理項目。如已完成銀行過數及 MPF，可鎖定本月為「已出糧」。")
+            with note_r:
+                st.page_link("screens/payout.py", label="前往月結鎖定", icon=":material/lock:")
 
     pending_total = waiting_all + pt_unverified
     cards = (

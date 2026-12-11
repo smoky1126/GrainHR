@@ -10,7 +10,7 @@ from payroll.staff.staff import add_new_joiner
 
 def step_joiners(info, status, staff, table, readonly):
     if status["joiners"] == "wait":
-        _mark("3. 新同事", "wait", "請先完成上一步。")
+        _mark("新同事", "wait", "請先完成上一步。")
         return
     from app.access import see_pay
     from payroll.staff.directory import staff_group
@@ -19,9 +19,9 @@ def step_joiners(info, status, staff, table, readonly):
         if see_pay(staff_group(record.get("department"), record.get("employment"), record.get("position"), record.get("sheet")))
     ]
     if not people:
-        _mark("3. 新同事", "done", "沒有新同事。")
+        _mark("新同事", "done", "沒有待設定的新同事。")
         return
-    _mark("3. 新同事", "todo", f"有 {len(people)} 位新同事未設定薪金。")
+    _mark("新同事", "todo", f"有 {len(people)} 位新同事未設定薪金。")
     names = unlinked_roster_names(info, table)
     scheme_labels = list(SCHEME.values())
     from app.access import books as visible_books
@@ -76,9 +76,13 @@ def _owner_pay_editor(info, draft, readonly):
     if owners.empty:
         return
     owners = owners.sort_values(by=["book", "staff_id"] if "book" in owners.columns else ["staff_id"])
-    with st.container(border=True):
-        st.markdown("**本月老闆薪金**（只套用於這個月，不改下月預設）")
-        with st.form(f"owner-pay-{info['key']}"):
+    owners_net = sum(_number(row.get("net")) for _, row in owners.iterrows())
+    box = st.expander(f"本月老闆薪金調整（{len(owners)} 人 · 淨薪合計 {hk(owners_net)}）", on_change="rerun")
+    if not box.open:
+        return
+    with box:
+        st.caption("只套用於這個月，不改下月預設。")
+        with st.form(f"owner-pay-{info['key']}", border=False):
             picks = []
             for _, row in owners.iterrows():
                 book = _text(row.get("book")) or "admin"
@@ -133,20 +137,21 @@ def page_salary():
         _issued_view(info)
         return
     joiner_n = int(status.get("joiner_count") or 0)
+    section_keys = (["新同事"] if joiner_n else []) + ["全職", "兼職"]
     section_labels = {
-        "新同事": f"新同事 ({joiner_n})" if joiner_n else "新同事",
+        "新同事": f"新同事 ({joiner_n})",
         "全職": "全職薪金",
         "兼職": "兼職薪金",
     }
     section = st.segmented_control(
         "薪金",
-        ["新同事", "全職", "兼職"],
+        section_keys,
         format_func=lambda k: section_labels[k],
         default="新同事" if joiner_n else "全職",
         required=True,
-        key="salary-section",
+        key=f"salary-section-{info['key']}-{int(joiner_n > 0)}",
         label_visibility="collapsed",
-    ) or "全職"
+    ) or ("新同事" if joiner_n else "全職")
     if section == "新同事":
         step_joiners(info, status, staff, table, readonly)
     elif section == "兼職":

@@ -116,6 +116,8 @@ def empf_section(info, draft, staff, readonly=False):
         ])
         from payroll.staff.store import revision as staff_rev
 
+        kpi_slot = st.empty()
+        st.space("small")
         edited = st.data_editor(
             grid,
             hide_index=True,
@@ -153,15 +155,16 @@ def empf_section(info, draft, staff, readonly=False):
         n_term = sum(1 for r in active if r["status"] == "T")
         n_new = sum(1 for r in active if r["status"] == "N")
 
-        cols = st.columns(4)
-        with cols[0]:
-            kpi("申報筆數", f"{len(active)} 筆", f"離職 {n_term} · 滿60日新登記 {n_new}", "info")
-        with cols[1]:
-            kpi("有關入息合計", hk(total_ri), f"{label}", "muted")
-        with cols[2]:
-            kpi("僱主強制性供款", hk(total_er), "5%（上限 $1,500）", "ok")
-        with cols[3]:
-            kpi("總供款（僱主+僱員）", hk(total_all), f"僱員供款 {hk(total_ee)}", "ok")
+        with kpi_slot.container():
+            cols = st.columns(4)
+            with cols[0]:
+                kpi("申報筆數", f"{len(active)} 筆", f"離職 {n_term} · 滿60日新登記 {n_new}", "info")
+            with cols[1]:
+                kpi("有關入息合計", hk(total_ri), f"{label}", "muted")
+            with cols[2]:
+                kpi("僱主強制性供款", hk(total_er), "5%（上限 $1,500）", "ok")
+            with cols[3]:
+                kpi("總供款（僱主+僱員）", hk(total_all), f"僱員供款 {hk(total_ee)}", "ok")
 
         warnings = validate_empf_rows(final_rows)
         if warnings:

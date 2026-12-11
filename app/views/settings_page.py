@@ -75,7 +75,7 @@ def page_settings():
             lunch_lim = r1.number_input(
                 "午膳超時提示（分鐘）", min_value=30, max_value=180, step=5,
                 value=int(current_rules["lunch_alert_minutes"]), disabled=not can_edit_cfg,
-                help="生產及零售午膳超過此分鐘數會於今日出勤及審核提示（不扣薪）。",
+                help="生產及零售午膳超過此分鐘數會於今日出勤及出勤紀錄提示（不扣薪）。",
             )
             grace_lim = r2.number_input(
                 "勤工獎遲到寬限（分鐘）", min_value=0, max_value=30, step=1,

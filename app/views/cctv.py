@@ -410,11 +410,10 @@ def home_panel():
                     row["cctv_early"] = cctv_text(early_marks)
                 oldest = max((_age(_first_label(label), today, year) for label in labels), default=0)
                 waiting.append((oldest, key, info, book, row, labels))
+    if not waiting:
+        return
     with st.container(border=True):
         st.markdown(f"**CCTV 核對** · {today.month}月")
-        if not waiting:
-            st.success("本月沒有要看 CCTV 的打卡。")
-            return
         waiting.sort(key=lambda item: -item[0])
         count = sum(len(item[5]) for item in waiting)
         st.warning(

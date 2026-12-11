@@ -9,7 +9,6 @@ from app.components.format import hk
 from app.context import _blocked, _context, _drafts, _month_label, _text, cached_step_status
 from app.state import format_pay_date, parse_pay_date
 from payroll.core.config import book_info, made_slips, parse_month
-from payroll.core.money import bonus_rule_text
 from payroll.pay.part_time import (
     PT_BOOKS, pt_reference, set_pt_reference, summary_book, summary_name,
 )
@@ -140,19 +139,14 @@ def _paid_early(draft, book, early_ids, early_numbers):
 def step_pay(info, status, draft, readonly):
     if status["pay"] == "wait":
         if status.get("pay_reason") == "joiners":
-            detail = "請先到薪金表，為新同事設定薪金。"
+            detail = "請先到「薪金表」為新同事設定薪金。"
         else:
-            detail = "請先到出勤紀錄，等「出勤已核對」出現。沒有新同事。"
-        _mark("6. 出糧", "wait", detail)
+            detail = "請先到「出勤紀錄」確認打卡及更表已核對。"
+        _mark("出糧", "wait", detail)
         return draft
     from app.access import books as visible_books
     shown = visible_books()
     present = [book for book in shown if pay_table_path(book).exists()]
-    ready = all(made_slips(book_info(info, book)) is not None for book in present) and present
-    if ready and not st.session_state.get("dirty"):
-        _mark("6. 出糧", "done", "糧單已做好，可以下載。")
-    else:
-        _mark("6. 出糧", "todo", "選出糧日期，然後按各份糧單的按鈕。")
     if st.session_state.get("dirty") and draft is not None:
         with st.spinner("正在計算總數"):
             draft = _drafts(info)
@@ -168,13 +162,31 @@ def step_pay(info, status, draft, readonly):
         icon=":material/payments:", help="按已批准的數字製作這個月的糧單。",
     ):
         _confirm_make_all(info["key"], tuple(present), format_pay_date(picked))
-    st.caption(bonus_rule_text())
-    names = list(shown.values())
-    if names:
+    book_keys = list(shown)
+    if book_keys:
+        book_labels = {}
+        for bk, lbl in shown.items():
+            if bk not in present:
+                book_labels[bk] = lbl
+                continue
+            w = len(blocked_by_book[bk]) if blocked_by_book.get(bk) is not None else 0
+            is_made = made_slips(book_info(info, bk)) is not None and not st.session_state.get("dirty")
+            if w > 0:
+                book_labels[bk] = f"{lbl} (待批 {w})"
+            elif is_made:
+                book_labels[bk] = f"{lbl} ✓"
+            else:
+                book_labels[bk] = lbl
         choice = st.segmented_control(
-            "這次出糧", names, default=names[0], required=True, key="payout-book", label_visibility="collapsed",
-        ) or names[0]
-        shown = {book: label for book, label in shown.items() if label == choice}
+            "這次出糧",
+            book_keys,
+            format_func=lambda k: book_labels[k],
+            default=book_keys[0],
+            required=True,
+            key="payout-book",
+            label_visibility="collapsed",
+        ) or book_keys[0]
+        shown = {choice: shown[choice]}
     from payroll.pay.early import early_keys
     early_ids, early_numbers = early_keys(info)
     for book, label in shown.items():

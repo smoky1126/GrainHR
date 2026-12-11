@@ -867,11 +867,8 @@ def page_attendance():
     info, readonly, draft, staff, _table = _context(steps=True, edit=True, build=False)
     status = cached_step_status(info, draft, staff, _table)
     page_header("出勤紀錄", _month_label(info["key"]), purpose="核對每日打卡、遲到統計、午膳時間及名字配對。")
-    from app.views.cctv import month_alert
     from payroll.core.history import is_issued
     issued = is_issued(info["key"])
-    if not issued:
-        month_alert(draft)
     roster_left, daka_left, _has_any = unmatched_names_status(info)
     unmatched = list(dict.fromkeys(roster_left + daka_left))
     unmatched_n = len(unmatched)

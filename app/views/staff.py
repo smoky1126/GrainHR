@@ -635,12 +635,14 @@ def _export(info, staff):
         return export_workbook_bytes(staff_directory(info, staff), role, _staff_record(role))
 
     st.download_button(
-        "下載員工總表",
+        "下載總表",
         data=_bytes,
         file_name=export_file_name(),
         mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        icon=":material/download:",
         key="staff-export",
         on_click="ignore",
+        width="stretch",
     )
 
 
@@ -690,7 +692,7 @@ def render(info, readonly, staff, demo, month_label, salary_locked=None):
             if picked.startswith(labels[key]):
                 group_key = key
                 break
-        filters = st.columns([1.15, 2.0, 0.85], vertical_alignment="bottom")
+        filters = st.columns([1.1, 1.75, 0.72, 0.72], vertical_alignment="bottom")
         with filters[0]:
             status = st.segmented_control(
                 "狀況", ["全部", "在職", "已離職"], default="在職", required=True, key="staff-status", label_visibility="collapsed",
@@ -706,6 +708,9 @@ def render(info, readonly, staff, demo, month_label, salary_locked=None):
             )
         with filters[2]:
             add_clicked = st.button("新增員工", type="primary", icon=":material/person_add:", disabled=locked, key="staff-add", width="stretch")
+        with filters[3]:
+            if rows:
+                _export(info, staff)
         needle = _text(query).lower()
         shown = [
             row for row in rows
@@ -714,6 +719,7 @@ def render(info, readonly, staff, demo, month_label, salary_locked=None):
             and (not needle or needle in f"{row['employee_no']} {row['name_zh']} {row['name_en']}".lower())
         ]
         table = pd.DataFrame(shown)
+        picked_idx = None
         if table.empty:
             st.info("這個組別沒有符合的員工。")
         else:
@@ -732,23 +738,32 @@ def render(info, readonly, staff, demo, month_label, salary_locked=None):
             if group_key in {"bg_esl", "md_esl"}:
                 view["簡介會"] = ["已出席" if _text(row.get("briefing")) else "未出席" for row in shown]
                 order.append("簡介會")
-            st.dataframe(
+            st.caption("直接點選下方任一列即可查看或編輯該員工資料。")
+            sel = st.dataframe(
                 view, hide_index=True, width="stretch",
                 column_order=order,
+                on_select="rerun",
+                selection_mode="single-row",
+                key=f"staff-table-{group_key}-{status}",
                 alt="員工總表",
             )
-        if rows:
-            _export(info, staff)
-        _restore_backup(readonly)
+            sel_rows = getattr(getattr(sel, "selection", None), "rows", None) or []
+            if sel_rows and 0 <= sel_rows[0] < len(shown):
+                picked_idx = sel_rows[0]
         for stale in ("staff_add", "staff_edit", "staff_resign", "staff_salary", "staff_renew"):
             st.session_state.pop(stale, None)
         person = None
         action = None
         if shown:
-            labels_people = [f"{row['employee_no']} {row['name_zh'] or row['name_en']}" for row in shown]
-            choice = st.selectbox("查看或編輯員工", labels_people, key="staff-person")
-            person = shown[labels_people.index(choice)] if choice in labels_people else shown[0]
-            action = _profile(person, info, locked, salary_locked=locked if salary_locked is None else salary_locked)
+            if picked_idx is not None:
+                person = shown[picked_idx]
+            else:
+                labels_people = [f"{row['employee_no']} {row['name_zh'] or row['name_en']}" for row in shown]
+                choice = st.selectbox("查看或編輯員工", labels_people, key="staff-person")
+                person = shown[labels_people.index(choice)] if choice in labels_people else shown[0]
+            with st.container(border=True):
+                action = _profile(person, info, locked, salary_locked=locked if salary_locked is None else salary_locked)
+        _restore_backup(readonly)
         if add_clicked:
             _clear_dialog_state()
             _add_dialog(group_key, staff, info)
