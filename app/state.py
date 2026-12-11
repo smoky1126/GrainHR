@@ -320,6 +320,19 @@ def parse_pay_date(text):
     return parsed.date()
 
 
+def _remaining_clock_minutes(text, cctv_raw):
+    """Total detected minutes excluding days already confirmed as 0 (on time) via CCTV."""
+    from payroll.pay.notes import _minute_parts, parse_cctv
+
+    marks = parse_cctv(cctv_raw)
+    if not marks:
+        return None
+    parts = _minute_parts(text)
+    if not parts:
+        return 0
+    return sum(mins for label, mins in parts if marks.get(label) != 0)
+
+
 def problem_people(draft):
     if draft is None or len(draft) == 0 or "review" not in draft.columns:
         return draft.iloc[0:0] if draft is not None else draft
@@ -336,12 +349,24 @@ def problem_people(draft):
     from payroll.core.money import LATE_GRACE_MINUTES
     if "late_mins_detected" in draft.columns:
         late = pd.to_numeric(draft["late_mins_detected"], errors="coerce").fillna(0)
+        if "late_text" in draft.columns and "cctv_late" in draft.columns:
+            adjusted = []
+            for idx, raw_mins in late.items():
+                rem = _remaining_clock_minutes(draft.at[idx, "late_text"], draft.at[idx, "cctv_late"])
+                adjusted.append(raw_mins if rem is None else rem)
+            late = pd.Series(adjusted, index=draft.index)
         noted = late > LATE_GRACE_MINUTES
         if "book" in draft.columns:
             noted = noted & ~draft["book"].astype(str).eq("admin")
         mask = mask | noted
     if "early_mins_detected" in draft.columns:
         early = pd.to_numeric(draft["early_mins_detected"], errors="coerce").fillna(0)
+        if "early_text" in draft.columns and "cctv_early" in draft.columns:
+            adjusted = []
+            for idx, raw_mins in early.items():
+                rem = _remaining_clock_minutes(draft.at[idx, "early_text"], draft.at[idx, "cctv_early"])
+                adjusted.append(raw_mins if rem is None else rem)
+            early = pd.Series(adjusted, index=draft.index)
         mask = mask | (early > 0)
     if "pay_this" in draft.columns:
         mask = mask & draft["pay_this"].astype(bool)

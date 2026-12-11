@@ -653,7 +653,20 @@ def price_person(
     if manual_case:
         flags.append(MANUAL_PAY[employee_no])
     elif not left:
-        flags.extend(problem_lines(detected))
+        if late_rule and (cctv_marks or out_marks) and _text(detected.get("missing_dates")):
+            kept_missing = []
+            for token in [p.strip() for p in _text(detected.get("missing_dates")).split("、") if p.strip()]:
+                if token.endswith("上班") and cctv_marks.get(token[:-2]) == 0:
+                    continue
+                if token.endswith("下班") and out_marks.get(token[:-2]) == 0:
+                    continue
+                kept_missing.append(token)
+            review_detected = dict(detected)
+            review_detected["missing_dates"] = "、".join(kept_missing)
+            review_detected["missing_days"] = len(kept_missing)
+        else:
+            review_detected = detected
+        flags.extend(problem_lines(review_detected))
         reason = _bonus_reason(
             bonus_ok, partial, worst_late, detected, unpaid_days, sick_days, pending_absence,
             early_days=bonus_early_days,
@@ -694,13 +707,13 @@ def price_person(
                     + "、".join(f"{label}（{flagged_out.get(label) or '下班缺卡'}）" for label in out_pending)
                 )
             checked = [
-                f"{label} 遲到 {cctv_marks[label]} 分鐘" if cctv_marks[label] else f"{label} 準時上班"
+                f"{label} 遲到 {cctv_marks[label]} 分鐘"
                 for label in flagged
-                if label in cctv_marks and not _cctv_set_aside(cctv_marks[label])
+                if label in cctv_marks and not _cctv_set_aside(cctv_marks[label]) and cctv_marks[label] > 0
             ] + [
-                f"{label} 早走 {out_marks[label]} 分鐘" if out_marks[label] else f"{label} 準時下班"
+                f"{label} 早走 {out_marks[label]} 分鐘"
                 for label in flagged_out
-                if label in out_marks and not _cctv_set_aside(out_marks[label])
+                if label in out_marks and not _cctv_set_aside(out_marks[label]) and out_marks[label] > 0
             ]
             unsure = (
                 [f"{label}上班" for label in flagged if cctv_marks.get(label) == CCTV_UNSURE]

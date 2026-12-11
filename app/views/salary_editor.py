@@ -2,7 +2,7 @@ import pandas as pd
 import streamlit as st
 
 from app.context import _show_choice, _text, clear_pt_cache, pt_rows
-from payroll.core.labels import NEW_JOINER, PAY_HEADINGS, SCHEME, SCHEME_STORED, SECTION, YES
+from payroll.core.labels import LEFT, NEW_JOINER, PAY_HEADINGS, SCHEME, SCHEME_STORED, SECTION, YES
 from payroll.pay.part_time import PT_BOOKS, save_pt_checks, save_pt_lines
 from payroll.pay.payroll import pay_sheet_rows
 from payroll.pay.review import apply_pay
@@ -303,7 +303,7 @@ def _book_rows(info, staff, book, label):
             put_frame("sheet", info["key"], {"stamp": stamp, "rows": rows}, book)
         except (OSError, ValueError):
             pass
-    rows = rows[rows["problem"].astype(str) != NEW_JOINER].copy()
+    rows = rows[~rows["problem"].astype(str).isin({NEW_JOINER, LEFT})].copy()
     from payroll.pay.early import without_paid_early
     rows, paid_early = without_paid_early(rows, table, info)
     rows["book"] = book

@@ -355,7 +355,56 @@ def test_a_blank_cctv_save_is_refused_and_an_open_card_pauses_the_reload():
         raise SystemExit("an open CCTV card should pause the reload")
 
 
+def test_zero_minute_cctv_auto_clears_review_while_deduction_stays():
+    from app.state import problem_people
+    from payroll.attendance.days import empty_summary
+    from payroll.core.config import parse_month
+    from payroll.pay.pricing import price_person
+
+    info = parse_month("2026-12")
+    person = pd.Series({
+        "employee_no": "T001", "staff_id": "243-1", "slip_name": "陳大文", "roster_name": "陳大文",
+        "basic_salary": 18000, "scheme": "mpf", "water": 0, "electricity": 0, "bonus_eligible": 1,
+        "rest_days_month": 4, "allowance_desc": "", "allowance_amount": 0, "allowance_section": "",
+        "allowance_note": "",
+    })
+    record = pd.Series({
+        "employee_no": "T001", "name_zh": "陳大文", "name_en": "Chan Tai Man", "sheet": "BG & MD",
+        "department": "S1", "position": "店員", "active": True, "part_time": False,
+        "join_date": "2024-01-01", "leave_date": "",
+    })
+    det = empty_summary()
+    det["missing_days"] = 1
+    det["missing_dates"] = "1/12上班"
+    det["cctv_dates"] = "1/12 上班缺卡"
+
+    # 1. Checked on front page as 0 (on time) -> review is empty, auto-cleared from problem_people
+    from payroll.staff.staff import blank_adjustment
+    adj_ok = pd.Series({**blank_adjustment(person), "cctv_late": "1/12:0", "cctv_early": ""})
+    row_ok, _ = price_person(
+        info, "bg", person, {"T001": record}, pd.DataFrame(), {"243-1": adj_ok},
+        {"陳大文": det}, 31, set(), set(), set(), set(),
+    )
+    if row_ok["review"]:
+        raise SystemExit(f"zero-minute CCTV-only row should clear review, got: {row_ok['review']!r}")
+    if len(problem_people(pd.DataFrame([row_ok]))):
+        raise SystemExit("zero-minute CCTV-only row should not appear in problem_people")
+    if row_ok["missing_text"] != "1/12上班":
+        raise SystemExit(f"payslip missing_text must be preserved: {row_ok['missing_text']!r}")
+
+    # 2. Checked on front page as 45 min late (real deduction) -> stays in review & problem_people
+    adj_late = adj_ok.copy()
+    adj_late["cctv_late"] = "1/12:45"
+    row_late, _ = price_person(
+        info, "bg", person, {"T001": record}, pd.DataFrame(), {"243-1": adj_late},
+        {"陳大文": det}, 31, set(), set(), set(), set(),
+    )
+    if "45 分鐘" not in row_late["review"] or len(problem_people(pd.DataFrame([row_late]))) != 1:
+        raise SystemExit(f"charged CCTV row must stay in review: {row_late['review']!r}")
+
+
 def main():
+    test_zero_minute_cctv_auto_clears_review_while_deduction_stays()
     test_a_blank_cctv_save_is_refused_and_an_open_card_pauses_the_reload()
     test_the_slip_lists_each_cover_day_under_the_overtime()
     test_overtime_covers_lateness_and_early_leave_and_a_short_remainder_is_waived()
