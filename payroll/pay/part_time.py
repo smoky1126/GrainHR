@@ -254,6 +254,7 @@ def save_pt_checks(info, updates):
 
     lines, meta = load_pt(info)
     existing = load_pt_checks(info)
+    changes = {}
     for item in updates:
         emp = _text(item.get("employee_no"))
         try:
@@ -265,6 +266,13 @@ def save_pt_checks(info, updates):
         raw_h = item.get("hours")
         hours = float(quantize_quarter(raw_h)) if raw_h is not None and not pd.isna(raw_h) and _text(raw_h) != "" else None
         verified = "Y" if (item.get("verified") is True or _text(item.get("verified")).upper() in {"Y", "是", "TRUE", "1"}) else "N"
+        prev = existing.get((emp, day)) or {}
+        old_v = prev.get("verified") or "N"
+        old_h = prev.get("hours")
+        if old_v != verified or old_h != hours:
+            old_lbl = (f"已核對 {old_h:g} 小時" if old_h is not None else "已核對") if old_v == "Y" else "未核對"
+            new_lbl = (f"已核對 {hours:g} 小時" if hours is not None else "已核對") if verified == "Y" else "取消核對"
+            changes.setdefault(emp, []).append((f"pt_check:{day}", old_lbl, new_lbl))
         existing[(emp, day)] = {
             "hours": hours,
             "verified": verified,
@@ -275,6 +283,11 @@ def save_pt_checks(info, updates):
         for (emp, day), data in sorted(existing.items())
     ]
     _write_pt(info, lines, meta, checks=pd.DataFrame(rows, columns=CHECK_COLUMNS))
+    if changes:
+        from payroll.pay.review import log_changes
+        month = info.get("key", "") if isinstance(info, dict) else ""
+        for emp, pairs in changes.items():
+            log_changes(month, emp, pairs)
 
 
 def save_pt_lines(info, records):

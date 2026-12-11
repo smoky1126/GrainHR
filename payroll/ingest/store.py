@@ -990,6 +990,29 @@ def pending_audit():
     return [(int(row["id"]), json.loads(row["payload"])) for row in rows]
 
 
+def recent_audit(limit=2000):
+    """Return audit rows stored in SQLite (both pending and recently exported), newest first."""
+    db = _connect(create=False)
+    if db is None:
+        return []
+    try:
+        rows = db.execute(
+            "SELECT payload FROM audit_rows ORDER BY id DESC LIMIT ?",
+            (int(limit),),
+        ).fetchall()
+    except sqlite3.Error:
+        return []
+    finally:
+        db.close()
+    out = []
+    for row in rows:
+        try:
+            out.append(json.loads(row["payload"]))
+        except (TypeError, ValueError):
+            continue
+    return out
+
+
 def mark_audit(ids):
     if not ids:
         return

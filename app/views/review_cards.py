@@ -83,7 +83,80 @@ def _confirm_approve_all(month_key, pairs, skipped):
     st.rerun()
 
 
-def step_problems(info, status, draft, readonly):
+def _render_audit_history(info, draft, staff=None):
+    """Plain-Chinese approval & verification history for the selected month."""
+    from app.access import current_role
+    from payroll.pay.audit_log import load_month_audit
+
+    audit_df = load_month_audit(info["key"], current_role(), draft=draft, staff=staff)
+    if audit_df is None or not len(audit_df):
+        st.info("這個月暫未有審核、CCTV 核對或調整紀錄。")
+        return
+
+    c_cat, c_q = st.columns([2.2, 1.4], vertical_alignment="bottom")
+    with c_cat:
+        cat_counts = audit_df["category"].value_counts().to_dict()
+        cat_opts = ["全部", "已批准", "CCTV 核對", "兼職核對", "缺勤確認", "加班設定", "其他調整"]
+        cat_opts = [c for c in cat_opts if c == "全部" or cat_counts.get(c, 0) > 0]
+        picked_cat = st.segmented_control(
+            "紀錄類別",
+            cat_opts,
+            format_func=lambda c: f"全部 ({len(audit_df)})" if c == "全部" else f"{c} ({cat_counts.get(c, 0)})",
+            default="全部",
+            required=True,
+            key=f"review-audit-cat-{info['key']}",
+            label_visibility="collapsed",
+        ) or "全部"
+    with c_q:
+        q = (
+            st.text_input(
+                "搜尋紀錄",
+                key=f"review-audit-q-{info['key']}",
+                type="search",
+                live=True,
+                placeholder="搜尋員工、操作人或內容…",
+                label_visibility="collapsed",
+            )
+            or ""
+        ).strip().lower()
+
+    shown = audit_df
+    if picked_cat != "全部":
+        shown = shown[shown["category"] == picked_cat]
+    if q:
+        hay = (
+            shown["employee"].astype(str) + " " + shown["who"].astype(str) + " "
+            + shown["item"].astype(str) + " " + shown["detail"].astype(str)
+        ).str.lower()
+        shown = shown[hay.str.contains(q, regex=False)]
+
+    if not len(shown):
+        st.caption("沒有符合篩選條件的紀錄。")
+        return
+
+    display = shown[["time", "who", "employee", "item", "detail"]].rename(columns={
+        "time": "時間",
+        "who": "操作人",
+        "employee": "員工",
+        "item": "項目",
+        "detail": "內容",
+    })
+    st.dataframe(
+        display,
+        hide_index=True,
+        width="stretch",
+        alt="本月審核及核對紀錄",
+        column_config={
+            "時間": st.column_config.TextColumn("時間", width="small", pinned=True),
+            "操作人": st.column_config.TextColumn("操作人", width="small"),
+            "員工": st.column_config.TextColumn("員工", width="medium", pinned=True),
+            "項目": st.column_config.TextColumn("項目", width="small"),
+            "內容": st.column_config.TextColumn("內容", width="large"),
+        },
+    )
+
+
+def step_problems(info, status, draft, readonly, staff=None):
     if status["problems"] == "wait":
         if status.get("problems_reason") == "joiners":
             detail = "請先到「薪金表」為新同事設定薪金。"
@@ -110,7 +183,10 @@ def step_problems(info, status, draft, readonly):
     pt_has_checks = any(row.get("checks") for row in pt_rows_list if row.get("pay_this") == "Y")
 
     if (people is None or len(people) == 0) and not pt_has_checks:
-        _mark("審核", "done", "本月全職及兼職均無例外項目，可以直接前往「出糧」。")
+        _mark("審核", "done", "本月全職及兼職均無待處理例外項目，可以直接前往「出糧」。")
+        st.space("small")
+        st.markdown("**本月審核紀錄**")
+        _render_audit_history(info, draft, staff=staff)
         return draft
 
     total_n = 0 if people is None else len(people)
@@ -176,10 +252,11 @@ def step_problems(info, status, draft, readonly):
             chosen = [("bg", f"{BOOKS['bg']} ({left_n})" if left_n else BOOKS["bg"], people)]
 
     show_pt_tab = bool(pt_rows_list)
-    section_keys = [book for book, _label, _group in chosen] + (["pt"] if show_pt_tab else [])
+    section_keys = [book for book, _label, _group in chosen] + (["pt"] if show_pt_tab else []) + ["history"]
     section_labels = {book: label for book, label, _group in chosen}
     if show_pt_tab:
         section_labels["pt"] = f"兼職 ({pt_unverified})" if pt_unverified else "兼職"
+    section_labels["history"] = "審核紀錄"
 
     if not section_keys:
         return draft
@@ -214,7 +291,9 @@ def step_problems(info, status, draft, readonly):
     if opened and not readonly:
         _confirm_approve_all(*opened)
 
-    if active_key == "pt":
+    if active_key == "history":
+        _render_audit_history(info, draft, staff=staff)
+    elif active_key == "pt":
         from app.views.salary_editor import _pt_verify_panel
         st.caption("兼職工時按實際打卡計算（每 0.25 小時為單位），核對完成後即可於「出糧」下載過數 CSV。")
         for company, comp_label in PT_BOOKS.items():
@@ -830,6 +909,13 @@ def _problem_card(info, book, staff_id, readonly, pick_key=None, next_label=None
         if adv_box.open:
             with adv_box:
                 _advanced(booked, draft, row, staff_id, readonly, book)
+
+        from app.access import current_role
+        from payroll.pay.audit_log import latest_for_staff, load_month_audit
+        month_audit = load_month_audit(info["key"], current_role(), draft=draft)
+        stamp_line = latest_for_staff(month_audit, staff_id, _text(row.get("employee_no")))
+        if stamp_line:
+            st.caption(stamp_line)
 
 
 def _advanced(info, draft, row, staff_id, readonly, book="bg"):
