@@ -247,6 +247,8 @@ def _patch(draft, staff_id, book="bg", **changes):
     if "book" in draft.columns:
         mask = mask & draft["book"].astype(str).eq(book)
     for key, value in changes.items():
+        if key in draft.columns and not pd.api.types.is_object_dtype(draft[key].dtype):
+            draft[key] = draft[key].astype("object")
         draft.loc[mask, key] = value
     return draft
 

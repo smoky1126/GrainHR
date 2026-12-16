@@ -626,8 +626,8 @@ def apply_pay(rows, book="bg", info=None):
             for key, value in updated.items():
                 old = table.at[index, key] if key in table.columns else ""
                 audit.append((staff_id, key, old, value))
-                if isinstance(value, str) and key in table.columns and table[key].dtype != object:
-                    table[key] = table[key].astype(object)
+                if key in table.columns and not pd.api.types.is_object_dtype(table[key].dtype):
+                    table[key] = table[key].astype("object")
                 table.at[index, key] = value
         else:
             additions.append({
@@ -690,11 +690,11 @@ def _positive(value):
 
 
 def _put_cell(lines, index, key, value):
-    """Write one cell. Pandas 3 will not put text such as Y into a float column."""
+    """Write one cell. Pandas 3 rejects mismatched dtypes (str into float, or float into str)."""
     stored = pd.NA if value == "" else value
     if key not in lines.columns:
         lines[key] = pd.Series([pd.NA] * len(lines), dtype="object")
-    elif isinstance(stored, str) and not pd.api.types.is_object_dtype(lines[key].dtype):
+    elif not pd.api.types.is_object_dtype(lines[key].dtype):
         lines[key] = lines[key].astype("object")
     lines.at[index, key] = stored
 

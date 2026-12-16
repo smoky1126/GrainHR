@@ -215,9 +215,26 @@ def test_one_person_matches_a_full_draft():
             raise SystemExit(("other", differ))
 
 
+def test_put_cell_and_patch_accept_float_into_string_column():
+    from app.context import _patch
+    from payroll.pay.review import _put_cell
+
+    lines = pd.DataFrame({"staff_id": ["243-1"], "ot_hours_paid": [""], "approved": [0.0]})
+    _put_cell(lines, 0, "ot_hours_paid", 2.5)
+    _put_cell(lines, 0, "approved", "Y")
+    if float(lines.at[0, "ot_hours_paid"]) != 2.5 or lines.at[0, "approved"] != "Y":
+        raise SystemExit(lines.to_dict("records"))
+
+    draft = pd.DataFrame({"staff_id": ["243-1"], "book": ["bg"], "ot_choice": [""], "ot_hours_paid": [""]})
+    _patch(draft, "243-1", "bg", ot_choice="Pay", ot_hours_paid=2.5)
+    if float(draft.at[0, "ot_hours_paid"]) != 2.5 or draft.at[0, "ot_choice"] != "Pay":
+        raise SystemExit(draft.to_dict("records"))
+
+
 def main():
     from payroll.core import access
     access.viewer_role = lambda: "admin"
+    test_put_cell_and_patch_accept_float_into_string_column()
     test_one_person_matches_a_full_draft()
     test_a_refused_overtime_day_is_not_paid_or_printed()
     test_office_staff_have_no_overtime_to_review()
