@@ -72,6 +72,51 @@ _SHORT_STATUS = {
 
 _QUICK_ROLES = ("hr_admin", "graphic_designer", "customer_service", "accountant")
 
+_HK_AUTH_SHORT = {"local": "本地", "visa_needed": "需簽證", "unknown": "未寫"}
+_HK_AUTH_BADGE = {
+    "local": ("香港資格：本地", "green"),
+    "visa_needed": ("需工作簽證", "red"),
+    "unknown": ("HKID 未列明", "gray"),
+}
+_HANDS_ON_BADGE = {
+    "strong": ("獨立落手：強", "green"),
+    "mixed": ("獨立落手：一般", "orange"),
+    "weak": ("偏大公司分工", "red"),
+}
+_SANITY_BADGE = {
+    "normal": ("履歷正常", "green"),
+    "minor_issues": ("履歷有小瑕疵", "orange"),
+    "suspicious": ("履歷異常", "red"),
+}
+
+
+def _fmt_salary_cell(cand):
+    exp = cand.get("expected_salary")
+    fit = cand.get("salary_fit") or ""
+    if exp is None:
+        return "未寫"
+    label = f"${exp / 1000:.1f}K".replace(".0K", "K") if exp >= 1000 else f"${exp}"
+    if fit == "in_budget":
+        return f"{label} ✓"
+    if fit == "over_budget":
+        return f"{label} 超"
+    return label
+
+
+def _salary_badge_md(cand, job):
+    exp = cand.get("expected_salary")
+    fit = cand.get("salary_fit") or ""
+    cap = job.get("salary_max")
+    if exp is None:
+        return ":gray-badge[薪金未寫]"
+    label = f"${exp:,}"
+    if fit == "in_budget":
+        return f":green-badge[預算內 {label}]"
+    if fit == "over_budget":
+        cap_txt = f"（上限 ${int(cap):,}）" if cap else ""
+        return f":red-badge[超預算 {label}{cap_txt}]"
+    return f":blue-badge[期望 {label}]"
+
 
 def _score_color(score):
     if score is None:
@@ -141,11 +186,13 @@ def _job_dialog(existing=None, preset_role=None):
     jd_default = (existing or {}).get("jd") if existing else st.session_state.get("hiring-dlg-jd", tpl["default_jd"])
     must_default = (existing or {}).get("must_haves") if existing else st.session_state.get("hiring-dlg-must", tpl["must_haves"])
     sal_default = (existing or {}).get("salary_range", "")
+    cap_default = int((existing or {}).get("salary_max") or 0)
 
     with st.form("hiring-job-form"):
-        c1, c2 = st.columns([2, 1])
+        c1, c2, c3 = st.columns([2, 1, 1])
         title = c1.text_input("職位名稱", value=title_default, placeholder="例如：HR & Admin Officer / Graphic Designer")
-        salary_range = c2.text_input("預算月薪（選填）", value=sal_default, placeholder="例如：HK$18K - $24K")
+        salary_max = c2.number_input("月薪上限 HK$（0＝不限）", min_value=0, max_value=500000, step=1000, value=cap_default)
+        salary_range = c3.text_input("預算備註（選填）", value=sal_default, placeholder="例如：$18K - $24K")
         jd = st.text_area("職位說明（JD）", value=jd_default, height=110)
         must_haves = st.text_area("AI 評分重點（必備條件）", value=must_default, height=110)
         status = "open"
@@ -168,6 +215,7 @@ def _job_dialog(existing=None, preset_role=None):
             jd=jd.strip(),
             must_haves=must_haves.strip(),
             salary_range=salary_range.strip(),
+            salary_max=int(salary_max) if salary_max else None,
             job_id=existing["id"] if existing else None,
             status=status,
         )
@@ -423,10 +471,36 @@ def _render_candidate_card(cand, job):
                         st.toast(f"{cand['name']} → {STATUS_LABELS[next_st]}")
                         st.rerun()
 
-        # 3. Executive verdict + at-a-glance facts
+        # 3. JobsDB fast-triage badges (Budget / HKID / Solo hands-on / CV sanity / Notice)
+        triage_badges = [_salary_badge_md(cand, job)]
+        hk_key = cand.get("hk_work_auth") or "unknown"
+        hk_lbl, hk_col = _HK_AUTH_BADGE.get(hk_key, ("HKID 未列明", "gray"))
+        triage_badges.append(f":{hk_col}-badge[{hk_lbl}]")
+        ho_key = cand.get("hands_on_fit") or ""
+        if ho_key in _HANDS_ON_BADGE:
+            ho_lbl, ho_col = _HANDS_ON_BADGE[ho_key]
+            triage_badges.append(f":{ho_col}-badge[{ho_lbl}]")
+        san_key = cand.get("cv_sanity") or ""
+        if san_key in _SANITY_BADGE:
+            san_lbl, san_col = _SANITY_BADGE[san_key]
+            triage_badges.append(f":{san_col}-badge[{san_lbl}]")
+        if cand.get("notice_period") and cand["notice_period"] not in {"未列明", "未知"}:
+            triage_badges.append(f":blue-badge[上班：{cand['notice_period']}]")
+        st.markdown(" ".join(triage_badges))
+
+        # 4. Executive verdict + at-a-glance facts
         summary_line = iv.get("executiveSummary") or cv.get("oneLineVerdict") or ""
         if summary_line:
             st.markdown(f"**{summary_line}**")
+
+        extra_notes = [
+            f"獨立落手：{cv['soloHandsOnNote']}" if cv.get("soloHandsOnNote") else "",
+            f"履歷檢視：{cv['cvSanityNote']}" if cv.get("cvSanityNote") else "",
+            f"工作資格：{cv['hkWorkNote']}" if cv.get("hkWorkNote") else "",
+        ]
+        note_line = " ｜ ".join(n for n in extra_notes if n)
+        if note_line:
+            st.caption(note_line)
 
         profile = cv.get("extractedProfile") or {}
         fact_parts = [
@@ -628,19 +702,21 @@ def page_hiring():
 
     candidates = list_candidates(job["id"])
     active_cands = [c for c in candidates if c.get("status") != "rejected"]
-    shortlist_count = sum(1 for c in active_cands if (c.get("cv_score") or 0) >= 75)
+    in_budget_cands = [c for c in active_cands if c.get("salary_fit") != "over_budget" and c.get("hk_work_auth") != "visa_needed"]
+    shortlist_count = sum(1 for c in active_cands if (c.get("cv_score") or 0) >= 75 and c.get("salary_fit") != "over_budget")
     picked_count = sum(1 for c in active_cands if c.get("status") in {"invite", "interviewed", "shortlisted", "offer", "hired"})
     top_score = max((c.get("combined_score") or c.get("cv_score") or 0 for c in active_cands), default=0)
+    cap_label = f"上限 ${int(job['salary_max']):,}" if job.get("salary_max") else (job.get("salary_range") or "未設預算上限")
 
     k1, k2, k3, k4 = st.columns(4)
     with k1:
-        kpi("進行中候選人", str(len(active_cands)), f"全部共 {len(candidates)} 人", "info")
+        kpi("進行中候選人", str(len(active_cands)), f"符合預算及資格 {len(in_budget_cands)} 人", "info")
     with k2:
-        kpi("建議約見 (CV ≥ 75)", str(shortlist_count), "優先安排初面", "ok" if shortlist_count else "muted")
+        kpi("建議約見", str(shortlist_count), "CV ≥ 75 且未超預算", "ok" if shortlist_count else "muted")
     with k3:
         kpi("已約／候選", str(picked_count), "跟進名單", "info")
     with k4:
-        kpi("最高分", f"{top_score} 分" if active_cands else "—", job.get("salary_range") or "綜合／履歷最高", "ok" if top_score >= 80 else "info")
+        kpi("最高分", f"{top_score} 分" if active_cands else "—", cap_label, "ok" if top_score >= 80 else "info")
 
     _render_job_tracker(job["id"])
 
@@ -658,9 +734,10 @@ def page_hiring():
         st.session_state[filter_key] = "active"
     flt = st.segmented_control(
         "名單篩選",
-        options=["active", "shortlist", "all", "rejected"],
+        options=["active", "fit", "shortlist", "all", "rejected"],
         format_func=lambda v: {
             "active": f"進行中（{len(active_cands)}）",
+            "fit": f"預算內＋本地（{len(in_budget_cands)}）",
             "shortlist": f"已約／候選（{picked_count}）",
             "all": f"全部（{len(candidates)}）",
             "rejected": f"已略過（{len(candidates) - len(active_cands)}）",
@@ -671,6 +748,8 @@ def page_hiring():
 
     if flt == "active":
         shown = active_cands
+    elif flt == "fit":
+        shown = in_budget_cands
     elif flt == "shortlist":
         shown = [c for c in active_cands if c.get("status") in {"invite", "interviewed", "shortlisted", "offer", "hired"}]
     elif flt == "rejected":
@@ -683,7 +762,7 @@ def page_hiring():
         return
 
     # Master-Detail Workspace: Left shortlist table, Right live scorecard
-    left_col, right_col = st.columns([1.1, 1.9], gap="medium")
+    left_col, right_col = st.columns([1.2, 1.8], gap="medium")
 
     with left_col:
         rows = []
@@ -692,9 +771,9 @@ def page_hiring():
                 {
                     "#": idx,
                     "候選人": c["name"],
-                    "CV": c["cv_score"],
-                    "面試": c["interview_score"],
                     "綜合": c["combined_score"] if c["combined_score"] is not None else c["cv_score"],
+                    "期望薪金": _fmt_salary_cell(c),
+                    "資格": _HK_AUTH_SHORT.get(c.get("hk_work_auth") or "unknown", "未寫"),
                     "狀態": _SHORT_STATUS.get(c.get("status"), c.get("status") or ""),
                 }
             )
@@ -708,8 +787,6 @@ def page_hiring():
             alt=f"{job['title']} 候選人排行榜",
             column_config={
                 "#": st.column_config.NumberColumn(width="small"),
-                "CV": st.column_config.NumberColumn(format="%d", width="small"),
-                "面試": st.column_config.NumberColumn(format="%d", width="small"),
                 "綜合": st.column_config.ProgressColumn(min_value=0, max_value=100, format="%d"),
             },
         )

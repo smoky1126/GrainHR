@@ -42,12 +42,29 @@ from payroll.hiring.vertex import (
 )
 
 
-def _sample_cv_json(name="Alex Chan", score=84, verdict="強烈推薦面試"):
+def _sample_cv_json(
+    name="Alex Chan",
+    score=84,
+    verdict="強烈推薦面試",
+    expected_salary=22000,
+    hk_auth="local",
+    hands_on="strong",
+    cv_sanity="normal",
+):
     return {
         "candidateName": name,
         "overallScore": score,
         "verdictBadge": verdict,
         "oneLineVerdict": "具 5 年香港零售人事及計糧經驗，數字細心度高。",
+        "expectedSalaryMonthlyHkd": expected_salary,
+        "salaryFit": "in_budget",
+        "hkWorkEligibility": hk_auth,
+        "hkWorkNote": "香港本地學歷及工作紀錄",
+        "noticePeriod": "1 個月",
+        "soloHandsOnFit": hands_on,
+        "soloHandsOnNote": "曾獨立負責中小企全盤人事行政，能一手落手處理。",
+        "cvSanityFlag": cv_sanity,
+        "cvSanityNote": "履歷時間軸連貫清晰，無異常跳槽。",
         "scores": {
             "roleSkillFit": 88,
             "stabilityAndTrackRecord": 82,
@@ -225,12 +242,22 @@ class TestHiringStoreAndJobs(unittest.TestCase):
         self.tmp.cleanup()
 
     def test_store_crud_ranking_and_pdpo_purge(self):
-        job_id = save_job("HR & Admin Officer", "hr_admin", "Payroll and MPF", "Cap. 57", "HK$20K-24K")
+        job_id = save_job("HR & Admin Officer", "hr_admin", "Payroll and MPF", "Cap. 57", "HK$20K-24K", salary_max=24000)
         self.assertEqual(len(list_jobs()), 1)
         self.assertEqual(get_job(job_id)["title"], "HR & Admin Officer")
+        self.assertEqual(get_job(job_id)["salary_max"], 24000)
 
-        c1 = save_cv_result(job_id, _sample_cv_json("Low Score", 55, "謹慎觀望"), source="a.pdf", model_used="gemini-helium")
-        c2 = save_cv_result(job_id, _sample_cv_json("High Score", 88, "強烈推薦面試"), source="b.pdf", model_used="gemini-helium")
+        c1 = save_cv_result(job_id, _sample_cv_json("Over Budget", 55, "謹慎觀望", expected_salary=32000, hk_auth="visa_needed"), source="a.pdf", model_used="gemini-helium")
+        c2 = save_cv_result(job_id, _sample_cv_json("High Score", 88, "強烈推薦面試", expected_salary=22000, hk_auth="local"), source="b.pdf", model_used="gemini-helium")
+        self.assertEqual(get_candidate(c1)["salary_fit"], "over_budget")
+        self.assertEqual(get_candidate(c1)["hk_work_auth"], "visa_needed")
+        self.assertEqual(get_candidate(c2)["salary_fit"], "in_budget")
+        self.assertEqual(get_candidate(c2)["hands_on_fit"], "strong")
+        self.assertEqual(get_candidate(c2)["cv_sanity"], "normal")
+
+        # Raising job salary_max dynamically flips c1 from over_budget -> in_budget
+        save_job("HR & Admin Officer", "hr_admin", "Payroll and MPF", "Cap. 57", "HK$20K-35K", job_id=job_id, salary_max=35000)
+        self.assertEqual(get_candidate(c1)["salary_fit"], "in_budget")
         board = list_candidates(job_id)
         self.assertEqual([c["id"] for c in board], [c2, c1])
 

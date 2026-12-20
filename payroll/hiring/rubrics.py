@@ -337,9 +337,19 @@ def build_cv_prompt(job, *, candidate_name="", resume_text="", notes="", has_vid
         if youtube_url
         else ("YES — Video file attached. Watch and listen carefully." if has_video else "None")
     )
-    return f"""[STAGE 1: HONG KONG OFFICE RESUME / PORTFOLIO SCREENING — 1ST INTERVIEW SHORTLISTING]
+    cap = job.get("salary_max")
+    budget_parts = []
+    if job.get("salary_range"):
+        budget_parts.append(str(job["salary_range"]))
+    if cap:
+        budget_parts.append(f"HARD MONTHLY MAX CAP: HK${int(cap):,}/month")
+    budget_line = " | ".join(budget_parts) if budget_parts else "(Not specified)"
+
+    return f"""[STAGE 1: HONG KONG SME OFFICE RESUME / PORTFOLIO SCREENING — JOBSDB SHORTLISTING]
 - Job Title: {job.get('title') or tpl['label']}
 - Role Category: {tpl['label']}
+- Salary Budget: {budget_line}
+- Team Context: Lean Hong Kong SME office — this is a HANDS-ON SOLO POST where the hire must execute end-to-end independently (not a narrow big-corporate silo or pure delegation role).
 - Job Description:
 {job.get('jd') or tpl['default_jd'] or '(Not specified)'}
 - Required Must-Haves / Non-Negotiables:
@@ -353,8 +363,12 @@ def build_cv_prompt(job, *, candidate_name="", resume_text="", notes="", has_vid
 {resume_text or '(Read directly from the attached PDF/image/portfolio files!)'}
 
 INSTRUCTIONS:
-1. Carefully read ALL attached PDFs, images, portfolio samples, videos, AND text above. Extract verifiable employment dates, tenure at each company, progression, software/tools, qualifications, portfolio craft (if Graphic Designer), expected salary, and availability/notice period.
-2. Spot resume padding, vague job-description copy-pasting with zero measurable outcomes, frequent short hops (<12 months without clear progression/contract reason), and timeline gaps — while fairly crediting solid tenure, real ownership, and strong work samples.
+1. Carefully read ALL attached PDFs, images, portfolio samples, videos, AND text above. Extract verifiable employment dates, tenure, software/tools, expected monthly salary in HKD, availability/notice period, and portfolio craft (if Graphic Designer).
+2. Evaluate 4 critical Hong Kong SME JobsDB triage signals explicitly:
+   - **Salary Budget Fit**: Extract `expectedSalaryMonthlyHkd` as an integer monthly HKD figure (if a range like 20K-24K is given, use the lower bound; if annual, divide by 12; if not stated, use `null`). Compare against the job's hard monthly max cap if set (`in_budget` / `over_budget` / `unknown`). If clearly over budget, call it out as a red flag!
+   - **HK Right to Work (`hkWorkEligibility`)**: Check whether the CV indicates HK Permanent Resident / HKID / locally based with HK work history (`local`), overseas applicant or explicitly needing work visa/IANG sponsorship (`visa_needed`), or not stated (`unknown`).
+   - **Solo-Post Hands-On Readiness (`soloHandsOnFit`)**: Assess whether the candidate shows practical can-do, end-to-end hands-on ownership suitable for a solo SME office post (`strong`), mixed (`mixed`), or only narrow big-corp/manager-only background unlikely to roll up their sleeves (`weak`).
+   - **CV Sanity Check (`cvSanityFlag`)**: Assess whether the CV looks normal, coherent, and relevant (`normal`), has minor issues like formatting mess or unexplained short gap (`minor_issues`), or looks suspicious/spammy/irrelevant mass-apply/frequent 3-month hopping (`suspicious`).
 3. Score strictly on job-relevant merit (0–100) across 5 objective dimensions, obeying HK EOC anti-discrimination rules.
 4. Generate 5 sharp, non-yes/no STAR behavioral questions tailored specifically to probe THIS candidate's exact claims, gaps, or portfolio pieces during their 1st interview, plus 3 TORC reference-check questions.
 5. Return ONLY valid JSON matching this exact schema:
@@ -363,6 +377,15 @@ INSTRUCTIONS:
   "overallScore": 0,
   "verdictBadge": "強烈推薦面試 | 值得約見核實 | 謹慎觀望 | 建議略過",
   "oneLineVerdict": "string (1 crisp evidence-based sentence explaining why to shortlist or pass for 1st interview)",
+  "expectedSalaryMonthlyHkd": null,
+  "salaryFit": "in_budget | over_budget | unknown",
+  "hkWorkEligibility": "local | visa_needed | unknown",
+  "hkWorkNote": "string (short note, e.g. 本地工作紀錄 / 需申請工作簽證 / 履歷未列明)",
+  "noticePeriod": "string (e.g. 即時 / 1 個月 / 未列明)",
+  "soloHandsOnFit": "strong | mixed | weak",
+  "soloHandsOnNote": "string (1 concise sentence on hands-on solo-post readiness)",
+  "cvSanityFlag": "normal | minor_issues | suspicious",
+  "cvSanityNote": "string (1 concise sentence on CV coherence/normality)",
   "scores": {{
     "roleSkillFit": 0,
     "stabilityAndTrackRecord": 0,

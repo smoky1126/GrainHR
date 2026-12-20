@@ -34,6 +34,7 @@ CREATE TABLE IF NOT EXISTS jobs (
     jd TEXT NOT NULL DEFAULT '',
     must_haves TEXT NOT NULL DEFAULT '',
     salary_range TEXT NOT NULL DEFAULT '',
+    salary_max INTEGER,
     status TEXT NOT NULL DEFAULT 'open',
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
@@ -50,6 +51,12 @@ CREATE TABLE IF NOT EXISTS candidates (
     interview_score INTEGER,
     combined_score INTEGER,
     verdict TEXT NOT NULL DEFAULT '',
+    expected_salary INTEGER,
+    salary_fit TEXT NOT NULL DEFAULT '',
+    hk_work_auth TEXT NOT NULL DEFAULT '',
+    hands_on_fit TEXT NOT NULL DEFAULT '',
+    cv_sanity TEXT NOT NULL DEFAULT '',
+    notice_period TEXT NOT NULL DEFAULT '',
     cv_json TEXT NOT NULL DEFAULT '',
     interview_json TEXT NOT NULL DEFAULT '',
     interview_notes TEXT NOT NULL DEFAULT '',
@@ -92,6 +99,23 @@ def db_path():
     return base / "hiring.db"
 
 
+def _ensure_migrations(db):
+    job_cols = {r["name"] for r in db.execute("PRAGMA table_info(jobs)").fetchall()}
+    if "salary_max" not in job_cols:
+        db.execute("ALTER TABLE jobs ADD COLUMN salary_max INTEGER")
+    cand_cols = {r["name"] for r in db.execute("PRAGMA table_info(candidates)").fetchall()}
+    for col, ddl in (
+        ("expected_salary", "INTEGER"),
+        ("salary_fit", "TEXT NOT NULL DEFAULT ''"),
+        ("hk_work_auth", "TEXT NOT NULL DEFAULT ''"),
+        ("hands_on_fit", "TEXT NOT NULL DEFAULT ''"),
+        ("cv_sanity", "TEXT NOT NULL DEFAULT ''"),
+        ("notice_period", "TEXT NOT NULL DEFAULT ''"),
+    ):
+        if col not in cand_cols:
+            db.execute(f"ALTER TABLE candidates ADD COLUMN {col} {ddl}")
+
+
 def _connect():
     path = db_path()
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -100,6 +124,7 @@ def _connect():
     db.execute("PRAGMA journal_mode=WAL")
     db.execute("PRAGMA foreign_keys=ON")
     db.executescript(_SCHEMA)
+    _ensure_migrations(db)
     return db
 
 
@@ -172,10 +197,21 @@ def get_job(job_id):
         db.close()
 
 
-def save_job(title, role_key, jd, must_haves, salary_range="", job_id=None, status="open"):
+def _clean_int(value):
+    if value is None or value == "":
+        return None
+    try:
+        num = int(round(float(value)))
+    except (TypeError, ValueError):
+        return None
+    return num if num > 0 else None
+
+
+def save_job(title, role_key, jd, must_haves, salary_range="", job_id=None, status="open", salary_max=None):
     title = str(title or "").strip()
     if not title:
         raise ValueError("請輸入職位名稱。")
+    cap = _clean_int(salary_max)
     now = _now()
     who = actor() or "user"
     db = _connect()
@@ -183,10 +219,10 @@ def save_job(title, role_key, jd, must_haves, salary_range="", job_id=None, stat
         if job_id is None:
             cur = db.execute(
                 """
-                INSERT INTO jobs(title, role_key, jd, must_haves, salary_range, status, created_at, updated_at, created_by)
-                VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO jobs(title, role_key, jd, must_haves, salary_range, salary_max, status, created_at, updated_at, created_by)
+                VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
-                (title, role_key or "custom_office", jd or "", must_haves or "", salary_range or "", status or "open", now, now, who),
+                (title, role_key or "custom_office", jd or "", must_haves or "", salary_range or "", cap, status or "open", now, now, who),
             )
             new_id = int(cur.lastrowid)
             _log(db, new_id, None, "create_job", title)
@@ -195,11 +231,25 @@ def save_job(title, role_key, jd, must_haves, salary_range="", job_id=None, stat
         db.execute(
             """
             UPDATE jobs
-            SET title = ?, role_key = ?, jd = ?, must_haves = ?, salary_range = ?, status = ?, updated_at = ?
+            SET title = ?, role_key = ?, jd = ?, must_haves = ?, salary_range = ?, salary_max = ?, status = ?, updated_at = ?
             WHERE id = ?
             """,
-            (title, role_key or "custom_office", jd or "", must_haves or "", salary_range or "", status or "open", now, int(job_id)),
+            (title, role_key or "custom_office", jd or "", must_haves or "", salary_range or "", cap, status or "open", now, int(job_id)),
         )
+        # Re-evaluate salary_fit on existing candidates when job budget cap changes
+        if cap is not None:
+            db.execute(
+                """
+                UPDATE candidates
+                SET salary_fit = CASE
+                    WHEN expected_salary IS NULL THEN 'unknown'
+                    WHEN expected_salary <= ? THEN 'in_budget'
+                    ELSE 'over_budget'
+                END
+                WHERE job_id = ?
+                """,
+                (cap, int(job_id)),
+            )
         _log(db, int(job_id), None, "update_job", f"{title} ({status})")
         db.commit()
         return int(job_id)
@@ -252,6 +302,33 @@ def get_candidate(candidate_id):
         db.close()
 
 
+def _extract_triage_fields(cv_parsed, salary_max=None):
+    data = cv_parsed or {}
+    expected = _clean_int(data.get("expectedSalaryMonthlyHkd"))
+    raw_fit = str(data.get("salaryFit") or "").strip().lower()
+    if salary_max is not None and expected is not None:
+        salary_fit = "in_budget" if expected <= salary_max else "over_budget"
+    elif raw_fit in {"in_budget", "over_budget", "unknown"}:
+        salary_fit = raw_fit
+    else:
+        salary_fit = "unknown"
+
+    hk_auth = str(data.get("hkWorkEligibility") or "").strip().lower()
+    if hk_auth not in {"local", "visa_needed", "unknown"}:
+        hk_auth = "unknown"
+
+    hands_on = str(data.get("soloHandsOnFit") or "").strip().lower()
+    if hands_on not in {"strong", "mixed", "weak"}:
+        hands_on = ""
+
+    cv_sanity = str(data.get("cvSanityFlag") or "").strip().lower()
+    if cv_sanity not in {"normal", "minor_issues", "suspicious"}:
+        cv_sanity = ""
+
+    notice = str(data.get("noticePeriod") or "").strip()[:40]
+    return expected, salary_fit, hk_auth, hands_on, cv_sanity, notice
+
+
 def save_cv_result(job_id, cv_parsed, *, source="", model_used="", candidate_id=None, who=""):
     name = str((cv_parsed or {}).get("candidateName") or "未命名候選人").strip()[:80]
     cv_score = cv_parsed.get("overallScore")
@@ -266,6 +343,10 @@ def save_cv_result(job_id, cv_parsed, *, source="", model_used="", candidate_id=
 
     db = _connect()
     try:
+        job_row = db.execute("SELECT salary_max FROM jobs WHERE id = ?", (int(job_id),)).fetchone()
+        cap = _clean_int(job_row["salary_max"]) if job_row else None
+        expected, salary_fit, hk_auth, hands_on, cv_sanity, notice = _extract_triage_fields(cv_parsed, cap)
+
         if candidate_id is not None:
             existing = db.execute("SELECT interview_score, status FROM candidates WHERE id = ?", (int(candidate_id),)).fetchone()
             iv_score = existing["interview_score"] if existing else None
@@ -274,10 +355,16 @@ def save_cv_result(job_id, cv_parsed, *, source="", model_used="", candidate_id=
                 """
                 UPDATE candidates
                 SET name = ?, source = ?, cv_score = ?, combined_score = ?, verdict = ?,
+                    expected_salary = ?, salary_fit = ?, hk_work_auth = ?, hands_on_fit = ?,
+                    cv_sanity = ?, notice_period = ?,
                     cv_json = ?, model_used = ?, updated_at = ?, updated_by = ?
                 WHERE id = ?
                 """,
-                (name, source, cv_score, comb, verdict, payload, model_used, now, user, int(candidate_id)),
+                (
+                    name, source, cv_score, comb, verdict,
+                    expected, salary_fit, hk_auth, hands_on, cv_sanity, notice,
+                    payload, model_used, now, user, int(candidate_id),
+                ),
             )
             _log(db, int(job_id), int(candidate_id), "cv_screen", f"{name} · CV {cv_score} ({verdict})", who=user)
             db.commit()
@@ -287,10 +374,15 @@ def save_cv_result(job_id, cv_parsed, *, source="", model_used="", candidate_id=
             """
             INSERT INTO candidates(
                 job_id, name, source, status, cv_score, interview_score, combined_score,
-                verdict, cv_json, model_used, created_at, updated_at, updated_by
-            ) VALUES(?, ?, ?, 'screened', ?, NULL, ?, ?, ?, ?, ?, ?, ?)
+                verdict, expected_salary, salary_fit, hk_work_auth, hands_on_fit,
+                cv_sanity, notice_period, cv_json, model_used, created_at, updated_at, updated_by
+            ) VALUES(?, ?, ?, 'screened', ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
-            (int(job_id), name, source, cv_score, cv_score, verdict, payload, model_used, now, now, user),
+            (
+                int(job_id), name, source, cv_score, cv_score,
+                verdict, expected, salary_fit, hk_auth, hands_on,
+                cv_sanity, notice, payload, model_used, now, now, user,
+            ),
         )
         new_id = int(cur.lastrowid)
         _log(db, int(job_id), new_id, "cv_screen", f"{name} · CV {cv_score} ({verdict})", who=user)
