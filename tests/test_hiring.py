@@ -346,22 +346,28 @@ class TestHiringUIAndRBAC(unittest.TestCase):
         self.assertFalse(at.exception)
         self.assertTrue(any("只限管理員" in str(e.value) for e in at.error))
 
-    def test_admin_renders_empty_state_and_all_tabs(self):
+    def test_admin_renders_empty_state_and_master_detail(self):
         from streamlit.testing.v1 import AppTest
 
         def run_page():
             from app.views.hiring import page_hiring
             page_hiring()
 
-        # Empty state (0 jobs)
+        # 1. Empty state (0 jobs)
         with patch("app.views.hiring.see_pay", return_value=True):
             at_empty = AppTest.from_function(run_page)
             at_empty.run()
         self.assertFalse(at_empty.exception)
         self.assertTrue(len(at_empty.button) >= 5)
 
-        # Populated job: board -> stage1 -> stage2
+        # 2. Job with 0 candidates -> inline upload form renders directly
         job_id = save_job("Accountant", "accountant", "Full set", "Bank rec", "HK$24K")
+        with patch("app.views.hiring.see_pay", return_value=True):
+            at_no_cand = AppTest.from_function(run_page)
+            at_no_cand.run()
+        self.assertFalse(at_no_cand.exception)
+
+        # 3. Populated job -> master-detail split (shortlist + right-hand scorecard + 1-click decision)
         cid = save_cv_result(job_id, _sample_cv_json("Mei Ling", 86), source="meiling.pdf", model_used="gemini-helium")
         save_interview_result(cid, _sample_debrief_json(80), interview_notes="Solid reconciliation", model_used="gemini-helium")
 
@@ -371,13 +377,11 @@ class TestHiringUIAndRBAC(unittest.TestCase):
             self.assertFalse(at.exception)
             self.assertTrue(len(at.dataframe) >= 1)
 
-            at.session_state["hiring-tab-next"] = "stage1"
-            at.run()
+            # Click 1-click decision button "約面試"
+            invite_btn = next(b for b in at.button if b.key == f"hiring-dec-{cid}-invite")
+            invite_btn.click().run()
             self.assertFalse(at.exception)
-
-            at.session_state["hiring-tab-next"] = "stage2"
-            at.run()
-            self.assertFalse(at.exception)
+            self.assertEqual(get_candidate(cid)["status"], "invite")
 
 
 if __name__ == "__main__":
