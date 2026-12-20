@@ -15,6 +15,15 @@ from app.components.update import restart_notice
 def _pages():
     # This folder must not be named pages. Streamlit would then use the file
     # names as the menu and drop these titles when a page is refreshed.
+    from app.access import see_pay
+
+    hr_pages = [
+        st.Page("screens/staff.py", title="員工總表", icon=":material/groups:"),
+    ]
+    if see_pay("admin"):
+        hr_pages.append(st.Page("screens/hiring.py", title="招聘篩選", icon=":material/person_search:"))
+    hr_pages.append(st.Page("screens/settings.py", title="設定", icon=":material/settings:"))
+
     return {
         "日常": [
             st.Page("screens/today.py", title="今日出勤", icon=":material/today:", default=True),
@@ -26,10 +35,7 @@ def _pages():
             st.Page("screens/salary.py", title="薪金表", icon=":material/table:"),
             st.Page("screens/payout.py", title="出糧", icon=":material/payments:"),
         ],
-        "人事與系統": [
-            st.Page("screens/staff.py", title="員工總表", icon=":material/groups:"),
-            st.Page("screens/settings.py", title="設定", icon=":material/settings:"),
-        ],
+        "人事與系統": hr_pages,
     }
 
 

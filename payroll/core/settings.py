@@ -158,6 +158,24 @@ def empf_config():
     return out
 
 
+def ai_config():
+    """Vertex AI settings from company.toml [ai] with environment overrides."""
+    raw = load().get("ai") or {}
+    return {
+        "project": os.environ.get("GRAINHR_GCP_PROJECT", "").strip() or str(raw.get("project") or "").strip(),
+        "location": os.environ.get("GRAINHR_VERTEX_LOCATION", "").strip() or str(raw.get("location") or "global").strip(),
+        "model": os.environ.get("GRAINHR_VERTEX_MODEL", "").strip() or str(raw.get("model") or "gemini-helium").strip(),
+        "fallback_model": (
+            os.environ.get("GRAINHR_VERTEX_FALLBACK_MODEL", "").strip()
+            or str(raw.get("fallback_model") or "gemini-4-hydrogen").strip()
+        ),
+        "credentials_file": (
+            os.environ.get("GOOGLE_APPLICATION_CREDENTIALS", "").strip()
+            or str(raw.get("credentials_file") or "").strip()
+        ),
+    }
+
+
 def match_tokens():
     return [str(token) for token in (load().get("match") or {}).get("second_company") or [] if str(token)]
 
