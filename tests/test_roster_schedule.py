@@ -56,10 +56,16 @@ class TestRosterStoreAndIO(unittest.TestCase):
         self.tmp.cleanup()
 
     def test_shift_hours_and_split_shift(self):
+        from payroll.roster.store import pool_for_staff
+
         self.assertEqual(shift_hours("08:15-17:45"), 9.5)
         self.assertEqual(shift_hours("09:45-13:00", "21:45"), 12.0)
         self.assertEqual(shift_hours("休假"), 0.0)
         self.assertEqual(shift_hours("年假"), 0.0)
+        # Production PT (central kitchen / pastry) must stay in production pool, not retail
+        self.assertEqual(pool_for_staff("K1-Bread", "bg_pt", position="生產助理 Helper", employee_no="SPKPT001"), "production")
+        self.assertEqual(pool_for_staff("Bakery B - Pastry", "md_pt", position="生產助理 Helper", employee_no="B2PT006"), "production")
+        self.assertEqual(pool_for_staff("S1 - Retail", "bg_pt", position="Shop Assistant", employee_no="RPT012"), "retail")
 
     def test_single_source_prevents_double_booking_and_counts_loans(self):
         shops = pool_shops("retail")

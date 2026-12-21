@@ -23,8 +23,8 @@ from payroll.roster.store import (
     is_leave_text,
     load_month_shifts,
     month_weeks,
-    pool_for_group,
     pool_for_shop,
+    pool_for_staff,
     shift_hours,
 )
 from payroll.staff.directory import staff_group
@@ -63,33 +63,47 @@ def resolve_shop_from_token(token, pool):
     return ""
 
 
-def infer_home_shop(department, group_key):
-    """Best-effort default home shop_code for a staff member from department & group."""
+def infer_home_shop(department, group_key, position="", employee_no=""):
+    """Best-effort default home shop_code for a staff member from department, group & employee_no."""
+    from payroll.core.settings import match_tokens
+
     dept = _text(department)
-    pool = pool_for_group(group_key)
+    pool = pool_for_staff(dept, group_key, position=position, employee_no=employee_no)
+    pool_locs = [(lbl, code) for lbl, code in locations() if code and pool_for_shop(code) == pool]
+    if not pool_locs:
+        return "11F" if pool == "office" else ""
     if pool == "office":
-        for _lbl, code in locations():
-            if pool_for_shop(code) == "office":
+        return pool_locs[0][1]
+
+    up = dept.upper()
+    # 1. Second-company / Pastry production match (e.g. second-company PT / FT -> pastry workshop)
+    is_second = (
+        str(group_key or "") in {"md_ft", "md_pt", "md_esl"}
+        or "PASTRY" in up
+        or any(tok and tok.upper() in up for tok in match_tokens())
+    )
+    if pool == "production" and is_second:
+        for lbl, code in pool_locs:
+            combined = f"{lbl} {code}".upper()
+            if "PASTRY" in combined or any(tok and tok.upper() in combined for tok in match_tokens()):
                 return code
-        return "11F"
-    if dept:
-        up = dept.upper()
-        for _lbl, code in locations():
-            if not code or pool_for_shop(code) != pool:
-                continue
+
+    # 2. Direct shop code / prefix match (JD, WC, TW, TKS, HKU, etc.)
+    if up:
+        for _lbl, code in pool_locs:
             prefix = code.split("_")[0].upper()
             tok = short_shop_token(code).upper()
             if prefix in up or (tok and tok in up):
                 return code
-            if "PASTRY" in up and "PASTRY" in code.upper():
+
+    # 3. Central production (SPK / 3F / K1)
+    if pool == "production" and ("SPK" in up or "3F" in up or str(employee_no or "").upper().startswith("SPKPT")):
+        for _lbl, code in pool_locs:
+            c_up = code.upper()
+            if ("3F" in c_up or "K1" in c_up) and "PASTRY" not in c_up:
                 return code
-            if ("SPK" in up or "3F" in up) and ("3F" in code.upper() or "K1" in code.upper()):
-                return code
-    # Fallback to first shop in the pool
-    for _lbl, code in locations():
-        if code and pool_for_shop(code) == pool:
-            return code
-    return ""
+
+    return pool_locs[0][1]
 
 
 def active_staff_roster(staff_df=None):
@@ -110,8 +124,10 @@ def active_staff_roster(staff_df=None):
         name_en = _text(rec.get("name_en"))
         hint = _text(rec.get("roster_hint"))
         grp = staff_group(rec.get("department"), rec.get("employment"), rec.get("position"), rec.get("sheet"), employee_no=emp)
-        pool = pool_for_group(grp)
-        home_shop = infer_home_shop(rec.get("department"), grp)
+        pos = _text(rec.get("position"))
+        dept = _text(rec.get("department"))
+        pool = pool_for_staff(dept, grp, position=pos, employee_no=emp)
+        home_shop = infer_home_shop(dept, grp, position=pos, employee_no=emp)
         is_pt = "兼職" in _text(rec.get("employment")) or grp in {"bg_pt", "md_pt"}
         display = name_zh or name_en or emp
         if is_pt and "(PT)" not in display:

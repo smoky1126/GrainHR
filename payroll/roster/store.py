@@ -153,6 +153,44 @@ def pool_for_group(group_key):
     return "production"
 
 
+def pool_for_staff(department, group_key, position="", employee_no=""):
+    """Classify a staff member into 'retail', 'production', or 'office'.
+
+    Department/position wins over broad PT groups so production part-timers
+    (e.g. central kitchen / pastry PT) land in 'production', never 'retail'.
+    """
+    from payroll.core.settings import match_tokens
+
+    dept = str(department or "").strip()
+    dept_low = dept.lower()
+    pos_low = str(position or "").strip().lower()
+    grp = str(group_key or "").strip().lower()
+    emp_up = str(employee_no or "").strip().upper()
+
+    if "office" in dept_low or "administration" in dept_low or "11f" in dept_low or grp == "admin":
+        return "office"
+    if "retail" in dept_low or "shop" in dept_low:
+        return "retail"
+    if (
+        "bread" in dept_low
+        or "pastry" in dept_low
+        or "kitchen" in dept_low
+        or "production" in dept_low
+        or "spk" in dept_low
+        or "3f" in dept_low
+        or any(tok and tok.lower() in dept_low for tok in match_tokens())
+        or "baker" in pos_low
+        or "生產" in pos_low
+        or "麵包" in pos_low
+        or "西餅" in pos_low
+        or "甜點" in pos_low
+    ):
+        return "production"
+    if grp == "bg_pt":
+        return "retail" if emp_up.startswith("RPT") else "production"
+    return pool_for_group(grp)
+
+
 def pool_shops(pool):
     """Configured [(code, label)] locations belonging to the given pool."""
     out = []
