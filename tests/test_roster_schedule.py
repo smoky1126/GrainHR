@@ -189,6 +189,20 @@ class TestRosterStoreAndIO(unittest.TestCase):
         self.assertIn("支援", wa)
         self.assertIn("半日轉來", wa)
 
+        # Staff-friendly JPEG poster renders cleanly (valid JPEG magic bytes)
+        from payroll.roster.image import render_roster_week_jpeg
+        from payroll.roster.io import full_week_dates
+
+        full_wk = full_week_dates(date(2026, 11, 30))
+        jpg = render_roster_week_jpeg(
+            [{"employee_no": "R001", "display_name": "陳大文", "home_shop": s1, "is_pt": False}],
+            full_wk,
+            shifts,
+            focus_shop=s1,
+        )
+        self.assertTrue(jpg.startswith(b"\xff\xd8\xff"))
+        self.assertGreater(len(jpg), 10_000)
+
 
 class TestRosterUIAndRBAC(unittest.TestCase):
     def setUp(self):

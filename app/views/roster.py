@@ -18,6 +18,7 @@ from app.components.cards import page_header
 from app.views.roster_board import render_headcount_strip_html, short_shop_name
 from payroll.core.config import parse_month
 from payroll.core.settings import shop_label
+from payroll.roster.image import render_roster_week_jpeg
 from payroll.roster.io import (
     active_staff_roster,
     build_shop_workbook_bytes,
@@ -403,8 +404,20 @@ def page_roster():
     month_shifts = load_month_shifts(primary_info["year"], primary_info["month"], pool=pool)
     month_stats = summarize_month_by_employee(month_shifts)
 
-    # Row 3: 3 simple one-click action buttons
-    b1, b2, b3 = st.columns([1.25, 1.4, 1.25])
+    # Build people list for this view first so JPEG export & inline chart share the exact same rows
+    if focus_shop:
+        loaned_in = {
+            r["employee_no"]
+            for r in week_shifts
+            if r["shop_code"] == focus_shop or r["split_shop"] == focus_shop
+        }
+        shown_people = [p for p in pool_people if p["home_shop"] == focus_shop or p["employee_no"] in loaned_in]
+        shown_people.sort(key=lambda p: (0 if p["home_shop"] == focus_shop else 1, p["is_pt"], p["employee_no"]))
+    else:
+        shown_people = pool_people
+
+    # Row 3: Mom's 4 simple one-click action buttons (Copy last week, Add visiting, Download JPEG, Preview/WhatsApp)
+    b1, b2, b3, b4 = st.columns([1.2, 1.35, 1.25, 1.0])
     if b1.button("📋 照抄上星期更表", type="primary", width="stretch", key=f"mom-copy-prev-{pool}-{monday.isoformat()}"):
         prev_mon = monday - timedelta(days=7)
         copied = copy_week(prev_mon, monday, pool=pool, month_filter=None, overwrite=False)
@@ -417,36 +430,49 @@ def page_roster():
     if b2.button("➕ 調他店同事／自訂時間", width="stretch", key=f"mom-special-{pool}-{focus_shop or 'all'}"):
         _special_shift_dialog(pool, week_dates, pool_people, pool_shop_list, focus_shop)
 
+    jpeg_title = f"{shop_label(focus_shop) or focus_shop} · 每週更表" if focus_shop else f"{pool_labels[pool].split(' ')[-1]} · 每週更表總覽"
+    jpeg_fname = f"{(shop_label(focus_shop) or focus_shop) if focus_shop else pool}_更表_{week_dates[0].month}月{week_dates[0].day}日-{week_dates[-1].month}月{week_dates[-1].day}日.jpg"
+
+    def _make_jpeg():
+        return render_roster_week_jpeg(
+            shown_people,
+            week_dates,
+            week_shifts,
+            focus_shop=focus_shop,
+            title_override=jpeg_title,
+        )
+
+    b3.download_button(
+        "🖼️ 下載更表圖片 (JPEG)",
+        data=_make_jpeg,
+        file_name=jpeg_fname,
+        mime="image/jpeg",
+        width="stretch",
+        on_click="ignore",
+        key=f"mom-dl-jpg-{pool}-{focus_shop or 'all'}-{monday.isoformat()}",
+    )
+
     wa_toggle_key = f"mom-wa-open-{pool}"
-    if b3.button("📱 複製 WhatsApp 更表", width="stretch", key=f"mom-wa-btn-{pool}"):
+    if b4.button("👁️ 預覽／文字版", width="stretch", key=f"mom-wa-btn-{pool}"):
         st.session_state[wa_toggle_key] = not st.session_state.get(wa_toggle_key, False)
         st.rerun()
 
     if st.session_state.get(wa_toggle_key, False):
         with st.container(border=True):
+            st.caption("👇 這是發給同事看的高清 JPEG 圖片預覽（手機上可直接長按圖片儲存或轉發 WhatsApp）：")
+            st.image(_make_jpeg(), width="stretch", alt=jpeg_title)
             wa_shop = focus_shop or st.selectbox(
-                "選擇分店",
+                "或複製文字版給 WhatsApp（選擇分店）",
                 shop_codes,
                 format_func=lambda c: shop_labels.get(c, c),
                 key=f"mom-wa-shop-{pool}",
             )
-            st.caption("點右上角複製圖示即可貼去分店 WhatsApp 群組：")
             st.code(format_whatsapp_shop_week(wa_shop, week_dates, week_shifts), language="text")
 
     # Live 7-day headcount strip directly above the editable chart!
     st.html(render_headcount_strip_html(week_dates, week_shifts, focus_shop=focus_shop))
 
-    # Build rows for direct inline st.data_editor
-    if focus_shop:
-        loaned_in = {
-            r["employee_no"]
-            for r in week_shifts
-            if r["shop_code"] == focus_shop or r["split_shop"] == focus_shop
-        }
-        shown_people = [p for p in pool_people if p["home_shop"] == focus_shop or p["employee_no"] in loaned_in]
-        shown_people.sort(key=lambda p: (0 if p["home_shop"] == focus_shop else 1, p["is_pt"], p["employee_no"]))
-    else:
-        shown_people = pool_people
+    # Render direct inline st.data_editor
 
     if not shown_people:
         st.info("此分店目前沒有在職同事。可點上方「➕ 調他店同事」加入支援同事。")
@@ -555,6 +581,34 @@ def page_roster():
                     mime="application/zip",
                     width="stretch",
                     key=f"mom-dl-zip-{pool}",
+                )
+
+                def _make_all_jpegs_zip():
+                    jbuf = BytesIO()
+                    with zipfile.ZipFile(jbuf, "w", zipfile.ZIP_DEFLATED) as zf:
+                        for code in shop_codes:
+                            loaned = {
+                                r["employee_no"]
+                                for r in week_shifts
+                                if r["shop_code"] == code or r["split_shop"] == code
+                            }
+                            shop_ppl = [p for p in pool_people if p["home_shop"] == code or p["employee_no"] in loaned]
+                            shop_ppl.sort(key=lambda p: (0 if p["home_shop"] == code else 1, p["is_pt"], p["employee_no"]))
+                            jpg = render_roster_week_jpeg(shop_ppl, week_dates, week_shifts, focus_shop=code)
+                            zf.writestr(
+                                f"{shop_label(code) or code}_更表_{week_dates[0].month}月{week_dates[0].day}日.jpg",
+                                jpg,
+                            )
+                    return jbuf.getvalue()
+
+                st.download_button(
+                    f"🖼️ 打包下載全部 {len(shop_codes)} 店更表圖片（JPEG ZIP）",
+                    data=_make_all_jpegs_zip,
+                    file_name=f"roster_images_{pool}_{week_dates[0].isoformat()}.zip",
+                    mime="application/zip",
+                    width="stretch",
+                    on_click="ignore",
+                    key=f"mom-dl-jpg-zip-{pool}-{monday.isoformat()}",
                 )
 
             with m2:
