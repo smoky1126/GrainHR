@@ -20,6 +20,7 @@ from app.views.hiring_cards import (
 from payroll.core.settings import ai_config
 from payroll.hiring.jobs import (
     clear_finished_jobs,
+    get_job_status,
     has_running_jobs,
     list_jobs_for_opening,
     submit_cv_job,
@@ -87,7 +88,8 @@ def _job_dialog(existing=None, preset_role=None):
     sal_default = (existing or {}).get("salary_range", "")
     cap_default = int((existing or {}).get("salary_max") or 0)
 
-    with st.form("hiring-job-form"):
+    form_id = f"hiring-job-form-{existing['id']}" if existing else f"hiring-job-form-new-{role_key}"
+    with st.form(form_id):
         c1, c2, c3 = st.columns([2, 1, 1])
         title = c1.text_input("職位名稱", value=title_default, placeholder="例如：HR & Admin Officer / Graphic Designer")
         salary_max = c2.number_input("💰 月薪上限 HK$（0＝不限）", min_value=0, max_value=500000, step=1000, value=cap_default)
@@ -156,9 +158,6 @@ def _render_job_tracker(job_id):
         prev_running = st.session_state.get(f"hiring-was-running-{job_id}", False)
         st.session_state[f"hiring-was-running-{job_id}"] = bool(still_running)
         if prev_running and not still_running:
-            cv_ids = [t["candidate_id"] for t in done_tasks if t["kind"] == "cv" and t.get("candidate_id")]
-            if cv_ids:
-                st.session_state[f"hiring-last-screened-{job_id}"] = cv_ids[:5]
             st.rerun(scope="app")
 
         with st.container(border=True):
@@ -203,17 +202,19 @@ def _render_screen_tab(job, model_label):
             f"上傳 JobsDB 履歷 PDF / DOCX / 截圖（1 份或一次最多 20 份），或貼上文字／YouTube 影片——AI 自動分析勝任度、獨立落手能力、HKID 資格、紅綠燈並生成 5 條專屬面試追問{cap_hint}。"
         )
 
-        with st.form(f"hiring-screen-form-{job['id']}", clear_on_submit=True):
+        gen_key = f"hiring-screen-gen-{job['id']}"
+        gen = int(st.session_state.get(gen_key, 0))
+        with st.form(f"hiring-screen-form-{job['id']}-{gen}", clear_on_submit=False):
             files = st.file_uploader(
-                "📎 上傳履歷／作品集檔案（PDF / DOCX / JPG / PNG / WEBP / MP4，支援一次拖曳最多 20 份）",
-                type=["pdf", "docx", "jpg", "jpeg", "png", "webp", "mp4", "mov"],
+                "📎 上傳履歷／作品集檔案（PDF / DOCX / TXT / JPG / PNG / WEBP / MP4，支援一次拖曳最多 20 份）",
+                type=["pdf", "docx", "txt", "jpg", "jpeg", "png", "webp", "mp4", "mov"],
                 accept_multiple_files=True,
-                key=f"hiring-screen-files-{job['id']}",
+                key=f"hiring-screen-files-{job['id']}-{gen}",
             )
             merge_one = st.checkbox(
                 "📎 上方全部檔案屬於「同一位」候選人（例如：履歷 ＋ 作品集，最多 3 份）",
                 value=False,
-                key=f"hiring-screen-merge-{job['id']}",
+                key=f"hiring-screen-merge-{job['id']}-{gen}",
             )
             c1, c2 = st.columns(2)
             cand_name = c1.text_input("👤 候選人稱呼（選填，留空由 AI 自動從履歷擷取）", placeholder="例如：Chan Mei Ling")
@@ -246,7 +247,7 @@ def _render_screen_tab(job, model_label):
                 else:
                     payload = [(f.name, f.type or "", f.getvalue()) for f in file_list]
                     try:
-                        submit_cv_job(
+                        tid = submit_cv_job(
                             job["id"],
                             candidate_name=cand_name,
                             resume_text=resume_text,
@@ -254,29 +255,40 @@ def _render_screen_tab(job, model_label):
                             youtube_url=yt_url,
                             files=payload,
                         )
+                        st.session_state[f"hiring-recent-tasks-{job['id']}"] = [tid]
+                        st.session_state[gen_key] = gen + 1
                         st.toast("已開始 AI 深度審查，完成後結果會直接顯示在下方！")
                         st.rerun()
                     except Exception as exc:
                         st.error(str(exc))
             else:
-                started = 0
+                submitted_ids = []
                 for up in file_list:
                     try:
-                        submit_cv_job(
+                        tid = submit_cv_job(
                             job["id"],
                             notes=notes,
                             files=[(up.name, up.type or "", up.getvalue())],
                             source=up.name,
                         )
-                        started += 1
+                        submitted_ids.append(tid)
                     except Exception as exc:
                         st.error(f"{up.name}：{exc}")
-                if started:
-                    st.toast(f"已提交 {started} 份履歷背景並行分析，完成後將顯示於下方與「⭐ 候選名單」。")
+                if submitted_ids:
+                    st.session_state[f"hiring-recent-tasks-{job['id']}"] = submitted_ids[:8]
+                    st.session_state[gen_key] = gen + 1
+                    st.toast(f"已提交 {len(submitted_ids)} 份履歷背景並行分析，完成後將顯示於下方與「⭐ 候選名單」。")
                     st.rerun()
 
-    # Show most recently screened candidate card(s) right below the form (just like Little Sun!)
-    recent_ids = st.session_state.get(f"hiring-last-screened-{job['id']}") or []
+    # Show most recently screened candidate card(s) right below the form (even if job finished in <1s!)
+    recent_tids = st.session_state.get(f"hiring-recent-tasks-{job['id']}") or []
+    recent_ids = []
+    for tid in recent_tids:
+        info = get_job_status(tid)
+        if info and info.get("status") == "done" and info.get("candidate_id"):
+            cid = info["candidate_id"]
+            if cid not in recent_ids:
+                recent_ids.append(cid)
     recent_cands = [get_candidate(cid) for cid in recent_ids]
     recent_cands = [c for c in recent_cands if c and c["job_id"] == job["id"] and c.get("cv_data")]
     if recent_cands:

@@ -120,10 +120,16 @@ def submit_cv_job(
             for filename, mime_type, raw_bytes in file_list[:3]:
                 attachment_names.append(filename)
                 ext = Path(str(filename or "")).suffix.lower()
+                if ext == ".txt" or str(mime_type or "").lower().startswith("text/plain"):
+                    text_body = raw_bytes.decode("utf-8", errors="replace").strip()
+                    if text_body:
+                        docx_chunks.append(f"[TXT: {filename}]\n{text_body}")
+                    continue
                 if ext == ".docx" or "wordprocessingml" in str(mime_type or "").lower():
                     extracted = extract_docx_text(raw_bytes)
-                    if extracted:
-                        docx_chunks.append(f"[DOCX: {filename}]\n{extracted}")
+                    if not extracted:
+                        raise ValueError(f"檔案 {filename} 沒有可讀取的文字（可能全為圖片），請轉存為 PDF 或截圖後再上傳。")
+                    docx_chunks.append(f"[DOCX: {filename}]\n{extracted}")
                     continue
                 mime = normalize_mime(mime_type, filename)
                 if mime.startswith("video/"):

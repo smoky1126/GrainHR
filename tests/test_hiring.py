@@ -214,10 +214,40 @@ class TestVertexAndRubrics(unittest.TestCase):
         self.assertIn("NO (structured notes & checklist only", iv_prompt)
 
     def test_docx_extraction_and_inline_part(self):
+        from PIL import Image
+
         raw = _make_docx_bytes("Experienced Graphic Designer — Packaging & Print")
         self.assertIn("Graphic Designer", extract_docx_text(raw))
         part = prepare_inline_part(b"%PDF-1.4 sample", "resume.pdf", "application/pdf")
         self.assertEqual(part["inlineData"]["mimeType"], "application/pdf")
+
+        # Oversized phone photo (2400x1800 PNG) is auto-compressed to <=1400px JPEG
+        img_buf = BytesIO()
+        Image.new("RGB", (2400, 1800), color=(210, 180, 140)).save(img_buf, format="PNG")
+        img_part = prepare_inline_part(img_buf.getvalue(), "phone_cv.png", "image/png")
+        self.assertEqual(img_part["inlineData"]["mimeType"], "image/jpeg")
+
+        # Empty-text DOCX raises clear error instead of sending blank prompt
+        empty_docx = _make_docx_bytes("")
+        self.assertEqual(extract_docx_text(empty_docx), "")
+
+        # 403 also falls back to fallback_model (matching Little Sun)
+        calls = []
+
+        def fake_403(url, _token, _body):
+            calls.append(url)
+            if "gemini-helium" in url:
+                return 403, {"error": "forbidden"}
+            return 200, {"candidates": [{"content": {"parts": [{"text": '{"ok": true}'}]}}]}
+
+        res = call_vertex_ai(
+            system_instruction="sys",
+            user_prompt="hi",
+            cfg={"project": "demo", "location": "global", "model": "gemini-helium", "fallback_model": "gemini-4-hydrogen"},
+            transport=fake_403,
+        )
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(res["model"], "gemini-4-hydrogen")
 
 
 class TestHiringStoreAndJobs(unittest.TestCase):

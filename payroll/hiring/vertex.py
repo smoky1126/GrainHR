@@ -335,7 +335,7 @@ def call_vertex_ai(
         status != 200
         and fallback_model
         and fallback_model != active_model
-        and status in {404, 429, 500, 502, 503, 504}
+        and status in {403, 404, 429, 500, 502, 503, 504}
     ):
         active_model = fallback_model
         status, payload = post_fn(vertex_endpoint(project, location, active_model), token, body)
