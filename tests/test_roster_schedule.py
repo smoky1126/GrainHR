@@ -1,0 +1,219 @@
+"""Tests for the Roster Scheduling module (cross-shop retail/production, Excel round-trip, and UI)."""
+
+from datetime import date
+import os
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+import pandas as pd
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from payroll.core.config import SKIPROWS, parse_month
+from payroll.core.excel_io import read_excel
+from payroll.roster.io import (
+    format_cell_for_shop,
+    format_whatsapp_shop_week,
+    import_month_from_inbox,
+    parse_shift_cell,
+    publish_to_roster_inbox,
+    short_shop_token,
+)
+from payroll.roster.store import (
+    bulk_upsert_shifts,
+    copy_week,
+    load_month_shifts,
+    month_weeks,
+    pool_shops,
+    shift_hours,
+    summarize_month_by_employee,
+    upsert_shift,
+)
+
+
+class TestRosterStoreAndIO(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self._old_db = os.environ.get("GRAINHR_ROSTER_DB")
+        self._old_home = os.environ.get("PAYROLL_HOME")
+        os.environ["GRAINHR_ROSTER_DB"] = str(Path(self.tmp.name) / "roster.db")
+        os.environ["PAYROLL_HOME"] = str(Path(self.tmp.name) / "payroll_home")
+
+    def tearDown(self):
+        if self._old_db is None:
+            os.environ.pop("GRAINHR_ROSTER_DB", None)
+        else:
+            os.environ["GRAINHR_ROSTER_DB"] = self._old_db
+        if self._old_home is None:
+            os.environ.pop("PAYROLL_HOME", None)
+        else:
+            os.environ["PAYROLL_HOME"] = self._old_home
+        self.tmp.cleanup()
+
+    def test_shift_hours_and_split_shift(self):
+        self.assertEqual(shift_hours("08:15-17:45"), 9.5)
+        self.assertEqual(shift_hours("09:45-13:00", "21:45"), 12.0)
+        self.assertEqual(shift_hours("休假"), 0.0)
+        self.assertEqual(shift_hours("年假"), 0.0)
+
+    def test_single_source_prevents_double_booking_and_counts_loans(self):
+        shops = pool_shops("retail")
+        self.assertTrue(len(shops) >= 2)
+        s1, s2 = shops[0][0], shops[1][0]
+
+        # Schedule R001 at s1 on Dec 1, then reassign to s2 -> replaces cleanly (no double booking)
+        upsert_shift("R001", "2026-12-01", roster_name="陳大文", pool="retail", home_shop=s1, shop_code=s1, shift_text="08:15-17:45")
+        upsert_shift("R001", "2026-12-01", roster_name="陳大文", pool="retail", home_shop=s1, shop_code=s2, shift_text="08:45-18:15")
+        # Mid-day split shift on Dec 2: s1 -> s2
+        upsert_shift("R001", "2026-12-02", roster_name="陳大文", pool="retail", home_shop=s1, shop_code=s1, shift_text="09:45-13:00", split_shop=s2, split_end="21:45")
+        upsert_shift("R001", "2026-12-03", roster_name="陳大文", pool="retail", home_shop=s1, shop_code=s1, shift_text="休假")
+
+        shifts = load_month_shifts(2026, 12, pool="retail")
+        self.assertEqual(len(shifts), 3)
+        stats = summarize_month_by_employee(shifts)["R001"]
+        self.assertEqual(stats["work_days"], 2)
+        self.assertEqual(stats["rest_days"], 1)
+        self.assertEqual(stats["loan_days"], 2)
+        self.assertEqual(stats["hours"], 21.5)
+
+        # Copy week 1 -> week 2 (does not overwrite existing)
+        copied = copy_week(date(2026, 11, 30), date(2026, 12, 7), pool="retail", month_filter=(2026, 12))
+        self.assertEqual(copied, 3)
+        self.assertEqual(len(load_month_shifts(2026, 12, pool="retail")), 6)
+
+    def test_cross_shop_export_matches_attendance_parser_and_round_trips(self):
+        shops = pool_shops("retail")
+        s1, s2 = shops[0][0], shops[1][0]
+        tok2 = short_shop_token(s2)
+        info = parse_month("2026-12")
+
+        bulk_upsert_shifts([
+            {
+                "employee_no": "R001", "work_date": "2026-12-01", "roster_name": "陳大文",
+                "pool": "retail", "home_shop": s1, "shop_code": s2, "shift_text": "08:45-18:15",
+            },
+            {
+                "employee_no": "R001", "work_date": "2026-12-02", "roster_name": "陳大文",
+                "pool": "retail", "home_shop": s1, "shop_code": s1, "shift_text": "09:45-13:00",
+                "split_shop": s2, "split_end": "21:45",
+            },
+            {
+                "employee_no": "R001", "work_date": "2026-12-03", "roster_name": "陳大文",
+                "pool": "retail", "home_shop": s1, "shop_code": s1, "shift_text": "休假",
+            },
+        ])
+        shifts = load_month_shifts(2026, 12, pool="retail")
+
+        # Verify home shop cell formatting for full-day loan and split shift
+        c_loan_home, _ = format_cell_for_shop(shifts[0], s1)
+        c_loan_dest, _ = format_cell_for_shop(shifts[0], s2)
+        c_split_home, hrs = format_cell_for_shop(shifts[1], s1)
+        self.assertEqual(c_loan_home, tok2)
+        self.assertEqual(c_loan_dest, "08:45-18:15")
+        self.assertEqual(c_split_home, f"09:45-13:00/{tok2}-21:45")
+        self.assertEqual(hrs, 12.0)
+
+        # Verify exported workbook matches attendance.py skiprows=SKIPROWS layout
+        inbox = Path(self.tmp.name) / "roster_inbox"
+        written = publish_to_roster_inbox(info, [s1, s2], dest_root=inbox)
+        self.assertEqual(len(written), 2)
+        df = read_excel(written[0], info["sheet"], skiprows=SKIPROWS)
+        self.assertTrue(bool(str(df.iloc[0, 0]).strip()))
+
+        # Parse split shift back cleanly
+        stxt, scode, ssplit, send = parse_shift_cell(f"09:45-13:00/{tok2}-21:45", s1, "retail")
+        self.assertEqual((stxt, scode, ssplit, send), ("09:45-13:00", s1, s2, "21:45"))
+
+        # Round-trip import from published inbox into fresh DB
+        os.environ["GRAINHR_ROSTER_DB"] = str(Path(self.tmp.name) / "roster_reimport.db")
+        fake_staff = pd.DataFrame([
+            {
+                "employee_no": "R001", "name_zh": "陳大文", "name_en": "CHAN TAI MAN",
+                "status": "在職", "department": s1, "employment": "全職", "position": "店員",
+                "sheet": "BG & MD", "roster_hint": "",
+            }
+        ])
+        res = import_month_from_inbox(info, source_roots=[inbox], staff_df=fake_staff, pool="retail")
+        self.assertEqual(res["shifts_imported"], 3)
+        reimported = {r["work_date"]: r for r in load_month_shifts(2026, 12, pool="retail")}
+        self.assertEqual(reimported["2026-12-01"]["shop_code"], s2)
+        self.assertEqual(reimported["2026-12-02"]["split_shop"], s2)
+        self.assertEqual(reimported["2026-12-02"]["split_end"], "21:45")
+        self.assertEqual(reimported["2026-12-03"]["shift_text"], "休假")
+
+        # WhatsApp formatter includes visiting & mid-day split staff
+        wk0 = month_weeks(2026, 12)[0]
+        wa = format_whatsapp_shop_week(s2, wk0, shifts)
+        self.assertIn("陳大文", wa)
+        self.assertIn("支援", wa)
+        self.assertIn("半日轉來", wa)
+
+
+class TestRosterUIAndRBAC(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self._old_db = os.environ.get("GRAINHR_ROSTER_DB")
+        os.environ["GRAINHR_ROSTER_DB"] = str(Path(self.tmp.name) / "ui_roster.db")
+
+    def tearDown(self):
+        if self._old_db is None:
+            os.environ.pop("GRAINHR_ROSTER_DB", None)
+        else:
+            os.environ["GRAINHR_ROSTER_DB"] = self._old_db
+        self.tmp.cleanup()
+
+    def test_none_role_blocked(self):
+        from streamlit.testing.v1 import AppTest
+
+        def run_page():
+            from app.views.roster import page_roster
+            page_roster()
+
+        with patch("app.views.roster.current_role", return_value="none"):
+            at = AppTest.from_function(run_page)
+            at.run()
+        self.assertFalse(at.exception)
+        self.assertTrue(any("沒有權限" in str(e.value) for e in at.error))
+
+    def test_hr_and_admin_render_all_views(self):
+        from streamlit.testing.v1 import AppTest
+
+        info = parse_month("2026-12")
+        shops = pool_shops("retail")
+        s1, s2 = shops[0][0], shops[1][0]
+        fake_staff = pd.DataFrame([
+            {
+                "employee_no": "R001", "name_zh": "陳大文", "name_en": "CHAN TAI MAN",
+                "status": "在職", "department": s1, "employment": "全職", "position": "店員",
+                "sheet": "BG & MD", "roster_hint": "",
+            }
+        ])
+        upsert_shift("R001", "2026-12-01", roster_name="陳大文", pool="retail", home_shop=s1, shop_code=s2, shift_text="08:45-18:15")
+
+        def run_page():
+            from app.views.roster import page_roster
+            page_roster()
+
+        with patch("app.views.roster.current_role", return_value="hr"), \
+             patch("app.context._context", return_value=(info, False, None, fake_staff, None)), \
+             patch("app.context._month_label", return_value="2026年12月"):
+            at = AppTest.from_function(run_page)
+            at.run()
+            self.assertFalse(at.exception)
+
+            at.session_state["roster-view"] = "shop"
+            at.run()
+            self.assertFalse(at.exception)
+
+            at.session_state["roster-view"] = "publish"
+            at.run()
+            self.assertFalse(at.exception)
+
+
+if __name__ == "__main__":
+    unittest.main()

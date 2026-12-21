@@ -1,0 +1,496 @@
+"""Bridge between GrainHR Roster Scheduler (roster.db), Google Sheets roster_inbox, and payroll Excel format.
+
+Exported shop workbooks match the exact weekly-block layout expected by
+payroll/attendance/attendance.py (datapro) and payroll/attendance/days.py.
+"""
+
+import calendar
+from datetime import date, datetime
+from io import BytesIO
+from pathlib import Path
+import re
+
+from openpyxl import Workbook, load_workbook
+from openpyxl.styles import Alignment, Font, PatternFill
+from openpyxl.utils import get_column_letter
+
+from payroll.attendance.rosters import locate_roster, roster_copy_dirs
+from payroll.core.config import roster_sources
+from payroll.core.names import match_roster_name
+from payroll.core.settings import code_for_shop, locations, name_aliases, shop_label
+from payroll.roster.store import (
+    bulk_upsert_shifts,
+    is_leave_text,
+    load_month_shifts,
+    month_weeks,
+    pool_for_group,
+    pool_for_shop,
+    shift_hours,
+)
+from payroll.staff.directory import staff_group
+from payroll.staff.staff import _text, load_staff
+
+_SHIFT_RE = re.compile(r"(\d{1,2}:\d{2}\s*-\s*\d{1,2}:\d{2})")
+_SPLIT_RE = re.compile(
+    r"(\d{1,2}:\d{2}\s*-\s*\d{1,2}:\d{2})\s*/\s*([A-Za-z0-9_]+)\s*-?\s*(\d{1,2}:\d{2})?",
+    re.I,
+)
+_WEEKDAYS_EN = ("Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday")
+_WEEKDAYS_ZH = ("一", "二", "三", "四", "五", "六", "日")
+
+
+def short_shop_token(shop_code):
+    """Short cross-shop token (e.g. JD_Retail -> JD, TW_Bread -> TW, 3F_Bread -> SPK)."""
+    code = str(shop_code or "").strip()
+    if not code:
+        return ""
+    mapped = code_for_shop(code)
+    if mapped:
+        return mapped
+    return code.split("_")[0]
+
+
+def resolve_shop_from_token(token, pool):
+    """Resolve a short shop token like 'TW', 'WC', 'JD', 'TKS', 'HKU' back to a shop_code in the same pool."""
+    want = str(token or "").strip().upper()
+    if not want:
+        return ""
+    for _label, code in locations():
+        if not code or pool_for_shop(code) != pool:
+            continue
+        if code.upper() == want or short_shop_token(code).upper() == want or code.split("_")[0].upper() == want:
+            return code
+    return ""
+
+
+def infer_home_shop(department, group_key):
+    """Best-effort default home shop_code for a staff member from department & group."""
+    dept = _text(department)
+    pool = pool_for_group(group_key)
+    if pool == "office":
+        for _lbl, code in locations():
+            if pool_for_shop(code) == "office":
+                return code
+        return "11F"
+    if dept:
+        up = dept.upper()
+        for _lbl, code in locations():
+            if not code or pool_for_shop(code) != pool:
+                continue
+            prefix = code.split("_")[0].upper()
+            tok = short_shop_token(code).upper()
+            if prefix in up or (tok and tok in up):
+                return code
+            if "PASTRY" in up and "PASTRY" in code.upper():
+                return code
+            if ("SPK" in up or "3F" in up) and ("3F" in code.upper() or "K1" in code.upper()):
+                return code
+    # Fallback to first shop in the pool
+    for _lbl, code in locations():
+        if code and pool_for_shop(code) == pool:
+            return code
+    return ""
+
+
+def active_staff_roster(staff_df=None):
+    """Return active staff list enriched with roster_name, pool, and home_shop."""
+    if staff_df is None:
+        staff_df = load_staff()
+    people = []
+    seen = set()
+    for _, rec in staff_df.iterrows():
+        emp = _text(rec.get("employee_no"))
+        if not emp or emp in seen:
+            continue
+        status = _text(rec.get("status"))
+        if status and status not in {"在職", ""}:
+            continue
+        seen.add(emp)
+        name_zh = _text(rec.get("name_zh"))
+        name_en = _text(rec.get("name_en"))
+        hint = _text(rec.get("roster_hint"))
+        grp = staff_group(rec.get("department"), rec.get("employment"), rec.get("position"), rec.get("sheet"), employee_no=emp)
+        pool = pool_for_group(grp)
+        home_shop = infer_home_shop(rec.get("department"), grp)
+        is_pt = "兼職" in _text(rec.get("employment")) or grp in {"bg_pt", "md_pt"}
+        display = name_zh or name_en or emp
+        if is_pt and "(PT)" not in display:
+            roster_name = f"{display} (PT)" if name_zh else display
+        else:
+            roster_name = display
+        people.append(
+            {
+                "employee_no": emp,
+                "name_zh": name_zh,
+                "name_en": name_en,
+                "roster_hint": hint,
+                "roster_name": roster_name,
+                "display_name": f"{name_zh} ({hint})" if (name_zh and hint and hint not in name_zh) else display,
+                "group": grp,
+                "pool": pool,
+                "home_shop": home_shop,
+                "is_pt": is_pt,
+                "department": _text(rec.get("department")),
+                "position": _text(rec.get("position")),
+            }
+        )
+    people.sort(key=lambda p: (p["pool"], p["home_shop"], p["is_pt"], p["employee_no"]))
+    return people
+
+
+def parse_shift_cell(raw_text, current_shop, pool):
+    """Parse one cell from a shop Excel roster into (shift_text, shop_code, split_shop, split_end)."""
+    text = str(raw_text or "").strip()
+    if not text or text.lower() in {"nan", "none", "0"}:
+        return "", "", "", ""
+    if is_leave_text(text):
+        return text, current_shop, "", ""
+    # Mid-day split shift e.g. '09:45-13:00/TW-21:45' or '08:45-15:15/wc -20:45'
+    sp = _SPLIT_RE.search(text)
+    if sp:
+        base_shift = re.sub(r"\s+", "", sp.group(1))
+        other_shop = resolve_shop_from_token(sp.group(2), pool)
+        split_end = (sp.group(3) or "").strip()
+        if other_shop and other_shop != current_shop:
+            return base_shift, current_shop, other_shop, split_end
+        return base_shift, current_shop, "", ""
+    # Normal shift e.g. '08:15-17:45'
+    sm = _SHIFT_RE.search(text)
+    if sm:
+        return re.sub(r"\s+", "", sm.group(1)), current_shop, "", ""
+    # Pure shop marker like 'TW' or 'WC' (means working at another shop -> skip here so the destination shop's actual shift wins)
+    if resolve_shop_from_token(text, pool):
+        return "", "", "", ""
+    return "", "", "", ""
+
+
+def _match_person(raw_name, people, aliases):
+    raw = str(raw_name or "").strip()
+    if not raw:
+        return None
+    if raw in aliases:
+        target = aliases[raw]
+        for p in people:
+            if p["employee_no"] == target or p["name_zh"] == target:
+                return p
+    # Direct exact match on name_zh, roster_name, name_en, or hint
+    low = raw.lower()
+    for p in people:
+        candidates = {
+            p["name_zh"].lower(),
+            p["roster_name"].lower(),
+            p["name_en"].lower(),
+            p["roster_hint"].lower(),
+        }
+        candidates.discard("")
+        if low in candidates:
+            return p
+        if p["name_zh"] and p["name_zh"] in raw:
+            return p
+    # Fallback fuzzy match via payroll.core.names
+    all_names = [p["name_zh"] or p["name_en"] for p in people]
+    matched = match_roster_name(raw, "", "", all_names)
+    if matched:
+        for p in people:
+            if (p["name_zh"] or p["name_en"]) == matched:
+                return p
+    return None
+
+
+def import_month_from_inbox(info, *, source_roots=None, staff_df=None, pool=None):
+    """Import existing Google Sheets rosters from roster_inbox into roster.db."""
+    roots = [Path(r) for r in source_roots] if source_roots else roster_copy_dirs()
+    people = active_staff_roster(staff_df)
+    aliases = name_aliases()
+    year, month, token, sheet_name = info["year"], info["month"], info["month_token"], info["sheet"]
+
+    imported_entries = {}
+    unmatched_names = set()
+    shops_read = 0
+
+    for _folder, pattern, shop_code in roster_sources():
+        shop_pool = pool_for_shop(shop_code)
+        if pool and shop_pool != pool:
+            continue
+        file_name = pattern.format(year=year, mon=token)
+        chosen = locate_roster(shop_code, file_name, roots)
+        if chosen is None or not chosen.exists():
+            continue
+        try:
+            wb = load_workbook(chosen, read_only=True, data_only=True)
+        except Exception:
+            continue
+        try:
+            target_sheet = next((s for s in wb.sheetnames if s.strip() == sheet_name), None)
+            if target_sheet is None:
+                continue
+            shops_read += 1
+            ws = wb[target_sheet]
+            col_dates = {}
+            for row in ws.iter_rows(values_only=True):
+                if not row:
+                    continue
+                # Detect date header row (any datetime/date values matching year/month)
+                found_dates = {}
+                for idx, val in enumerate(row):
+                    if isinstance(val, datetime):
+                        d = val.date()
+                        if d.year == year and d.month == month:
+                            found_dates[idx] = d.isoformat()
+                    elif isinstance(val, date):
+                        if val.year == year and val.month == month:
+                            found_dates[idx] = val.isoformat()
+                if len(found_dates) >= 1:
+                    col_dates = found_dates
+                    continue
+                if not col_dates:
+                    continue
+                first = str(row[0] or "").strip()
+                if not first or first in {"Name", "姓名"} or first.startswith("Remark"):
+                    continue
+                person = _match_person(first, people, aliases)
+                if person is None:
+                    unmatched_names.add(first)
+                    continue
+                for col_idx, iso in col_dates.items():
+                    if col_idx >= len(row):
+                        continue
+                    shift_text, actual_shop, split_shop, split_end = parse_shift_cell(row[col_idx], shop_code, shop_pool)
+                    if not shift_text:
+                        continue
+                    key = (person["employee_no"], iso)
+                    # Prefer real timed shift over leave marker if person appears in two sheets
+                    prev = imported_entries.get(key)
+                    if prev and not is_leave_text(prev["shift_text"]) and is_leave_text(shift_text):
+                        continue
+                    imported_entries[key] = {
+                        "employee_no": person["employee_no"],
+                        "work_date": iso,
+                        "roster_name": person["roster_name"],
+                        "pool": shop_pool,
+                        "home_shop": person["home_shop"] or shop_code,
+                        "shop_code": actual_shop,
+                        "shift_text": shift_text,
+                        "split_shop": split_shop,
+                        "split_end": split_end,
+                        "note": "",
+                    }
+        finally:
+            wb.close()
+
+    count = bulk_upsert_shifts(list(imported_entries.values()))
+    return {
+        "shops_read": shops_read,
+        "shifts_imported": count,
+        "people_matched": len({emp for emp, _ in imported_entries}),
+        "unmatched": sorted(unmatched_names),
+    }
+
+
+def format_cell_for_shop(row, target_shop):
+    """Format one shift record as the exact cell text for `target_shop`'s Excel roster."""
+    shift_text = str(row.get("shift_text") or "").strip()
+    if not shift_text:
+        return "", 0.0
+    if is_leave_text(shift_text):
+        return (shift_text, 0.0) if row.get("home_shop") == target_shop or row.get("shop_code") == target_shop else ("", 0.0)
+
+    shop = str(row.get("shop_code") or "").strip()
+    split_shop = str(row.get("split_shop") or "").strip()
+    split_end = str(row.get("split_end") or "").strip()
+
+    if shop == target_shop:
+        if split_shop and split_end:
+            tok = short_shop_token(split_shop)
+            return f"{shift_text}/{tok}-{split_end}", shift_hours(shift_text, split_end)
+        if split_shop:
+            tok = short_shop_token(split_shop)
+            return f"{shift_text}/{tok}", shift_hours(shift_text)
+        return shift_text, shift_hours(shift_text)
+
+    # Person belongs to target_shop normally, but is loaned out to `shop` today -> write shop marker (e.g. 'TW')
+    if row.get("home_shop") == target_shop and shop and shop != target_shop:
+        return short_shop_token(shop), 0.0
+
+    # Person is doing a mid-day split coming TO target_shop -> do not duplicate full shift (days.py reads it from primary shop)
+    return "", 0.0
+
+
+def build_shop_workbook_bytes(info, shop_code, shifts, staff_list=None):
+    """Build a 100% GrainHR-compatible shop roster .xlsx (readable directly by attendance.py datapro)."""
+    year, month, token, sheet_name = info["year"], info["month"], info["month_token"], info["sheet"]
+    last_day = calendar.monthrange(year, month)[1]
+    label = shop_label(shop_code) or shop_code
+
+    # Collect all people who either have home_shop == shop_code OR work at shop_code during this month
+    by_emp_date = {}
+    emp_names = {}
+    for row in shifts:
+        emp = row["employee_no"]
+        cell_txt, _hrs = format_cell_for_shop(row, shop_code)
+        if not cell_txt:
+            continue
+        by_emp_date[(emp, row["work_date"])] = (cell_txt, _hrs)
+        if row.get("roster_name"):
+            emp_names[emp] = row["roster_name"]
+
+    home_emps = []
+    if staff_list:
+        for p in staff_list:
+            if p["home_shop"] == shop_code:
+                home_emps.append(p["employee_no"])
+                emp_names.setdefault(p["employee_no"], p["roster_name"])
+    # Include visiting staff loaned to this shop
+    visiting = sorted({emp for emp, _d in by_emp_date if emp not in set(home_emps)})
+    ordered_emps = home_emps + visiting
+
+    wb = Workbook()
+    # Sheet 1: Time Shift (kept for parity with Google Sheets template)
+    ws_ref = wb.active
+    ws_ref.title = "Time Shift"
+    ws_ref.append(["Store", label])
+    ws_ref.append(["Staff Name", "Work Time"])
+    for emp in ordered_emps:
+        ws_ref.append([emp_names.get(emp, emp), ""])
+
+    # Sheet 2: Month roster sheet (e.g. '12月') — exact skiprows=3 weekly layout for attendance.py datapro()
+    ws = wb.create_sheet(sheet_name)
+    ws.append(["本年:", year, None, "本月:", token, "-", token])
+    ws.append(["Period:", datetime(year, month, 1), "-", datetime(year, month, last_day)])
+    ws.cell(3, 1, "")
+
+    header_fill = PatternFill("solid", fgColor="F3ECE1")
+    date_fill = PatternFill("solid", fgColor="FAF7F2")
+    bold = Font(bold=True)
+    center = Alignment(horizontal="center", vertical="center")
+
+    weeks = month_weeks(year, month)
+    row_cursor = 4
+    for w_idx, week in enumerate(weeks):
+        # Week shop header row (triggers datapro() week split!)
+        ws.cell(row_cursor, 1, label).font = bold
+        ws.cell(row_cursor, 2, f"第 {w_idx + 1} 週")
+        for c in range(1, 16):
+            ws.cell(row_cursor, c).fill = header_fill
+        row_cursor += 1
+
+        # Date row (col 1 blank, cols 2,4,6,8,10,12,14 = Mon..Sun dates, cols 17..22 = carry placeholders in week 1)
+        for d_idx, d in enumerate(week):
+            col = 2 + d_idx * 2
+            if d is not None:
+                cell = ws.cell(row_cursor, col, datetime(d.year, d.month, d.day))
+                cell.number_format = "dd/mm"
+                cell.font = bold
+                cell.alignment = center
+            ws.cell(row_cursor, col).fill = date_fill
+            ws.cell(row_cursor, col + 1).fill = date_fill
+        if w_idx == 0:
+            ws.cell(row_cursor, 17, "上月剩餘休假")
+            ws.cell(row_cursor, 18, "當月休假")
+            ws.cell(row_cursor, 21, "上月剩餘年假")
+        row_cursor += 1
+
+        # Weekday row
+        ws.cell(row_cursor, 1, "Name").font = bold
+        for d_idx, wd in enumerate(_WEEKDAYS_EN):
+            col = 2 + d_idx * 2
+            c = ws.cell(row_cursor, col, wd)
+            c.alignment = center
+            ws.cell(row_cursor, col + 1, "時數").alignment = center
+        row_cursor += 1
+
+        # Staff rows for this week
+        for emp in ordered_emps:
+            ws.cell(row_cursor, 1, emp_names.get(emp, emp))
+            for d_idx, d in enumerate(week):
+                col = 2 + d_idx * 2
+                if d is None:
+                    continue
+                txt, hrs = by_emp_date.get((emp, d.isoformat()), ("", 0.0))
+                if txt:
+                    ws.cell(row_cursor, col, txt).alignment = center
+                ws.cell(row_cursor, col + 1, hrs if hrs else 0).alignment = center
+            if w_idx == 0:
+                ws.cell(row_cursor, 17, 0)
+                ws.cell(row_cursor, 18, 0)
+                ws.cell(row_cursor, 21, 0)
+            row_cursor += 1
+
+    ws.column_dimensions["A"].width = 18
+    for c in range(2, 16):
+        ws.column_dimensions[get_column_letter(c)].width = 16 if c % 2 == 0 else 6
+
+    buf = BytesIO()
+    wb.save(buf)
+    wb.close()
+    return buf.getvalue()
+
+
+def publish_to_roster_inbox(info, shop_codes, *, dest_root=None, staff_list=None):
+    """Write GrainHR-compatible shop roster workbooks directly to roster_inbox/<shop>/<pattern>.xlsx."""
+    roots = roster_copy_dirs()
+    root = Path(dest_root) if dest_root else (roots[0] if roots else None)
+    if root is None:
+        raise ValueError("尚未設定 roster_inbox 路徑（company.toml [paths].roster_copies）。")
+    root.mkdir(parents=True, exist_ok=True)
+
+    shifts = load_month_shifts(info["year"], info["month"])
+    patterns = {shop: pattern for _folder, pattern, shop in roster_sources()}
+    written = []
+    for code in shop_codes:
+        pattern = patterns.get(code)
+        if not pattern:
+            continue
+        file_name = pattern.format(year=info["year"], mon=info["month_token"]) + ".xlsx"
+        target_dir = root / code
+        target_dir.mkdir(parents=True, exist_ok=True)
+        target_path = target_dir / file_name
+        payload = build_shop_workbook_bytes(info, code, shifts, staff_list=staff_list)
+        tmp = target_path.with_suffix(".tmp.xlsx")
+        tmp.write_bytes(payload)
+        tmp.replace(target_path)
+        written.append(target_path)
+
+    stamp = root / "_copied_at.txt"
+    stamp.write_text(f"GrainHR 排班發佈：{datetime.now():%Y-%m-%d %H:%M}\n", encoding="utf-8")
+    return written
+
+
+def format_whatsapp_shop_week(shop_code, week_dates, shifts):
+    """Format a crisp copy-paste WhatsApp roster message for one shop's week."""
+    label = shop_label(shop_code) or shop_code
+    valid_dates = [d for d in week_dates if d is not None]
+    if not valid_dates:
+        return ""
+    header = f"📅【{label} 更表】{valid_dates[0].month}/{valid_dates[0].day} – {valid_dates[-1].month}/{valid_dates[-1].day}"
+    lines = [header, ""]
+    by_date = {}
+    for row in shifts:
+        wd = row["work_date"]
+        shop = row.get("shop_code") or ""
+        split_shop = row.get("split_shop") or ""
+        txt = str(row.get("shift_text") or "").strip()
+        if not txt or is_leave_text(txt):
+            continue
+        name = row.get("roster_name") or row["employee_no"]
+        if shop == shop_code:
+            tag = f"（→ {short_shop_token(split_shop)}-{row.get('split_end', '')}）" if split_shop else ""
+            loan = f" [支援]" if (row.get("home_shop") and row["home_shop"] != shop_code) else ""
+            by_date.setdefault(wd, []).append(f"  • {name}：{txt}{tag}{loan}")
+        elif split_shop == shop_code:
+            # Mid-day transfer arriving at this shop
+            end_part = row.get("split_end") or ""
+            m = _SHIFT_RE.search(txt)
+            start_at_second = m.group(1).split("-")[1].strip() if m else ""
+            span = f"{start_at_second}-{end_part}" if (start_at_second and end_part) else (end_part or txt)
+            by_date.setdefault(wd, []).append(f"  • {name}：{span} [半日轉來←{short_shop_token(shop)}]")
+
+    for d in valid_dates:
+        wd_zh = _WEEKDAYS_ZH[d.weekday()]
+        entries = by_date.get(d.isoformat(), [])
+        lines.append(f"▪️ {d.month}/{d.day}（{wd_zh}）— {len(entries)} 人")
+        if entries:
+            lines.extend(entries)
+        else:
+            lines.append("  （暫未排班）")
+    return "\n".join(lines)
