@@ -57,6 +57,7 @@ CREATE TABLE IF NOT EXISTS candidates (
     hands_on_fit TEXT NOT NULL DEFAULT '',
     cv_sanity TEXT NOT NULL DEFAULT '',
     notice_period TEXT NOT NULL DEFAULT '',
+    interview_rating INTEGER NOT NULL DEFAULT 0,
     cv_json TEXT NOT NULL DEFAULT '',
     interview_json TEXT NOT NULL DEFAULT '',
     interview_notes TEXT NOT NULL DEFAULT '',
@@ -111,6 +112,7 @@ def _ensure_migrations(db):
         ("hands_on_fit", "TEXT NOT NULL DEFAULT ''"),
         ("cv_sanity", "TEXT NOT NULL DEFAULT ''"),
         ("notice_period", "TEXT NOT NULL DEFAULT ''"),
+        ("interview_rating", "INTEGER NOT NULL DEFAULT 0"),
     ):
         if col not in cand_cols:
             db.execute(f"ALTER TABLE candidates ADD COLUMN {col} {ddl}")
@@ -466,6 +468,58 @@ def set_candidate_status(candidate_id, status):
             f"{row['name']}：{STATUS_LABELS.get(row['status'], row['status'])} → {STATUS_LABELS[status]}",
         )
         db.commit()
+    finally:
+        db.close()
+
+
+def set_candidate_rating(candidate_id, rating):
+    val = max(0, min(5, int(rating or 0)))
+    db = _connect()
+    try:
+        db.execute(
+            "UPDATE candidates SET interview_rating = ?, updated_at = ?, updated_by = ? WHERE id = ?",
+            (val, _now(), actor() or "user", int(candidate_id)),
+        )
+        db.commit()
+    finally:
+        db.close()
+
+
+def update_candidate_checklist(candidate_id, checklist):
+    payload = json.dumps(checklist or {}, ensure_ascii=False)
+    db = _connect()
+    try:
+        db.execute(
+            "UPDATE candidates SET checklist_json = ?, updated_at = ?, updated_by = ? WHERE id = ?",
+            (payload, _now(), actor() or "user", int(candidate_id)),
+        )
+        db.commit()
+    finally:
+        db.close()
+
+
+def create_direct_candidate(job_id, name):
+    """Create a candidate directly for Stage 2 interview debrief (without prior CV upload)."""
+    clean_name = str(name or "").strip()[:80]
+    if not clean_name:
+        raise ValueError("請輸入候選人姓名。")
+    now = _now()
+    user = actor() or "user"
+    db = _connect()
+    try:
+        cur = db.execute(
+            """
+            INSERT INTO candidates(
+                job_id, name, source, status, cv_score, interview_score, combined_score,
+                verdict, created_at, updated_at, updated_by
+            ) VALUES(?, ?, '直接面試紀錄', 'invite', NULL, NULL, NULL, '', ?, ?, ?)
+            """,
+            (int(job_id), clean_name, now, now, user),
+        )
+        new_id = int(cur.lastrowid)
+        _log(db, int(job_id), new_id, "create_direct", clean_name, who=user)
+        db.commit()
+        return new_id
     finally:
         db.close()
 

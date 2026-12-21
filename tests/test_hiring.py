@@ -373,8 +373,10 @@ class TestHiringUIAndRBAC(unittest.TestCase):
         self.assertFalse(at.exception)
         self.assertTrue(any("只限管理員" in str(e.value) for e in at.error))
 
-    def test_admin_renders_empty_state_and_master_detail(self):
+    def test_admin_renders_little_sun_three_tabs_and_actions(self):
         from streamlit.testing.v1 import AppTest
+
+        from payroll.hiring.store import create_direct_candidate, set_candidate_rating, update_candidate_checklist
 
         def run_page():
             from app.views.hiring import page_hiring
@@ -387,28 +389,43 @@ class TestHiringUIAndRBAC(unittest.TestCase):
         self.assertFalse(at_empty.exception)
         self.assertTrue(len(at_empty.button) >= 5)
 
-        # 2. Job with 0 candidates -> inline upload form renders directly
-        job_id = save_job("Accountant", "accountant", "Full set", "Bank rec", "HK$24K")
-        with patch("app.views.hiring.see_pay", return_value=True):
-            at_no_cand = AppTest.from_function(run_page)
-            at_no_cand.run()
-        self.assertFalse(at_no_cand.exception)
+        # 2. Populated job with 2 candidates (triggers ranking table + stacked cards)
+        job_id = save_job("Accountant", "accountant", "Full set", "Bank rec", "HK$24K", salary_max=25000)
+        cid1 = save_cv_result(job_id, _sample_cv_json("Mei Ling", 86), source="meiling.pdf", model_used="gemini-helium")
+        save_interview_result(cid1, _sample_debrief_json(80), interview_notes="Solid reconciliation", model_used="gemini-helium")
+        cid2 = create_direct_candidate(job_id, "Direct Interviewee")
+        set_candidate_rating(cid1, 4)
+        update_candidate_checklist(cid1, {"離職原因透明合理，工作穩定度良好": True})
+        self.assertEqual(get_candidate(cid1)["interview_rating"], 4)
+        self.assertEqual(get_candidate(cid2)["source"], "直接面試紀錄")
 
-        # 3. Populated job -> master-detail split (shortlist + right-hand scorecard + 1-click decision)
-        cid = save_cv_result(job_id, _sample_cv_json("Mei Ling", 86), source="meiling.pdf", model_used="gemini-helium")
-        save_interview_result(cid, _sample_debrief_json(80), interview_notes="Solid reconciliation", model_used="gemini-helium")
-
         with patch("app.views.hiring.see_pay", return_value=True):
+            # Default opens ⭐ 候選名單 when candidates exist
             at = AppTest.from_function(run_page)
             at.run()
             self.assertFalse(at.exception)
-            self.assertTrue(len(at.dataframe) >= 1)
 
-            # Click 1-click decision button "約面試"
-            invite_btn = next(b for b in at.button if b.key == f"hiring-dec-{cid}-invite")
-            invite_btn.click().run()
+            # Click status button "⭐ 候選入圍" on cid1
+            short_btn = next(b for b in at.button if b.key == f"hiring-st-{cid1}-shortlisted")
+            short_btn.click().run()
             self.assertFalse(at.exception)
-            self.assertEqual(get_candidate(cid)["status"], "invite")
+            self.assertEqual(get_candidate(cid1)["status"], "shortlisted")
+
+            # Click star 5 on cid1
+            star5 = next(b for b in at.button if b.key == f"hiring-star-{cid1}-5")
+            star5.click().run()
+            self.assertFalse(at.exception)
+            self.assertEqual(get_candidate(cid1)["interview_rating"], 5)
+
+            # Switch to 🤖 AI 篩選履歷 tab
+            at.session_state["hiring-subtab-next"] = "screen"
+            at.run()
+            self.assertFalse(at.exception)
+
+            # Switch to 📋 實戰攻略 tab
+            at.session_state["hiring-subtab-next"] = "playbook"
+            at.run()
+            self.assertFalse(at.exception)
 
 
 if __name__ == "__main__":
