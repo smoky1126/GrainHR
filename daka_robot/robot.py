@@ -17,9 +17,11 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
 STEPS = ROOT / "steps.json"
+CREDENTIALS = ROOT / "credentials.json"
 OUTBOX = ROOT / "outbox"
 LOGGED_OUT = "DAKA 已登出，請在模擬器重新登入"
 DENY = ("Don’t allow", "Don't allow")
+_LOGIN_BUTTONS = ("登入", "登录", "登錄", "Login", "Sign in", "SIGN IN")
 
 
 def _status(ok, message, files=None):
@@ -61,6 +63,72 @@ def _device():
     except ImportError:
         return None
     return device.connect()
+
+
+def _credentials():
+    """Optional private login credentials kept only on the robot machine (chmod 600, gitignored)."""
+    if not CREDENTIALS.exists():
+        return None, None
+    try:
+        data = json.loads(CREDENTIALS.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None, None
+    user = str(data.get("username") or "").strip()
+    pwd = str(data.get("password") or "")
+    if not user or not pwd:
+        return None, None
+    return user, pwd
+
+
+def _tap_login_button(device):
+    """Click the login submit button (preferring actual clickable buttons over title headers)."""
+    for label in _LOGIN_BUTTONS:
+        btn = device(className="android.widget.Button", textContains=label)
+        if btn.exists:
+            btn.click()
+            return True
+    for label in _LOGIN_BUTTONS:
+        nodes = device(textContains=label, clickable=True)
+        if nodes.count > 0:
+            nodes[nodes.count - 1].click()
+            return True
+    for label in _LOGIN_BUTTONS:
+        nodes = device(text=label)
+        if nodes.count > 0:
+            nodes[nodes.count - 1].click()
+            return True
+    return False
+
+
+def _auto_login(device, plan):
+    """Automatically sign back into DAKA when a session expires, using local credentials.json."""
+    user, pwd = _credentials()
+    if not user or not pwd:
+        return False
+    fields = device(className="android.widget.EditText")
+    if fields.count < 2:
+        time.sleep(2)
+        fields = device(className="android.widget.EditText")
+    if fields.count < 2:
+        return False
+    fields[0].click()
+    time.sleep(0.3)
+    fields[0].set_text(user)
+    time.sleep(0.3)
+    fields[1].click()
+    time.sleep(0.3)
+    fields[1].set_text(pwd)
+    time.sleep(0.5)
+    if not _tap_login_button(device):
+        _adb("shell", "input", "keyevent", "66")  # Enter key fallback
+    deadline = time.time() + 18
+    while time.time() < deadline:
+        time.sleep(1.5)
+        _deny_location(device)
+        if not _logged_out(device, plan.get("logged_out")):
+            time.sleep(1.5)
+            return True
+    return False
 
 
 def _logged_out(device, markers):
@@ -659,14 +727,22 @@ def main():
     time.sleep(3)
     _deny_location(device)
     if _logged_out(device, plan.get("logged_out")):
-        return _status(False, LOGGED_OUT)
+        if not _auto_login(device, plan):
+            return _status(False, LOGGED_OUT)
     if args.check:
         return _status(True, "DAKA 已登入。")
     try:
         files = _export(device, plan, date.today())
     except SystemExit as error:
-        _snap(device, "9_failed")
-        return _status(False, str(error))
+        if _logged_out(device, plan.get("logged_out")) and _auto_login(device, plan):
+            try:
+                files = _export(device, plan, date.today())
+            except SystemExit as retry_error:
+                _snap(device, "9_failed")
+                return _status(False, str(retry_error))
+        else:
+            _snap(device, "9_failed")
+            return _status(False, str(error))
     finally:
         _upload_debug()
     return _status(True, "已匯出。", files)
