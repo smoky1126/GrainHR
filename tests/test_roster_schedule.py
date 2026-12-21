@@ -92,6 +92,36 @@ class TestRosterStoreAndIO(unittest.TestCase):
         self.assertEqual(copied, 3)
         self.assertEqual(len(load_month_shifts(2026, 12, pool="retail")), 6)
 
+    def test_three_month_history_detects_usual_shop_and_ignores_resigned(self):
+        from payroll.roster.io import _HISTORY_CACHE, active_staff_roster
+
+        _HISTORY_CACHE.clear()
+        shops = pool_shops("retail")
+        s1, s2 = shops[0][0], shops[1][0]
+        # Write Dec & Nov daily_facts where R001 (dept=s1) actually worked at s2 recently, and R099 resigned
+        for ym, days in (("2026_11", 10), ("2026_12", 15)):
+            d = Path(os.environ["PAYROLL_HOME"]) / "months" / ym / "_system"
+            d.mkdir(parents=True, exist_ok=True)
+            rows = [{"name": "陳大文", "shop": s2, "roster": "08:15-17:45"}] * days
+            rows.append({"name": "離職甲", "shop": s1, "roster": "08:15-17:45"})
+            pd.DataFrame(rows).to_excel(d / "daily_facts.xlsx", index=False)
+
+        fake_staff = pd.DataFrame([
+            {
+                "employee_no": "R001", "name_zh": "陳大文", "name_en": "CHAN TAI MAN",
+                "status": "在職", "department": s1, "employment": "全職", "position": "店員",
+                "sheet": "BG & MD", "roster_hint": "",
+            },
+            {
+                "employee_no": "R099", "name_zh": "離職甲", "name_en": "LEFT ONE",
+                "status": "已離職", "department": s1, "employment": "全職", "position": "店員",
+                "sheet": "BG & MD", "roster_hint": "",
+            },
+        ])
+        people = active_staff_roster(fake_staff, ref_year=2026, ref_month=12)
+        self.assertEqual([p["employee_no"] for p in people], ["R001"])
+        self.assertEqual(people[0]["home_shop"], s2)
+
     def test_cross_shop_export_matches_attendance_parser_and_round_trips(self):
         shops = pool_shops("retail")
         s1, s2 = shops[0][0], shops[1][0]
@@ -206,17 +236,18 @@ class TestRosterUIAndRBAC(unittest.TestCase):
             page_roster()
 
         with patch("app.views.roster.current_role", return_value="hr"), \
-             patch("app.context._context", return_value=(info, False, None, fake_staff, None)), \
-             patch("app.context._month_label", return_value="2026年12月"):
+             patch("app.context._context", return_value=(info, False, None, fake_staff, None)):
             at = AppTest.from_function(run_page)
             at.run()
             self.assertFalse(at.exception)
 
-            at.session_state["roster-view"] = "shop"
-            at.run()
+            # Toggle WhatsApp copy box
+            wa_btn = next(b for b in at.button if b.key == "mom-wa-btn-retail")
+            wa_btn.click().run()
             self.assertFalse(at.exception)
 
-            at.session_state["roster-view"] = "publish"
+            # Switch to Production pool
+            at.session_state["roster-pool"] = "production"
             at.run()
             self.assertFalse(at.exception)
 

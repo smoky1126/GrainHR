@@ -5,7 +5,8 @@ payroll/attendance/attendance.py (datapro) and payroll/attendance/days.py.
 """
 
 import calendar
-from datetime import date, datetime
+from collections import Counter
+from datetime import date, datetime, timedelta
 from io import BytesIO
 from pathlib import Path
 import re
@@ -13,8 +14,10 @@ import re
 from openpyxl import Workbook, load_workbook
 from openpyxl.styles import Alignment, Font, PatternFill
 from openpyxl.utils import get_column_letter
+import pandas as pd
 
 from payroll.attendance.rosters import locate_roster, roster_copy_dirs
+from payroll.core.config import home as payroll_home
 from payroll.core.config import roster_sources
 from payroll.core.names import match_roster_name
 from payroll.core.settings import code_for_shop, locations, name_aliases, shop_label
@@ -106,8 +109,69 @@ def infer_home_shop(department, group_key, position="", employee_no=""):
     return pool_locs[0][1]
 
 
-def active_staff_roster(staff_df=None):
-    """Return active staff list enriched with roster_name, pool, and home_shop."""
+_HISTORY_CACHE = {}
+
+
+def _recent_months(year, month, count=3):
+    """Return [(year, month), ...] going backwards from (year, month), most recent first."""
+    out = []
+    y, m = int(year), int(month)
+    for _ in range(max(1, int(count))):
+        out.append((y, m))
+        m -= 1
+        if m == 0:
+            m = 12
+            y -= 1
+    return out
+
+
+def _facts_shop_counts(year, month, lookback=3):
+    """Weighted {raw_roster_name: Counter({shop_code: weighted_days})} from recent daily_facts.xlsx.
+
+    Weights recent months higher (e.g. current=3, -1=2, -2=1) so recent shop moves win.
+    """
+    base = payroll_home() / "months"
+    months = _recent_months(year, month, lookback)
+    stamps = []
+    paths = []
+    for idx, (y, m) in enumerate(months):
+        p = base / f"{y:04d}_{m:02d}" / "_system" / "daily_facts.xlsx"
+        weight = max(1, lookback - idx)
+        try:
+            st = p.stat()
+            stamps.append((str(p), st.st_mtime_ns, st.st_size))
+            paths.append((p, weight))
+        except OSError:
+            stamps.append((str(p), 0, 0))
+    cache_key = (str(base), year, month, lookback)
+    cached = _HISTORY_CACHE.get(cache_key)
+    if cached and cached["stamps"] == stamps:
+        return cached["counts"]
+
+    counts = {}
+    for p, weight in paths:
+        try:
+            df = pd.read_excel(p, engine="openpyxl")
+        except Exception:
+            continue
+        if not {"name", "shop", "roster"} <= set(df.columns):
+            continue
+        for name_v, shop_v, roster_v in zip(df["name"], df["shop"], df["roster"]):
+            name = str(name_v or "").strip()
+            shop = str(shop_v or "").strip()
+            roster = str(roster_v or "").strip()
+            if not name or not shop or not roster or roster.lower() == "nan":
+                continue
+            if is_leave_text(roster) or ":" not in roster:
+                continue
+            counts.setdefault(name, Counter())[shop] += weight
+
+    _HISTORY_CACHE[cache_key] = {"stamps": stamps, "counts": counts}
+    return counts
+
+
+def active_staff_roster(staff_df=None, *, ref_year=None, ref_month=None, lookback_months=3):
+    """Return active staff list (resigned staff excluded) with real usual shop from recent months."""
     if staff_df is None:
         staff_df = load_staff()
     people = []
@@ -145,13 +209,54 @@ def active_staff_roster(staff_df=None):
                 "group": grp,
                 "pool": pool,
                 "home_shop": home_shop,
+                "usual_shops": [home_shop] if home_shop else [],
                 "is_pt": is_pt,
-                "department": _text(rec.get("department")),
-                "position": _text(rec.get("position")),
+                "department": dept,
+                "position": pos,
             }
         )
+
+    # Refine each active retail/production staff's usual shop using actual last 3 months of shifts
+    today = date.today()
+    y = int(ref_year or today.year)
+    m = int(ref_month or today.month)
+    raw_counts = _facts_shop_counts(y, m, lookback=lookback_months)
+    if raw_counts:
+        aliases = name_aliases()
+        emp_counts = {}
+        for raw_name, counter in raw_counts.items():
+            person = _match_person(raw_name, people, aliases)
+            if person is None:
+                continue
+            emp_counts.setdefault(person["employee_no"], Counter()).update(counter)
+        for p in people:
+            if p["pool"] == "office":
+                continue
+            cnt = emp_counts.get(p["employee_no"])
+            if not cnt:
+                continue
+            same_pool = Counter({s: w for s, w in cnt.items() if pool_for_shop(s) == p["pool"]})
+            chosen_counter = same_pool if same_pool else cnt
+            top_shop, _ = chosen_counter.most_common(1)[0]
+            if top_shop:
+                p["home_shop"] = top_shop
+                p["pool"] = pool_for_shop(top_shop) or p["pool"]
+                p["usual_shops"] = [s for s, _ in chosen_counter.most_common(3)]
+
     people.sort(key=lambda p: (p["pool"], p["home_shop"], p["is_pt"], p["employee_no"]))
     return people
+
+
+def full_week_dates(monday):
+    """Return the 7 consecutive date objects [Mon .. Sun] starting at `monday`."""
+    return [monday + timedelta(days=i) for i in range(7)]
+
+
+def next_week_monday(today=None):
+    """Return next Monday (the standard weekly scheduling target)."""
+    ref = today or date.today()
+    days_ahead = 7 - ref.weekday()
+    return ref + timedelta(days=days_ahead)
 
 
 def parse_shift_cell(raw_text, current_shop, pool):
