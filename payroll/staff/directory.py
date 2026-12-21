@@ -156,9 +156,9 @@ def _pay_and_leave(info):
     return found
 
 
-def staff_group(department, employment, position, sheet=""):
+def staff_group(department, employment, position, sheet="", employee_no=""):
     """Which staff list this person belongs to. Mainland workers are split by company."""
-    from payroll.core.settings import match_tokens
+    from payroll.core.settings import match_tokens, prefixes
 
     dept = _text(department)
     job = _text(position)
@@ -176,6 +176,16 @@ def staff_group(department, employment, position, sheet=""):
         return "bg_retail"
     if "Bread" in dept or "Baker" in job or "麵包" in job:
         return "bg_prod"
+    code = _text(employee_no).upper()
+    if code:
+        by_prefix = sorted(
+            ((str(prefix).upper(), key) for key, prefix in prefixes().items() if str(prefix).strip()),
+            key=lambda item: len(item[0]),
+            reverse=True,
+        )
+        for prefix, key in by_prefix:
+            if code.startswith(prefix) and len(code) > len(prefix) and code[len(prefix)].isdigit():
+                return key
     return ""
 
 
@@ -296,6 +306,7 @@ def staff_directory(info, staff):
         name = " ".join(part for part in (chinese_name, english_name) if part)
         group = staff_group(
             record.get("department"), record.get("employment"), record.get("position"), record.get("sheet"),
+            employee_no=number,
         )
         years, days = service_until(record.get("join_date"), record.get("leave_date"), info["year"], info["month"])
         hourly = "兼職" in _text(record.get("employment"))

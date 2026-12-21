@@ -304,7 +304,9 @@ def _add_dialog(group, staff, info=None):
     if same:
         st.warning(f"{same} 已經用「{_text(name)}」這個中文姓名。請確認沒有被瀏覽器自動填入。")
     sure = not same or st.checkbox("確定是同名的另一位同事")
-    fields = _collect(options, group, {}, "add", hide_bank=not _office_open(group))
+    default_emp = "兼職" if group in {"bg_pt", "md_pt"} else ("全職" if group in {"bg_prod", "bg_retail", "md_ft", "admin"} else "")
+    defaults = {"employment": default_emp} if default_emp and default_emp in options.get("就業形式", []) else {}
+    fields = _collect(options, group, defaults, "add", hide_bank=not _office_open(group))
     if st.button("確定新增", type="primary", disabled=not sure):
         if _text(number) == "" or _text(name) == "":
             st.error("請填員工編號和中文姓名。")
@@ -714,24 +716,27 @@ def render(info, readonly, staff, demo, month_label, salary_locked=None):
         needle = _text(query).lower()
         shown = [
             row for row in rows
-            if row["group"] == group_key
+            if (bool(needle) or row["group"] == group_key)
             and (status == "全部" or row["status"] == status)
             and (not needle or needle in f"{row['employee_no']} {row['name_zh']} {row['name_en']}".lower())
         ]
         table = pd.DataFrame(shown)
         picked_idx = None
         if table.empty:
-            st.info("這個組別沒有符合的員工。")
+            st.info("找不到符合條件的員工。" if needle else "這個組別沒有符合的員工。")
         else:
             from payroll.core.access import office_numbers, scrub_office_row
             office = office_numbers()
             view = pd.DataFrame([scrub_office_row(row, _role(), office) for row in shown]).rename(columns={
                 "employee_no": "員工編號", "name_zh": "中文姓名", "name_en": "英文姓名",
+                "group_label": "組別",
                 "position": "職位", "department": "部門", "status": "狀況",
                 "service_days": "在職", "salary": "薪金", "pay_basis": "計薪",
             })
             view["狀況"] = [_status_text(row) for row in shown]
             order = ["員工編號", "中文姓名", "英文姓名", "職位", "部門", "狀況", "在職", "薪金", "計薪"]
+            if needle:
+                order.insert(3, "組別")
             if group_key in {"bg_esl", "md_esl"} and "contract_end" in view.columns:
                 view["合約完結"] = view["contract_end"].map(_iso)
                 order.insert(6, "合約完結")

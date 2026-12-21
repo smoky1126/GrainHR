@@ -266,6 +266,17 @@ def test_service_counts_to_today_in_the_current_month():
             raise SystemExit(f"service {args}: {found}, wanted {wanted}")
 
 
+def test_prefix_fallback_when_department_blank():
+    if staff_group("", "", "", "BG & MD", employee_no="B095") != "bg_prod":
+        raise SystemExit("B095 with blank dept should fall back to bg_prod")
+    if staff_group("", "", "", "BG & MD", employee_no="RPT012") != "bg_pt":
+        raise SystemExit("RPT012 should match longest prefix bg_pt, not R")
+    if staff_group("", "", "", "BG & MD", employee_no="A099") != "admin":
+        raise SystemExit("A099 with blank dept should fall back to admin")
+    if staff_group("Shop - Retail", "全職", "店員", "BG & MD", employee_no="B001") != "bg_retail":
+        raise SystemExit("explicit department must still win over prefix")
+
+
 if __name__ == "__main__":
     test_service_counts_to_today_in_the_current_month()
     test_directory_lists_leavers_and_joins_pay()
@@ -274,4 +285,5 @@ if __name__ == "__main__":
     test_annual_leave_taken_from_holiday_record()
     test_annual_entitlement_steps()
     test_eight_groups_and_one_service_text()
+    test_prefix_fallback_when_department_blank()
     print("directory ok")
