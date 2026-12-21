@@ -8,6 +8,7 @@
 # Sign into Play, install DAKA, and log in once. The password is not stored.
 # Then fill steps.json from the screen labels. Do not use coordinates.
 set -u
+export TZ=Asia/Hong_Kong
 ROOT="$HOME/daka-robot"
 export ANDROID_SDK_ROOT="${ANDROID_SDK_ROOT:-$HOME/android-sdk}"
 export PATH="$ANDROID_SDK_ROOT/emulator:$ANDROID_SDK_ROOT/platform-tools:$PATH"

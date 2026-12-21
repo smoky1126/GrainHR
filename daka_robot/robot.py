@@ -138,6 +138,12 @@ def _logged_out(device, markers):
     return False
 
 
+def _ensure_hkt_timezone():
+    """Force the Android emulator clock to Asia/Hong_Kong so DAKA never exports UTC (-8h) times."""
+    _adb("shell", "setprop", "persist.sys.timezone", "Asia/Hong_Kong")
+    _adb("shell", "service", "call", "alarm", "3", "s16", "Asia/Hong_Kong")
+
+
 def _quiet_location(package):
     for op in ("COARSE_LOCATION", "FINE_LOCATION"):
         _adb("shell", "appops", "set", package, op, "ignore")
@@ -722,7 +728,10 @@ def main():
     device = _device()
     if device is None:
         return _status(False, "未安裝 uiautomator2。")
+    _ensure_hkt_timezone()
     _quiet_location(plan["package"])
+    device.app_stop(plan["package"])
+    time.sleep(1)
     device.app_start(plan["package"])
     time.sleep(3)
     _deny_location(device)
