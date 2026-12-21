@@ -219,9 +219,27 @@ class TestRosterUIAndRBAC(unittest.TestCase):
     def test_hr_and_admin_render_all_views(self):
         from streamlit.testing.v1 import AppTest
 
+        from app.views.roster import _parse_cell_edit
+        from app.views.roster_board import short_shop_name
+
         info = parse_month("2026-12")
         shops = pool_shops("retail")
         s1, s2 = shops[0][0], shops[1][0]
+        person = {
+            "employee_no": "R001", "roster_name": "陳大文", "home_shop": s1,
+        }
+        # Verify inline dropdown parsing (normal, leave, cross-shop, split-shift, clear)
+        e1 = _parse_cell_edit("08:15-17:45", person, "retail", s1, shops)
+        self.assertEqual((e1["shop_code"], e1["shift_text"]), (s1, "08:15-17:45"))
+        e2 = _parse_cell_edit("休假", person, "retail", s1, shops)
+        self.assertEqual((e2["shop_code"], e2["shift_text"]), (s1, "休假"))
+        e3 = _parse_cell_edit(f"🔄 去{short_shop_name(s2)} 08:45-18:15", person, "retail", s1, shops)
+        self.assertEqual((e3["shop_code"], e3["shift_text"]), (s2, "08:45-18:15"))
+        e4 = _parse_cell_edit(f"09:45-13:00/{short_shop_token(s2)}-21:45", person, "retail", s1, shops)
+        self.assertEqual((e4["shop_code"], e4["shift_text"], e4["split_shop"], e4["split_end"]), (s1, "09:45-13:00", s2, "21:45"))
+        e5 = _parse_cell_edit("", person, "retail", s1, shops)
+        self.assertEqual(e5["shift_text"], "")
+
         fake_staff = pd.DataFrame([
             {
                 "employee_no": "R001", "name_zh": "陳大文", "name_en": "CHAN TAI MAN",

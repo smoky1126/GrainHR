@@ -1,19 +1,21 @@
-"""Simple, Mom-friendly Weekly Roster Scheduler (Admin + HR).
+"""Direct inline-editable Weekly Roster Scheduler (Admin + HR).
 
-Defaults automatically to Next Week (Mon–Sun), detects each active staff's usual shop
-from recent 3-month attendance history (excluding resigned staff), and keeps daily
-weekly scheduling to 3 clear clicks: Copy last week -> tweak changes -> copy WhatsApp.
+Designed so anyone (including non-technical weekly schedulers) can edit shifts
+directly inside the weekly chart with dropdown cells — auto-saves immediately,
+updates daily headcount live right above the chart, zero scrolling.
 """
 
 from datetime import date, timedelta
 from io import BytesIO
+import re
 import zipfile
 
+import pandas as pd
 import streamlit as st
 
 from app.access import current_role
 from app.components.cards import page_header
-from app.views.roster_board import render_mom_week_board_html
+from app.views.roster_board import render_headcount_strip_html, short_shop_name
 from payroll.core.config import parse_month
 from payroll.core.settings import shop_label
 from payroll.roster.io import (
@@ -23,15 +25,19 @@ from payroll.roster.io import (
     full_week_dates,
     import_month_from_inbox,
     next_week_monday,
+    parse_shift_cell,
     publish_to_roster_inbox,
+    short_shop_token,
 )
 from payroll.roster.store import (
     DEFAULT_SHIFT_PRESETS,
     bulk_upsert_shifts,
     copy_week,
+    is_leave_text,
     load_month_shifts,
     load_shifts,
     pool_shops,
+    shift_hours,
     summarize_month_by_employee,
 )
 
@@ -42,14 +48,7 @@ _POOLS = (
 )
 _WEEKDAYS_ZH = ("一", "二", "三", "四", "五", "六", "日")
 _SIMPLE_LEAVES = ("休假", "年假", "病假", "勞工假", "生日假", "無薪假")
-
-
-def _short_shop(code, labels):
-    lbl = labels.get(code, code)
-    for suffix in ("零售", "生產"):
-        if lbl.endswith(suffix) and len(lbl) > len(suffix):
-            return lbl[: -len(suffix)]
-    return lbl
+_TIME_RANGE_RE = re.compile(r"(\d{1,2}:\d{2}\s*-\s*\d{1,2}:\d{2})")
 
 
 def _week_title(monday, today=None):
@@ -65,142 +64,263 @@ def _week_title(monday, today=None):
     return span
 
 
-def _render_simple_editor(pool, week_dates, pool_people, pool_shop_list, focus_shop):
-    """3-step Mom-friendly shift editor: 1. Who -> 2. Which days -> 3. Click shift & shop -> Save."""
-    if not pool_people:
+def _cell_display(row, focus_shop, home_shop, multi_shop):
+    """Format one stored shift row into a clean editable cell string for the weekly chart."""
+    if not row or not str(row.get("shift_text") or "").strip():
+        return ""
+    txt = str(row["shift_text"]).strip()
+    if is_leave_text(txt):
+        if focus_shop and home_shop != focus_shop:
+            return ""
+        return txt
+
+    shop = row.get("shop_code") or home_shop
+    split_shop = row.get("split_shop") or ""
+    split_end = row.get("split_end") or ""
+
+    if focus_shop:
+        if shop == focus_shop:
+            if split_shop and split_end:
+                return f"{txt}/{short_shop_token(split_shop)}-{split_end}"
+            if split_shop:
+                return f"{txt}/{short_shop_token(split_shop)}"
+            return txt
+        if split_shop == focus_shop:
+            parts = txt.split("-")
+            start_2 = parts[1].strip() if len(parts) > 1 else ""
+            span = f"{start_2}-{split_end}" if (start_2 and split_end) else (split_end or txt)
+            return f"⚡半日←{short_shop_name(shop)} {span}"
+        if home_shop == focus_shop:
+            return f"🔄 去{short_shop_name(shop)} {txt}"
+        return ""
+
+    # All-shops overview mode: always include shop prefix when pool has >1 shop
+    if multi_shop and shop:
+        prefix = f"🔄 {short_shop_name(shop)} " if (home_shop and shop != home_shop) else f"{short_shop_name(shop)} "
+        suffix = f"/{short_shop_token(split_shop)}-{split_end}" if (split_shop and split_end) else ""
+        return f"{prefix}{txt}{suffix}"
+    return txt
+
+
+def _parse_cell_edit(raw_value, person, pool, focus_shop, pool_shop_list):
+    """Convert an edited cell string back into a shift entry dict for SQLite."""
+    val = str(raw_value or "").strip()
+    home = person["home_shop"]
+    default_shop = focus_shop or home or (pool_shop_list[0][0] if pool_shop_list else "")
+    base_entry = {
+        "employee_no": person["employee_no"],
+        "roster_name": person["roster_name"],
+        "pool": pool,
+        "home_shop": home or default_shop,
+        "shop_code": default_shop,
+        "shift_text": "",
+        "split_shop": "",
+        "split_end": "",
+        "note": "",
+    }
+    if not val:
+        return base_entry
+
+    if is_leave_text(val):
+        base_entry["shift_text"] = val
+        base_entry["shop_code"] = home or default_shop
+        return base_entry
+
+    # Detect explicit cross-shop prefix like '🔄 去荃灣 08:45-18:15' or '🔄 去荃灣' or '佐敦 08:15-17:45'
+    target_shop = default_shop
+    remainder = val
+    shop_names = [(code, short_shop_name(code), lbl) for code, lbl in pool_shop_list]
+    # Sort longest name first so substring match is unambiguous
+    shop_names.sort(key=lambda item: len(item[1]), reverse=True)
+    cleaned = val.replace("🔄", "").strip()
+    if cleaned.startswith("去"):
+        cleaned = cleaned[1:].strip()
+    for code, sname, full_lbl in shop_names:
+        for candidate in (full_lbl, sname, short_shop_token(code)):
+            if candidate and cleaned.startswith(candidate):
+                target_shop = code
+                remainder = cleaned[len(candidate) :].strip()
+                break
+        else:
+            continue
+        break
+
+    # If user picked a pure shop shortcut like '🔄 去荃灣', apply that pool's standard shift
+    if not remainder:
+        std_shift = (DEFAULT_SHIFT_PRESETS.get(pool) or ("08:45-18:15",))[0]
+        base_entry["shop_code"] = target_shop
+        base_entry["shift_text"] = std_shift
+        return base_entry
+
+    # Parse normal shift or mid-day split shift (e.g. '09:45-13:00/TW-21:45')
+    stxt, scode, ssplit, send = parse_shift_cell(remainder, target_shop, pool)
+    if stxt:
+        base_entry["shop_code"] = scode or target_shop
+        base_entry["shift_text"] = stxt
+        base_entry["split_shop"] = ssplit
+        base_entry["split_end"] = send
+        return base_entry
+
+    # Fallback: preserve typed text directly if it looks like a custom shift
+    m = _TIME_RANGE_RE.search(remainder)
+    base_entry["shop_code"] = target_shop
+    base_entry["shift_text"] = m.group(1).replace(" ", "") if m else remainder
+    return base_entry
+
+
+def _build_dropdown_options(pool, focus_shop, pool_shop_list, existing_values):
+    """Build clean 1-click dropdown choices for the weekly chart."""
+    presets = list(DEFAULT_SHIFT_PRESETS.get(pool, ()))
+    opts = [""]
+    if focus_shop or len(pool_shop_list) <= 1:
+        opts.extend(presets)
+        opts.extend(_SIMPLE_LEAVES)
+        # Quick cross-shop transfer choices right inside the cell dropdown!
+        if pool != "office" and len(pool_shop_list) > 1:
+            std = presets[0] if presets else "08:45-18:15"
+            for code, _lbl in pool_shop_list:
+                if code == focus_shop:
+                    continue
+                opts.append(f"🔄 去{short_shop_name(code)} {std}")
+    else:
+        # All-shops overview: include leave codes + shop-prefixed presets
+        opts.extend(_SIMPLE_LEAVES)
+        for code, _lbl in pool_shop_list:
+            sname = short_shop_name(code)
+            for p in presets[:4]:
+                opts.append(f"{sname} {p}")
+
+    # Always preserve every value currently displayed in the grid so nothing gets blanked!
+    seen = set(opts)
+    for v in existing_values:
+        if v and v not in seen:
+            opts.append(v)
+            seen.add(v)
+    return opts
+
+
+def _on_grid_change(editor_key, people_meta, day_col_to_iso, pool, focus_shop, pool_shop_list):
+    """Auto-save cell edits straight into SQLite as soon as the user clicks a dropdown value."""
+    state = st.session_state.get(editor_key) or {}
+    edited_rows = state.get("edited_rows") or {}
+    if not edited_rows:
         return
 
+    entries = []
+    for row_idx_raw, col_changes in edited_rows.items():
+        row_idx = int(row_idx_raw)
+        if row_idx < 0 or row_idx >= len(people_meta):
+            continue
+        person = people_meta[row_idx]
+        for col_name, new_val in col_changes.items():
+            iso = day_col_to_iso.get(col_name)
+            if not iso:
+                continue
+            # Ignore read-only mid-day inbound mirror badge
+            if str(new_val or "").startswith("⚡半日←"):
+                continue
+            entry = _parse_cell_edit(new_val, person, pool, focus_shop, pool_shop_list)
+            entry["work_date"] = iso
+            entries.append(entry)
+
+    if entries:
+        bulk_upsert_shifts(entries)
+        st.toast(f"✅ 已自動儲存（{len(entries)} 格）")
+
+
+@st.dialog("➕ 調他店同事／自訂時間／半日轉店", width="large")
+def _special_shift_dialog(pool, week_dates, pool_people, pool_shop_list, focus_shop):
     shop_codes = [c for c, _ in pool_shop_list]
     shop_labels = dict(pool_shop_list)
     presets = list(DEFAULT_SHIFT_PRESETS.get(pool, ()))
 
-    # Put staff usually stationed at `focus_shop` first so Mom finds them immediately!
+    # Put visiting staff from OTHER shops first when a shop is focused (primary use of this dialog!)
     if focus_shop:
-        ordered = sorted(pool_people, key=lambda p: (0 if p["home_shop"] == focus_shop else 1, p["is_pt"], p["employee_no"]))
+        ordered = sorted(pool_people, key=lambda p: (0 if p["home_shop"] != focus_shop else 1, p["home_shop"], p["employee_no"]))
     else:
         ordered = pool_people
     by_emp = {p["employee_no"]: p for p in ordered}
     emp_ids = [p["employee_no"] for p in ordered]
 
-    with st.container(border=True):
-        st.markdown("#### ✏️ 排更／改更／調店")
+    st.caption("用來拉其他分店的同事過來支援、輸入特別上班時間，或排「上午本店 → 下午轉去另一間店」。")
+    c1, c2 = st.columns([1.3, 1.9], vertical_alignment="bottom")
+    picked_emp = c1.selectbox(
+        "👤 選擇同事",
+        emp_ids,
+        format_func=lambda e: (
+            f"{by_emp[e]['display_name']}"
+            + ("（兼職）" if by_emp[e]["is_pt"] else "")
+            + f"（常駐：{short_shop_name(by_emp[e]['home_shop'])}）"
+        ),
+        key=f"dlg-emp-{pool}",
+    )
+    person = by_emp[picked_emp]
 
-        # Step 1 & Step 2
-        c1, c2 = st.columns([1.3, 2.0], vertical_alignment="bottom")
-        picked_emp = c1.selectbox(
-            "① 選同事",
-            emp_ids,
-            format_func=lambda e: (
-                f"{by_emp[e]['display_name']}"
-                + ("（兼職）" if by_emp[e]["is_pt"] else "")
-                + (
-                    f" — 🔄 原駐{_short_shop(by_emp[e]['home_shop'], shop_labels)}"
-                    if (focus_shop and by_emp[e]["home_shop"] and by_emp[e]["home_shop"] != focus_shop)
-                    else f"（{_short_shop(by_emp[e]['home_shop'], shop_labels)}）"
-                )
-            ),
-            key=f"mom-ed-emp-{pool}-{focus_shop or 'all'}",
+    day_isos = [d.isoformat() for d in week_dates]
+    day_lbls = {d.isoformat(): f"週{_WEEKDAYS_ZH[d.weekday()]} {d.month}/{d.day}" for d in week_dates}
+    picked_days = c2.pills(
+        "📅 選擇日期（可多選）",
+        options=day_isos,
+        default=day_isos[:1],
+        format_func=lambda iso: day_lbls[iso],
+        selection_mode="multi",
+        key=f"dlg-days-{pool}-{week_dates[0].isoformat()}",
+    )
+
+    default_shop = focus_shop if (focus_shop in shop_codes) else (person["home_shop"] if person["home_shop"] in shop_codes else shop_codes[0])
+    s1, s2 = st.columns(2)
+    target_shop = s1.selectbox(
+        "🏪 上班分店",
+        shop_codes,
+        index=shop_codes.index(default_shop) if default_shop in shop_codes else 0,
+        format_func=lambda c: shop_labels.get(c, c),
+        key=f"dlg-shop-{pool}",
+    )
+    shift_text = s2.text_input(
+        "⏰ 上班時間（例如 08:45-18:15 或 09:45-13:00）",
+        value=presets[0] if presets else "08:45-18:15",
+        key=f"dlg-time-{pool}",
+    )
+
+    split_shop = ""
+    split_end = ""
+    if pool != "office" and len(shop_codes) > 1:
+        other = [""] + [c for c in shop_codes if c != target_shop]
+        sp1, sp2 = st.columns(2)
+        split_shop = sp1.selectbox(
+            "🔄 下午半日轉去第 2 間分店（選填）",
+            other,
+            format_func=lambda c: "不轉店" if not c else shop_labels.get(c, c),
+            key=f"dlg-split-shop-{pool}",
         )
-        person = by_emp[picked_emp]
+        if split_shop:
+            split_end = sp2.text_input("第 2 間分店收工時間（例如 21:45）", placeholder="21:45", key=f"dlg-split-end-{pool}")
 
-        day_isos = [d.isoformat() for d in week_dates]
-        day_lbls = {d.isoformat(): f"週{_WEEKDAYS_ZH[d.weekday()]} {d.month}/{d.day}" for d in week_dates}
-        picked_days = c2.pills(
-            "② 揀日期（可一次點幾日）",
-            options=day_isos,
-            default=day_isos[:1],
-            format_func=lambda iso: day_lbls[iso],
-            selection_mode="multi",
-            key=f"mom-ed-days-{pool}-{week_dates[0].isoformat()}",
-        )
-
-        # Step 3A: One-tap shift pills (no typing needed!)
-        shift_choices = [*presets[:7], *_SIMPLE_LEAVES, "自訂時間", "清除這格"]
-        picked_shift = st.pills(
-            "③ 揀返工時間或放假",
-            options=shift_choices,
-            default=shift_choices[0],
-            selection_mode="single",
-            key=f"mom-ed-shift-{pool}",
-        ) or shift_choices[0]
-
-        custom_shift = ""
-        if picked_shift == "自訂時間":
-            custom_shift = st.text_input(
-                "輸入時間（例如 08:30-18:00）",
-                placeholder="08:30-18:00",
-                key=f"mom-ed-custom-{pool}",
-            )
-
-        # Step 3B: Shop pills (defaults to focus_shop or person's usual shop — 1 tap to send them to another shop!)
-        default_shop = focus_shop if (focus_shop in shop_codes) else (
-            person["home_shop"] if person["home_shop"] in shop_codes else shop_codes[0]
-        )
-        if pool == "office" or len(shop_codes) <= 1:
-            target_shop = default_shop
-        else:
-            target_shop = st.pills(
-                "🏪 去邊間分店返工？（點其他分店即調店）",
-                options=shop_codes,
-                default=default_shop,
-                format_func=lambda c: _short_shop(c, shop_labels) + (" ★" if c == person["home_shop"] else ""),
-                selection_mode="single",
-                key=f"mom-ed-shop-{pool}-{picked_emp}-{focus_shop or 'all'}",
-            ) or default_shop
-
-        # Quiet optional mid-day transfer & note
-        split_shop = ""
-        split_end = ""
-        note = ""
-        if picked_shift not in set(_SIMPLE_LEAVES) | {"清除這格"}:
-            extra_exp = st.expander("➕ 同日半日轉店／加備註（如有需要才點開）", expanded=False)
-            with extra_exp:
-                if pool != "office" and len(shop_codes) > 1:
-                    other_shops = [""] + [c for c in shop_codes if c != target_shop]
-                    sc1, sc2 = st.columns(2)
-                    split_shop = sc1.selectbox(
-                        "下午轉去第 2 間分店（選填）",
-                        other_shops,
-                        format_func=lambda c: "不轉店" if not c else _short_shop(c, shop_labels),
-                        key=f"mom-ed-split-shop-{pool}",
-                    )
-                    if split_shop:
-                        split_end = sc2.text_input("第 2 間店收工時間（例如 21:45）", placeholder="21:45", key=f"mom-ed-split-end-{pool}")
-                note = st.text_input("備註（選填，例如 補1小時）", placeholder="選填", key=f"mom-ed-note-{pool}")
-
-        if st.button("✅ 儲存更表", type="primary", width="stretch", key=f"mom-ed-save-{pool}"):
-            if not picked_days:
-                st.warning("請先點選至少 1 個日期。")
-                return
-            if picked_shift == "清除這格":
-                final_shift = ""
-            elif picked_shift == "自訂時間":
-                final_shift = custom_shift.strip()
-                if not final_shift:
-                    st.warning("請輸入時間（例如 08:30-18:00）。")
-                    return
-            else:
-                final_shift = picked_shift
-
-            entries = [
-                {
-                    "employee_no": person["employee_no"],
-                    "work_date": iso,
-                    "roster_name": person["roster_name"],
-                    "pool": pool,
-                    "home_shop": person["home_shop"] or target_shop,
-                    "shop_code": target_shop,
-                    "shift_text": final_shift,
-                    "split_shop": split_shop,
-                    "split_end": split_end.strip(),
-                    "note": note.strip(),
-                }
-                for iso in picked_days
-            ]
-            bulk_upsert_shifts(entries)
-            msg = f"已清除 {person['display_name']}（{len(picked_days)} 日）" if not final_shift else f"已儲存 {person['display_name']}（{len(picked_days)} 日 · {final_shift}）"
-            st.toast(msg)
-            st.rerun()
+    if st.button("✅ 儲存並加入更表", type="primary", width="stretch", key=f"dlg-save-{pool}"):
+        if not picked_days:
+            st.warning("請選擇至少 1 個日期。")
+            return
+        if not shift_text.strip():
+            st.warning("請輸入上班時間。")
+            return
+        entries = [
+            {
+                "employee_no": person["employee_no"],
+                "work_date": iso,
+                "roster_name": person["roster_name"],
+                "pool": pool,
+                "home_shop": person["home_shop"] or target_shop,
+                "shop_code": target_shop,
+                "shift_text": shift_text.strip(),
+                "split_shop": split_shop,
+                "split_end": split_end.strip(),
+                "note": "",
+            }
+            for iso in picked_days
+        ]
+        bulk_upsert_shifts(entries)
+        st.toast(f"已安排 {person['display_name']}（{len(picked_days)} 日）。")
+        st.rerun()
 
 
 def page_roster():
@@ -212,21 +332,21 @@ def page_roster():
 
     info, _readonly, _draft, staff_df, _table = _context(payroll=False)
 
-    # Default to NEXT WEEK (Monday..Sunday) — standard weekly scheduling workflow!
+    # Default to NEXT WEEK (Mon..Sun)
     if "roster-monday" not in st.session_state:
         st.session_state["roster-monday"] = next_week_monday().isoformat()
     monday = date.fromisoformat(st.session_state["roster-monday"])
     week_dates = full_week_dates(monday)
-    primary_date = week_dates[3]  # Thursday decides which month the week mostly belongs to
+    primary_date = week_dates[3]
     primary_info = parse_month(f"{primary_date.year:04d}-{primary_date.month:02d}")
 
     page_header(
         "更表排班",
         _week_title(monday),
-        purpose="每週排下星期更表：先按「照抄上星期」，再改動放假或跨店調配，最後複製發去 WhatsApp。",
+        purpose="直接在表格點格子揀更時間、放假或調店，改完即時自動儲存；上方即睇每日人數。",
     )
 
-    # Row 1: Department + Week arrows (super clean & big)
+    # Row 1: Department + Week navigation
     top_l, top_r = st.columns([1.6, 1.8], vertical_alignment="center")
     pool_keys = [k for k, _ in _POOLS]
     pool_labels = dict(_POOLS)
@@ -259,18 +379,18 @@ def page_roster():
     shop_codes = [c for c, _ in pool_shop_list]
     shop_labels = dict(pool_shop_list)
 
-    # Detect each active staff's real usual shop from last 3 months (Oct / Nov / Dec) — resigned staff excluded!
+    # Active staff with real usual shop detected from last 3 months (resigned excluded)
     all_people = active_staff_roster(staff_df, ref_year=info["year"], ref_month=info["month"], lookback_months=3)
     pool_people = [p for p in all_people if p["pool"] == pool]
 
-    # Row 2: Shop picker pills (Big, clear one-tap shop filter!)
+    # Row 2: Shop selector pills
     if len(shop_codes) > 1:
-        shop_opts = ["ALL", *shop_codes]
+        shop_opts = [*shop_codes, "ALL"]
         picked_shop_opt = st.segmented_control(
             "選擇分店",
             options=shop_opts,
             default=shop_codes[0],
-            format_func=lambda c: "全部店一覽" if c == "ALL" else _short_shop(c, shop_labels),
+            format_func=lambda c: "全部店一覽" if c == "ALL" else short_shop_name(c),
             label_visibility="collapsed",
             key=f"mom-shop-{pool}",
         ) or shop_codes[0]
@@ -278,49 +398,45 @@ def page_roster():
     else:
         focus_shop = shop_codes[0]
 
-    # Load this week's shifts (supports weeks crossing month boundaries like Dec 28 – Jan 3!)
+    # Load shifts
     week_shifts = load_shifts(week_dates[0].isoformat(), week_dates[-1].isoformat(), pool=pool)
     month_shifts = load_month_shifts(primary_info["year"], primary_info["month"], pool=pool)
     month_stats = summarize_month_by_employee(month_shifts)
 
-    # Mom's 2 Hero Action Buttons right above the board
-    a1, a2, a3 = st.columns([1.4, 1.4, 1.6])
-    if a1.button("📋 照抄上星期更表", type="primary", width="stretch", key=f"mom-copy-prev-{pool}-{monday.isoformat()}"):
+    # Row 3: 3 simple one-click action buttons
+    b1, b2, b3 = st.columns([1.25, 1.4, 1.25])
+    if b1.button("📋 照抄上星期更表", type="primary", width="stretch", key=f"mom-copy-prev-{pool}-{monday.isoformat()}"):
         prev_mon = monday - timedelta(days=7)
         copied = copy_week(prev_mon, monday, pool=pool, month_filter=None, overwrite=False)
         if copied:
-            st.toast(f"已照抄上星期 {copied} 筆班表！只需改動有變動的日子即可。")
+            st.toast(f"已照抄上星期 {copied} 筆班表！")
             st.rerun()
         else:
-            st.info("上星期暫未有排班資料（或這星期已全部排好）。可先在最下方點「匯入現有 Google Sheets 更表」。")
+            st.info("上星期暫未有排班資料（或這星期已排好）。可按最下方「更多工具 → 匯入本月現有更表」。")
+
+    if b2.button("➕ 調他店同事／自訂時間", width="stretch", key=f"mom-special-{pool}-{focus_shop or 'all'}"):
+        _special_shift_dialog(pool, week_dates, pool_people, pool_shop_list, focus_shop)
 
     wa_toggle_key = f"mom-wa-open-{pool}"
-    if a2.button("📱 複製 WhatsApp 更表", width="stretch", key=f"mom-wa-btn-{pool}"):
+    if b3.button("📱 複製 WhatsApp 更表", width="stretch", key=f"mom-wa-btn-{pool}"):
         st.session_state[wa_toggle_key] = not st.session_state.get(wa_toggle_key, False)
         st.rerun()
 
-    if not week_shifts and a3.button("📥 匯入現有更表（Google Sheets）", width="stretch", key=f"mom-quick-imp-{pool}"):
-        with st.spinner("正在匯入現有更表…"):
-            res = import_month_from_inbox(info, staff_df=staff_df, pool=pool)
-        if res["shifts_imported"]:
-            st.toast(f"已匯入 {res['people_matched']} 位同事、{res['shifts_imported']} 筆班表。")
-            st.rerun()
-        else:
-            st.warning("找不到本月現有更表檔案。")
-
-    # WhatsApp copy-paste drawer when toggled
     if st.session_state.get(wa_toggle_key, False):
         with st.container(border=True):
             wa_shop = focus_shop or st.selectbox(
-                "選擇要發給 WhatsApp 的分店",
+                "選擇分店",
                 shop_codes,
                 format_func=lambda c: shop_labels.get(c, c),
                 key=f"mom-wa-shop-{pool}",
             )
-            st.caption("點右上角複製圖示即可貼到分店 WhatsApp 群組：")
+            st.caption("點右上角複製圖示即可貼去分店 WhatsApp 群組：")
             st.code(format_whatsapp_shop_week(wa_shop, week_dates, week_shifts), language="text")
 
-    # Filter displayed staff for the board: usual staff of `focus_shop` + anyone loaned in this week
+    # Live 7-day headcount strip directly above the editable chart!
+    st.html(render_headcount_strip_html(week_dates, week_shifts, focus_shop=focus_shop))
+
+    # Build rows for direct inline st.data_editor
     if focus_shop:
         loaned_in = {
             r["employee_no"]
@@ -332,23 +448,77 @@ def page_roster():
     else:
         shown_people = pool_people
 
-    # Big, super-readable Weekly Board (with daily headcount row at the bottom!)
-    st.html(
-        render_mom_week_board_html(
-            shown_people,
-            week_dates,
-            week_shifts,
-            month_stats,
-            pool_shop_list,
-            focus_shop=focus_shop,
+    if not shown_people:
+        st.info("此分店目前沒有在職同事。可點上方「➕ 調他店同事」加入支援同事。")
+    else:
+        by_key = {(r["employee_no"], r["work_date"]): r for r in week_shifts}
+        day_cols = [f"週{_WEEKDAYS_ZH[d.weekday()]} {d.month}/{d.day}" for d in week_dates]
+        day_col_to_iso = {col: d.isoformat() for col, d in zip(day_cols, week_dates)}
+        multi_shop = len(pool_shop_list) > 1
+
+        records = []
+        existing_vals = []
+        for person in shown_people:
+            emp = person["employee_no"]
+            home = person["home_shop"]
+            tag_bits = []
+            if person["is_pt"]:
+                tag_bits.append("兼職")
+            if focus_shop and home and home != focus_shop:
+                tag_bits.append(f"原{short_shop_name(home)}")
+            elif not focus_shop and home and multi_shop:
+                tag_bits.append(short_shop_name(home))
+            name_cell = f"{person['display_name']}" + (f" [{'·'.join(tag_bits)}]" if tag_bits else "")
+
+            wk_hrs = 0.0
+            row_dict = {"同事": name_cell}
+            for col_name, d in zip(day_cols, week_dates):
+                srow = by_key.get((emp, d.isoformat()))
+                cell = _cell_display(srow, focus_shop, home, multi_shop)
+                row_dict[col_name] = cell
+                if cell:
+                    existing_vals.append(cell)
+                if srow and srow.get("shift_text") and not is_leave_text(srow["shift_text"]):
+                    if (not focus_shop) or srow.get("shop_code") == focus_shop:
+                        wk_hrs = round(wk_hrs + shift_hours(srow["shift_text"], srow.get("split_end") or ""), 1)
+
+            st_info = month_stats.get(emp, {})
+            rest_days = st_info.get("rest_days", 0)
+            row_dict["休假／工時"] = f"休{rest_days}日 · {wk_hrs:g}h" if person["is_pt"] else f"休{rest_days}/8 · {wk_hrs:g}h"
+            records.append(row_dict)
+
+        grid_df = pd.DataFrame(records)
+        dropdown_opts = _build_dropdown_options(pool, focus_shop, pool_shop_list, existing_vals)
+
+        col_cfg = {
+            "同事": st.column_config.TextColumn("同事", pinned=True, width="medium"),
+            "休假／工時": st.column_config.TextColumn("本月休假／本週工時", width="small"),
+        }
+        for col_name in day_cols:
+            col_cfg[col_name] = st.column_config.SelectboxColumn(
+                col_name,
+                options=dropdown_opts,
+                width="medium",
+            )
+
+        st.caption("💡 **直接點擊下方表格任何一格即可選班次、放假或調店，選完即時自動儲存。**")
+        editor_key = f"roster-grid-{pool}-{focus_shop or 'all'}-{monday.isoformat()}"
+        st.data_editor(
+            grid_df,
+            key=editor_key,
+            hide_index=True,
+            num_rows="fixed",
+            disabled=["同事", "休假／工時"],
+            column_config=col_cfg,
+            width="stretch",
+            height=min(680, 44 + len(records) * 38),
+            on_change=_on_grid_change,
+            args=(editor_key, shown_people, day_col_to_iso, pool, focus_shop, pool_shop_list),
+            alt=f"{pool_labels[pool]} 每週排班表",
         )
-    )
 
-    # 3-Step Simple Editor right below the board
-    _render_simple_editor(pool, week_dates, pool_people, pool_shop_list, focus_shop)
-
-    # Quiet Admin / Payroll Sync Drawer (tucked away cleanly at bottom so Mom isn't overwhelmed!)
-    more = st.expander(f"⚙️ 更多工具（匯入 Google Sheets／下載 Excel／發佈 {primary_info['key']} 給出糧系統）", on_change="rerun")
+    # Quiet Admin / Payroll Sync Drawer at the bottom
+    more = st.expander(f"⚙️ 更多工具（匯入現有 Google Sheets／下載 Excel／發佈 {primary_info['key']} 給出糧系統）", on_change="rerun")
     if more.open:
         with more:
             m1, m2 = st.columns(2)
@@ -394,7 +564,7 @@ def page_roster():
                     "選擇要發佈的分店",
                     options=shop_codes,
                     default=shop_codes,
-                    format_func=lambda c: _short_shop(c, shop_labels),
+                    format_func=lambda c: short_shop_name(c),
                     selection_mode="multi",
                     key=f"mom-pub-shops-{pool}",
                 )
