@@ -33,16 +33,15 @@ def probation_end_date(join_date):
 
 
 def statutory_holidays_for(info, book, join_date=None):
-    """Statutory/general holiday count for one employee in `info`'s month.
+    """Paid holiday count for one employee in `info`'s month.
 
-    Under HK law, non-office employees are only entitled to paid statutory holidays
-    falling on or after completing 3 months of continuous employment (applied from
-    2026-12 onwards so earlier issued slips stay untouched).
+    Under company & HK probation policy, employees (shop, production, and office)
+    are only entitled to paid holidays falling on or after completing 3 months of
+    continuous employment (applied from 2026-12 onwards so earlier issued slips stay untouched).
     """
     days = holiday_days(info["year"], info["month"], book)
     if (
-        book == "admin"
-        or join_date is None
+        join_date is None
         or (int(info["year"]), int(info["month"])) < STATUTORY_PROBATION_FROM
     ):
         return len(days)
@@ -50,6 +49,32 @@ def statutory_holidays_for(info, book, join_date=None):
     if eligible_from is None:
         return len(days)
     return sum(1 for day in days if day >= eligible_from)
+
+
+def unpaid_probation_holidays(info, book, join_date, window=None):
+    """Holiday dates in `info`'s month where an employee is still in 3-month probation (unpaid).
+
+    Only counts dates inside `window` (employed window in the month) so pre-join days
+    already excluded by pro-rata basic salary are never double-deducted.
+    Applied from 2026-12 onwards so earlier issued months stay untouched.
+    """
+    if (
+        join_date is None
+        or (int(info["year"]), int(info["month"])) < STATUTORY_PROBATION_FROM
+    ):
+        return []
+    eligible_from = probation_end_date(join_date)
+    if eligible_from is None:
+        return []
+    days = holiday_days(info["year"], info["month"], book)
+    out = []
+    for day in days:
+        if day >= eligible_from:
+            continue
+        if window is not None and not (window[0] <= day <= window[1]):
+            continue
+        out.append(day)
+    return out
 
 
 STATUTORY = {

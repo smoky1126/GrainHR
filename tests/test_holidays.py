@@ -1,9 +1,16 @@
+from datetime import date
 import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from payroll.core.holidays import GENERAL, STATUTORY, holiday_count
+from payroll.core.holidays import (
+    GENERAL,
+    STATUTORY,
+    holiday_count,
+    statutory_holidays_for,
+    unpaid_probation_holidays,
+)
 
 
 def main():
@@ -30,6 +37,23 @@ def main():
         got = holiday_count({"year": year, "month": month}, book)
         if got != expected:
             raise SystemExit(f"{year}-{month:02d} {book}: {got}, expected {expected}")
+
+    # 3-month probation checks (shop & office from Dec 2026 onwards)
+    dec26 = {"year": 2026, "month": 12}
+    if statutory_holidays_for(dec26, "admin", date(2026, 11, 1)) != 0:
+        raise SystemExit("office probation Dec 2026 should have 0 paid PH")
+    if statutory_holidays_for(dec26, "admin", date(2026, 9, 25)) != 2:
+        raise SystemExit("office post-probation Dec 2026 should have 2 paid PH")
+    unpaid_full = unpaid_probation_holidays(dec26, "admin", date(2026, 11, 1), window=(date(2026, 12, 1), date(2026, 12, 31)))
+    if unpaid_full != [date(2026, 12, 25), date(2026, 12, 26)]:
+        raise SystemExit(f"expected 2 unpaid probation PH, got {unpaid_full}")
+    # Joined Dec 26 -> Dec 25 is outside employed window (already prorated), only Dec 26 deducted
+    unpaid_mid = unpaid_probation_holidays(dec26, "admin", date(2026, 12, 26), window=(date(2026, 12, 26), date(2026, 12, 31)))
+    if unpaid_mid != [date(2026, 12, 26)]:
+        raise SystemExit(f"expected 1 unpaid probation PH for Dec 26 joiner, got {unpaid_mid}")
+    # Earlier issued months <= 2026-11 stay untouched
+    if unpaid_probation_holidays({"year": 2026, "month": 10}, "admin", date(2026, 10, 1)) != []:
+        raise SystemExit("issued Oct 2026 should stay untouched")
     print("holidays ok")
 
 

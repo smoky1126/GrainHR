@@ -11,7 +11,7 @@ from payroll.core.coerce import as_date as _as_date
 from payroll.core.coerce import as_float as _num
 from payroll.core.coerce import as_text as _text
 from payroll.core.coerce import is_blank as _is_blank
-from payroll.core.holidays import holiday_count, statutory_holidays_for
+from payroll.core.holidays import holiday_count, statutory_holidays_for, unpaid_probation_holidays
 from payroll.core.labels import (
     DUPLICATE, LEFT, MANUAL_PAY, NEW_JOINER, NOT_IN_STAFF, NO_ROSTER_NAME,
     VARYING_PAY, chinese_note,
@@ -386,7 +386,15 @@ def price_person(
         detected["unpaid_days"] = _num(detected.get("unpaid_days")) + confirmed_unpaid
         detected["sick_days"] = _num(detected.get("sick_days")) + confirmed_sick
         detected["days_worked"] = _num(detected.get("days_worked")) + confirmed_worked
-    unpaid_days = 0 if left else _picked_number(adj.unpaid_days, detected["unpaid_days"])
+    owner = _varying_pay(record, person.slip_name)
+    joined = _as_date(record.get("join_date")) if record is not None else None
+    office_probation_ph = (
+        unpaid_probation_holidays(info, book, joined, window=window)
+        if (book == "admin" and not left and not owner and not manual_case)
+        else []
+    )
+    default_unpaid_days = _num(detected["unpaid_days"]) + len(office_probation_ph)
+    unpaid_days = 0 if left else _picked_number(adj.unpaid_days, default_unpaid_days)
     sick_days = 0 if left else _picked_number(adj.sick_days, detected["sick_days"])
     sick_hours = 0 if left else _num(adj.get("sick_hours"))
     unpaid = 0 if left else unpaid_amount(full_basic, days, unpaid_days)
@@ -503,11 +511,9 @@ def price_person(
     manual = 0 if left else _num(adj.manual_delta)
     subtotal = round_money(basic + other_income + ot_pay - rent - unpaid - water - electricity) if not left else 0
     # Office staff and owners have no monthly rest-day bank, so days off never carry as a debt.
-    owner = _varying_pay(record, person.slip_name)
     banked = not left and book != "admin" and not owner
     opening_rest = _num(bal.opening_rest) if banked else 0
     entitlement = 0 if left or owner else rest_days_given(book, scheme, person.rest_days_month, info)
-    joined = _as_date(record.get("join_date")) if record is not None else None
     month_start, month_end = _month_bounds(info)
     new_joiner = joined is not None and month_start <= joined <= month_end
     if banked and new_joiner:
@@ -646,6 +652,9 @@ def price_person(
         flags.append("未到最後工作日的更表，先按更表計算，不當作缺卡。")
     if fewer_rest:
         flags.append("上月有病假，本月休假少一天")
+    if office_probation_ph and _is_blank(adj.unpaid_days):
+        ph_txt = "、".join(f"{d.day}/{d.month}" for d in office_probation_ph)
+        flags.append(f"未滿3個月試用期，公眾假期 {ph_txt} 不屬有薪假，已自動扣薪 {len(office_probation_ph)} 日。")
     if pending_absence:
         flags.append("缺勤未確認：" + "、".join(pending_absence))
     if employee_no in duplicate_ids:
