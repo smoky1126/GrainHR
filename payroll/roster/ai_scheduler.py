@@ -492,7 +492,7 @@ Your job is to evaluate whether the schedule is OPTIMAL in real-world operations
 PRIORITY HIERARCHY TO JUDGE BY:
 1. Store manpower & opening/closing coverage first (every shop meets weekday/Sat/Sun/PH targets; full-day or half-day cross-shop subs are welcome).
 2. Shift continuity (NEVER flip AM<->PM mid-streak without a rest day) & fair weekly rest (ideally >=1 rest day per FT staff).
-3. Once manpower is satisfied: smooth OT compensation (keeping exact opening/closing hours), fair double days off (max 2 auto rest days/week spread evenly across local staff — avoid giving one person 3 days off so other local colleagues can enjoy 2 days off too!), and weekly AM<->PM rotation.
+3. Once manpower is satisfied: smooth OT compensation (keeping exact opening/closing hours), fair double days off (max 2 auto rest days/week spread evenly across local staff — give priority to colleagues who did NOT have double rest days or annual leave last week, and avoid giving one person 3 days off), and weekly AM<->PM rotation.
 
 HARD RULES FOR ANY `recommended_tweaks`:
 - NEVER modify any cell listed in `locked_cells`.
@@ -599,6 +599,8 @@ def review_schedule_with_ai(
                 "cross_shop_history": p.get("cross_shop_history") or [],
                 "recent_work_days": p.get("recent_work_days", 0),
                 "last_pol": p["last_week_polarity"],
+                "prev_week_off_days": p.get("prev_week_off_days", 0),
+                "prev_week_had_double_or_al": bool(p.get("prev_week_had_double_or_al", False)),
                 "ot_before_after": [delta.get("ot_before", 0), delta.get("ot_after", 0)],
                 "rest_before_after": [bal.get("rest_remaining"), delta.get("rest_after")],
                 "week": days_compact,

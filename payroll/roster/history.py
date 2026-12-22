@@ -716,15 +716,36 @@ def build_staff_profiles(people, week_dates, *, staff_df=None, rules_by_shop=Non
         pt_top_shifts = [s for s, _ in pt_shifts.most_common(3)]
         pt_avg_days = round(sum(pt_wd.values()) / max(1, len(pt_weeks_seen)), 1) if person.get("is_pt") and pt_weeks_seen else 0.0
 
-        # 2. Last week's dominant AM / PM polarity (for weekly AM <-> PM rotation preference)
+        # 2. Last week's dominant AM / PM polarity AND off-day fairness stats (double rest / annual leave last week)
         prev_pols = Counter()
-        for iso in prev_week_isos:
+        prev_off_indices = []
+        prev_al_days = 0
+        for w_idx, iso in enumerate(prev_week_isos):
             row = emp_hist.get(iso)
             if not row:
                 continue
-            pol = shift_polarity(row.get("shift_text") or "", row.get("split_end") or "")
+            r_txt = str(row.get("shift_text") or "").strip()
+            if is_leave_text(r_txt):
+                prev_off_indices.append(w_idx)
+                if "年假" in r_txt or ("休假" not in r_txt and "病假" not in r_txt):
+                    prev_al_days += 1
+                continue
+            pol = shift_polarity(r_txt, row.get("split_end") or "")
             if pol in {"AM", "PM"}:
                 prev_pols[pol] += 1
+        prev_week_off_days = len(prev_off_indices)
+        prev_week_consec_off = any(b - a == 1 for a, b in zip(prev_off_indices, prev_off_indices[1:]))
+        prev_week_had_double_or_al = bool(prev_week_consec_off or prev_al_days >= 1 or prev_week_off_days >= 3)
+        # Fairness tier (lower = higher priority for extra/double rest this week):
+        # 0 = <=1 off day last week & no annual leave (highest priority!)
+        # 1 = 2 non-consecutive rest days last week (no AL, no consecutive double)
+        # 2 = had consecutive double rest, annual leave, or >=3 off days last week (yield extra rest to teammates first!)
+        if prev_week_had_double_or_al:
+            prev_week_fairness_tier = 2
+        elif prev_week_off_days >= 2:
+            prev_week_fairness_tier = 1
+        else:
+            prev_week_fairness_tier = 0
         if not prev_pols:
             last_week_polarity = ""
         elif prev_pols["AM"] > prev_pols["PM"]:
@@ -767,6 +788,10 @@ def build_staff_profiles(people, week_dates, *, staff_df=None, rules_by_shop=Non
                 "pt_typical_shifts": pt_top_shifts,
                 "pt_avg_days_per_week": pt_avg_days,
                 "last_week_polarity": last_week_polarity,
+                "prev_week_off_days": prev_week_off_days,
+                "prev_week_annual_leave_days": prev_al_days,
+                "prev_week_had_double_or_al": prev_week_had_double_or_al,
+                "prev_week_fairness_tier": prev_week_fairness_tier,
                 "prev_streak_end": {
                     "last_work_date": last_work_date,
                     "last_polarity": last_polarity,

@@ -468,8 +468,11 @@ def solve_retail_schedule(
     def _pick_replacement_rest_day(emp, start_idx):
         c_home = by_emp[emp]["home_shop"]
         h_ft_cnt = sum(1 for x in ft_profiles if x["home_shop"] == c_home)
+        prev_c = int((by_emp[emp].get("prev_streak_end") or {}).get("consecutive_days") or 0)
+        # Never place replacement rest past day (6 - prev_c) or the staff will hit a 6-day cap earlier and get 2 rests!
+        end_idx = min(6, max(start_idx, 6 - prev_c))
         best = None
-        for rep_idx in range(start_idx, 7):
+        for rep_idx in range(start_idx, end_idx + 1):
             rep_iso = ordered_isos[rep_idx]
             if (emp, rep_iso) in assign:
                 continue
@@ -604,6 +607,12 @@ def solve_retail_schedule(
                 score += ft_work_count[emp] * 0.4
                 rem = float((p.get("balance") or {}).get("rest_remaining") or 0.0)
                 score += rem * 0.15
+                # Last-week rest fairness: colleagues who already had double rest or annual leave last week
+                # are slightly preferred to WORK first so teammates who had fewer offs get priority for extra rest!
+                pw_tier = int(p.get("prev_week_fairness_tier") or 0)
+                pw_offs = int(p.get("prev_week_off_days") or 0)
+                if not allow_recall_rest and not allow_cross:
+                    score -= pw_tier * 0.75 + min(pw_offs, 4) * 0.2
                 # OT-aware shift distribution:
                 # - Long/OT-generating shifts (e.g. WC 09:15-20:45 +2h, TKS 08:30-21:15 +3.25h) go to LOWEST OT staff first!
                 # - Short/comp shifts (e.g. TKS 13:00-21:15 -1.25h, JD 09:45-17:00 -2.25h) go to HIGHEST positive OT staff first!
@@ -617,7 +626,8 @@ def solve_retail_schedule(
                         if cur_ot < -0.5:
                             score += abs(cur_ot) * 0.8
                 # Consecutive double-day-off preference: if an eligible local staff rested YESTERDAY
-                # and only has 1 rest day so far (with remaining balance >= 1), gently prefer letting a coworker take today's shift
+                # and only has 1 rest day so far (with remaining balance >= 1), gently prefer letting a coworker take today's shift.
+                # Stronger boost for colleagues who did NOT get double rest / annual leave last week!
                 prev_day_iso = ordered_isos[idx - 1] if idx > 0 else ""
                 is_ml = (p.get("balance") or {}).get("scheme") == "rent"
                 if (
@@ -628,7 +638,7 @@ def solve_retail_schedule(
                     and len(planned_rest[emp]) == 1
                     and (rem - len(planned_rest[emp])) >= 1.0
                 ):
-                    score += 2.2
+                    score += 3.0 if pw_tier == 0 else (2.2 if pw_tier == 1 else 1.2)
                 # In Pass A (home shop), slightly prefer keeping versatile cross-shop travelers free
                 # if a non-traveling home teammate can take the slot!
                 if not allow_cross and (p.get("cross_shop_history") or []):
@@ -1012,8 +1022,11 @@ def solve_retail_schedule(
                 0 if x["employee_no"] in set(constraints.get("prefer_extra_off") or []) else 1,
                 # Local staff (6 base rest days/mo) prioritized ahead of mainland (4 base days/mo)
                 1 if (x.get("balance") or {}).get("scheme") == "rent" else 0,
-                # Fair distribution: staff with fewer rest days so far get priority before anyone gets more
+                # Fair distribution: staff with fewer rest days so far THIS week go first
                 len(planned_rest[x["employee_no"]]),
+                # Last-week fairness: colleagues who did NOT get double rest / annual leave last week go FIRST!
+                int(x.get("prev_week_fairness_tier") or 0),
+                int(x.get("prev_week_off_days") or 0),
                 0 if (prev_iso and prev_iso in planned_rest[x["employee_no"]]) else 1,
                 -float((x.get("balance") or {}).get("rest_remaining") or 0.0),
             ),
@@ -1025,6 +1038,7 @@ def solve_retail_schedule(
             is_mainland = bal.get("scheme") == "rent"
             already_rest = len(planned_rest[emp])
             rem_after = rem - already_rest
+            my_fair_key = (int(p.get("prev_week_fairness_tier") or 0), int(p.get("prev_week_off_days") or 0))
             # Cap automatic rest at 2 days/week for local staff (NEVER push rest balance negative on auto 2nd rest!);
             # Mainland staff (4 base rest days/mo) stay at 1 day/week unless rem_after >= 2.0.
             if is_mainland:
@@ -1033,6 +1047,52 @@ def solve_retail_schedule(
                 allow_extra_off = (already_rest == 0) or (already_rest == 1 and rem_after >= 1.0)
             if emp in set(constraints.get("prefer_extra_off") or []) and already_rest < 3:
                 allow_extra_off = True
+
+            # Fairness yield check: if `emp` is about to take a 2nd rest day (not explicitly requested) AND
+            # had MORE offs / double rest / annual leave last week than a home-shop teammate working today who
+            # only has 1 rest day so far (and spare rest balance), yield today's 2nd rest day to that fairer teammate!
+            if (
+                allow_extra_off
+                and already_rest >= 1
+                and emp not in set(constraints.get("prefer_extra_off") or [])
+                and my_fair_key > (0, 0)
+            ):
+                fair_yield = None
+                for (t_emp, t_iso), t_entry in list(assign.items()):
+                    if t_iso != iso or t_entry["shop_code"] != home or t_entry.get("split_shop"):
+                        continue
+                    if (t_emp, iso) in hard_locked or is_leave_text(t_entry["shift_text"]):
+                        continue
+                    tp = by_emp.get(t_emp)
+                    if not tp or tp["is_pt"]:
+                        continue
+                    t_bal = tp.get("balance") or {}
+                    t_is_ml = t_bal.get("scheme") == "rent"
+                    t_rem = float(t_bal.get("rest_remaining") or 0.0)
+                    t_rest_cnt = len(planned_rest[t_emp])
+                    t_rem_after = t_rem - t_rest_cnt
+                    if t_is_ml and not is_mainland:
+                        continue
+                    can_take = (t_rest_cnt == 0) or (t_rest_cnt == 1 and (t_rem_after >= (2.0 if t_is_ml else 1.0)))
+                    if not can_take:
+                        continue
+                    t_fair_key = (int(tp.get("prev_week_fairness_tier") or 0), int(tp.get("prev_week_off_days") or 0))
+                    if t_rest_cnt >= already_rest and t_fair_key >= my_fair_key:
+                        continue
+                    t_pol = shift_polarity(t_entry["shift_text"], t_entry.get("split_end") or "")
+                    if not _can_work_polarity(emp, idx, t_pol, ordered_isos, assign, p.get("prev_streak_end"), max_streak=6):
+                        continue
+                    y_score = (t_rest_cnt, t_fair_key[0], t_fair_key[1], 0 if (prev_iso and prev_iso in planned_rest[t_emp]) else 1, -t_rem)
+                    if fair_yield is None or y_score < fair_yield[0]:
+                        fair_yield = (y_score, t_emp, t_entry["shift_text"])
+                if fair_yield is not None:
+                    _ys, t_emp, t_shift = fair_yield
+                    _put(emp, iso, home, t_shift)
+                    ft_work_count[emp] += 1
+                    _put(t_emp, iso, by_emp[t_emp]["home_shop"], "休假")
+                    planned_rest[t_emp].add(iso)
+                    ft_work_count[t_emp] = max(0, ft_work_count[t_emp] - 1)
+                    continue
 
             if allow_extra_off:
                 _put(emp, iso, home, "休假")
@@ -1071,6 +1131,8 @@ def solve_retail_schedule(
                 swap_score = (
                     0 if t_rest_cnt == 0 else 1,
                     1 if t_is_mainland else 0,
+                    int(tp.get("prev_week_fairness_tier") or 0),
+                    int(tp.get("prev_week_off_days") or 0),
                     0 if (prev_iso and prev_iso in planned_rest[t_emp]) else 1,
                     -t_rem,
                     0,
