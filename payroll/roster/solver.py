@@ -717,6 +717,8 @@ def solve_retail_schedule(
             unassigned_ft,
             key=lambda x: (
                 0 if x["employee_no"] in set(constraints.get("prefer_extra_off") or []) else 1,
+                # Local staff (6 base rest days/mo) prioritized ahead of mainland (4 base days/mo) for extra days off
+                1 if (x.get("balance") or {}).get("scheme") == "rent" else 0,
                 0 if (prev_iso and prev_iso in planned_rest[x["employee_no"]]) else 1,
                 -float((x.get("balance") or {}).get("rest_remaining") or 0.0),
                 len(planned_rest[x["employee_no"]]),
@@ -724,10 +726,16 @@ def solve_retail_schedule(
         ):
             emp = p["employee_no"]
             home = p["home_shop"]
-            rem = float((p.get("balance") or {}).get("rest_remaining") or 0.0)
+            bal = p.get("balance") or {}
+            rem = float(bal.get("rest_remaining") or 0.0)
+            is_mainland = bal.get("scheme") == "rent"
             already_rest = len(planned_rest[emp])
-            # Grant double day off (2) when rem >= 1.5, or triple day off (3) when rem >= 4.0 (all shops already staffed!)
-            allow_extra_off = (already_rest == 0) or (already_rest == 1 and rem >= 1.5) or (already_rest == 2 and rem >= 4.0)
+            # Local staff (6 base rest days/mo) dispense leftover holidays via double/triple days off;
+            # Mainland staff (4 base rest days/mo) normally take 1 day off/week unless rem >= 3.0.
+            if is_mainland:
+                allow_extra_off = (already_rest == 0) or (already_rest == 1 and rem >= 3.0)
+            else:
+                allow_extra_off = (already_rest == 0) or (already_rest == 1 and rem >= 1.0) or (already_rest == 2 and rem >= 3.5)
             if emp in set(constraints.get("prefer_extra_off") or []) and already_rest < 3:
                 allow_extra_off = True
 
