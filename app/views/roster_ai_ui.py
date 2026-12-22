@@ -18,6 +18,7 @@ from payroll.roster.history import compute_retail_balances, week_holiday_context
 from payroll.roster.store import (
     bulk_save_ot_adjustments,
     is_leave_text,
+    load_shifts,
     load_shop_rules,
     normalize_shift_text,
     save_shop_rule,
@@ -90,29 +91,89 @@ def _text_to_overrides(raw_text):
     return out
 
 
-def _render_preview_table(result, week_dates, pool_people):
+def _render_preview_table(result, week_dates, pool_people, pool_shop_list):
     shifts = result.get("shifts") or []
     deltas = result.get("staff_deltas") or {}
+    daily_cov = result.get("daily_coverage") or {}
     by_key = {(s["employee_no"], s["work_date"]): s for s in shifts}
     day_cols = [f"週{_WEEKDAYS_ZH[d.weekday()]} {d.month}/{d.day}" for d in week_dates]
 
+    # 1. Compact 5-shop daily opening/closing coverage strip so every shop's AM/PM is crystal clear at a glance
+    cov_rows = []
+    for sc, _lbl in pool_shop_list:
+        rec = {"分店": short_shop_name(sc)}
+        for col, d in zip(day_cols, week_dates):
+            c = daily_cov.get(f"{sc}|{d.isoformat()}") or {}
+            cnt = int(c.get("count") or 0)
+            target = int(c.get("min_target") or 0)
+            am = int(c.get("am") or 0)
+            pm = int(c.get("pm") or 0)
+            lng = int(c.get("long") or 0)
+            ok = cnt >= target and (am + lng) >= 1 and (pm + lng) >= 1
+            icon = "✅" if ok else "⚠️"
+            detail = f"{am}早{pm}夜" + (f"{lng}長" if lng else "")
+            rec[col] = f"{icon} {cnt}人（{detail}）"
+        cov_rows.append(rec)
+    if cov_rows:
+        st.markdown("**🏪 5 店每日開關舖人手一覽**")
+        st.dataframe(
+            pd.DataFrame(cov_rows),
+            hide_index=True,
+            width="stretch",
+            height=min(240, 40 + len(cov_rows) * 35),
+        )
+
+    # 2. Shop filter pills (shows home staff + visiting cross-shop subs together per shop!)
+    shop_codes = [c for c, _ in pool_shop_list]
+    picked_shop = st.segmented_control(
+        "按分店預覽（含跨店支援同事）",
+        options=["ALL", *shop_codes],
+        default="ALL",
+        format_func=lambda c: "全部 5 店" if c == "ALL" else short_shop_name(c),
+        key=f"ai-prev-shop-{week_dates[0].isoformat()}",
+    ) or "ALL"
+    focus_sc = None if picked_shop == "ALL" else picked_shop
+
+    if focus_sc:
+        visiting = {
+            s["employee_no"]
+            for s in shifts
+            if not is_leave_text(s.get("shift_text") or "")
+            and (s.get("shop_code") == focus_sc or s.get("split_shop") == focus_sc)
+        }
+        shown = [p for p in pool_people if p["home_shop"] == focus_sc or p["employee_no"] in visiting]
+        shown.sort(key=lambda p: (0 if p["home_shop"] == focus_sc else 1, p["is_pt"], p["employee_no"]))
+    else:
+        shown = pool_people
+
     rows = []
-    for p in pool_people:
+    for p in shown:
         emp = p["employee_no"]
         d_info = deltas.get(emp) or {}
         home = p["home_shop"]
-        tag = "兼職" if p["is_pt"] else short_shop_name(home)
+        if focus_sc and home != focus_sc:
+            tag = f"原{short_shop_name(home)}" + ("·兼職" if p["is_pt"] else "")
+        else:
+            tag = "兼職" if p["is_pt"] else short_shop_name(home)
         rec = {"同事": f"{p['display_name']} [{tag}]"}
         for col, d in zip(day_cols, week_dates):
             s = by_key.get((emp, d.isoformat()))
             if not s or not s.get("shift_text"):
                 rec[col] = ""
             elif is_leave_text(s["shift_text"]):
-                rec[col] = s["shift_text"]
+                rec[col] = "" if (focus_sc and home != focus_sc) else s["shift_text"]
             else:
                 sc = s.get("shop_code") or home
-                prefix = f"🔄{short_shop_name(sc)} " if (home and sc != home) else f"{short_shop_name(sc)} "
-                rec[col] = f"{prefix}{s['shift_text']}"
+                if focus_sc:
+                    if sc == focus_sc:
+                        rec[col] = f"🔄 {s['shift_text']}" if home != focus_sc else s["shift_text"]
+                    elif s.get("split_shop") == focus_sc:
+                        rec[col] = f"⚡半日←{short_shop_name(sc)} -{s.get('split_end') or ''}"
+                    else:
+                        rec[col] = f"🔄 去{short_shop_name(sc)} {s['shift_text']}"
+                else:
+                    prefix = f"🔄{short_shop_name(sc)} " if (home and sc != home) else f"{short_shop_name(sc)} "
+                    rec[col] = f"{prefix}{s['shift_text']}"
         if p["is_pt"]:
             rec["OT／休假變化"] = f"{d_info.get('week_hours', 0):g}h"
         else:
@@ -270,7 +331,7 @@ def render_retail_ai_panel(week_dates, pool_people, pool_shop_list, staff_df, pa
                 st.caption("✅ 所有硬性規則（零撞更、保留鎖定假期、早夜更連續不亂轉、每店開關舖人手）全部通過！")
 
             st.markdown("**📋 預覽全 5 店新更表**")
-            _render_preview_table(res, week_dates, pool_people)
+            _render_preview_table(res, week_dates, pool_people, pool_shop_list)
 
             a1, a2 = st.columns([1.8, 1.0])
             if a1.button("✅ 套用到下星期更表", type="primary", width="stretch", key=f"ai-apply-{task_id}"):
@@ -294,12 +355,18 @@ def render_retail_ai_panel(week_dates, pool_people, pool_shop_list, staff_df, pa
             height=90,
             key=f"ai-notes-{week_start.isoformat()}",
         )
+        existing_week = load_shifts(week_start.isoformat(), week_end.isoformat(), pool="retail")
+        existing_work_cnt = sum(1 for r in existing_week if r.get("shift_text") and not is_leave_text(r["shift_text"]))
         keep_work = st.toggle(
             "只補空白格（保留主表格已填好的班次及假期）",
-            value=True,
+            value=(existing_work_cnt == 0),
             key=f"ai-keep-work-{week_start.isoformat()}",
             help="關閉後會重新編排整週上班班次，但所有「休假／年假／病假」仍會強制保留。",
         )
+        if existing_work_cnt > 0 and keep_work:
+            st.warning(f"⚠️ 下星期表格目前已有 {existing_work_cnt} 格上班班次——開啟「只補空白格」不會覆蓋舊班次。如需重新生成，請關閉上方開關（假期仍會強制保留）。")
+        elif existing_work_cnt > 0 and not keep_work:
+            st.caption(f"🔄 偵測到下星期已有 {existing_work_cnt} 格班次，已預設切換為「整週重新排班（保留所有假期）」。")
 
         if st.button("✨ 開始 AI 智能排班", type="primary", width="stretch", key=f"ai-go-{week_start.isoformat()}"):
             new_id = submit_roster_ai_job(
