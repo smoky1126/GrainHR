@@ -10,6 +10,7 @@ from app.views.roster_board import short_shop_name
 from payroll.core.settings import shop_label
 from payroll.roster.ai_scheduler import (
     apply_ai_schedule,
+    build_locked_cells,
     clear_roster_ai_job,
     get_roster_ai_job,
     submit_roster_ai_job,
@@ -413,6 +414,41 @@ def render_retail_ai_panel(week_dates, pool_people, pool_shop_list, staff_df, pa
             key=f"ai-auto-pt-{week_start.isoformat()}",
             help="如果兼職同事仲未報更，可以關閉此項先用全職排好基本更表；之後兼職報更再補入並讓本地全職多放假。",
         )
+
+        # Show exact locked manual PT shifts & leaves right inside the generation box so there is zero confusion!
+        by_emp_map = {p["employee_no"]: p for p in pool_people}
+        pt_emp_set = {p["employee_no"] for p in pool_people if p.get("is_pt") and p["home_shop"] in set(picked_shops)}
+        preview_locked = build_locked_cells(
+            existing_week,
+            keep_existing_work=(mode == "fill_blanks"),
+            keep_regular_rest=(mode != "fresh_all"),
+            pt_emps=pt_emp_set,
+        )
+        if preview_locked:
+            locked_pt_tags = []
+            locked_leave_tags = []
+            locked_ft_work_cnt = 0
+            for (emp, iso), cell in sorted(preview_locked.items(), key=lambda kv: (kv[0][1], kv[0][0])):
+                person = by_emp_map.get(emp)
+                pname = person["display_name"] if person else emp
+                stxt = cell["shift_text"]
+                wd_zh = _WEEKDAYS_ZH[pd.Timestamp(iso).weekday()]
+                if is_leave_text(stxt):
+                    locked_leave_tags.append(f"{pname} {iso[5:]}（週{wd_zh}）{stxt}")
+                elif emp in pt_emp_set:
+                    sname = short_shop_name(cell["shop_code"])
+                    locked_pt_tags.append(f"{pname} {iso[5:]}（週{wd_zh}）{sname} {stxt}")
+                else:
+                    locked_ft_work_cnt += 1
+            parts = []
+            if locked_pt_tags:
+                parts.append("👤 **已鎖定兼職更**：" + "、".join(locked_pt_tags[:12]) + (f" …共 {len(locked_pt_tags)} 格" if len(locked_pt_tags) > 12 else ""))
+            if locked_leave_tags:
+                parts.append("🌴 **已鎖定假期**：" + "、".join(locked_leave_tags[:12]) + (f" …共 {len(locked_leave_tags)} 格" if len(locked_leave_tags) > 12 else ""))
+            if locked_ft_work_cnt:
+                parts.append(f"📌 **已鎖定現有全職班次**：{locked_ft_work_cnt} 格")
+            if parts:
+                st.info("🔒 **今次排班會自動保留以下項目（唔使重打）：**\n\n" + "\n\n".join(parts))
 
         if st.button(
             "✨ 開始 AI 智能排班",
