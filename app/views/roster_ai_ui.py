@@ -357,16 +357,24 @@ def render_retail_ai_panel(week_dates, pool_people, pool_shop_list, staff_df, pa
         )
         existing_week = load_shifts(week_start.isoformat(), week_end.isoformat(), pool="retail")
         existing_work_cnt = sum(1 for r in existing_week if r.get("shift_text") and not is_leave_text(r["shift_text"]))
-        keep_work = st.toggle(
-            "只補空白格（保留主表格已填好的班次及假期）",
-            value=(existing_work_cnt == 0),
-            key=f"ai-keep-work-{week_start.isoformat()}",
-            help="關閉後會重新編排整週上班班次，但所有「休假／年假／病假」仍會強制保留。",
-        )
-        if existing_work_cnt > 0 and keep_work:
-            st.warning(f"⚠️ 下星期表格目前已有 {existing_work_cnt} 格上班班次——開啟「只補空白格」不會覆蓋舊班次。如需重新生成，請關閉上方開關（假期仍會強制保留）。")
-        elif existing_work_cnt > 0 and not keep_work:
-            st.caption(f"🔄 偵測到下星期已有 {existing_work_cnt} 格班次，已預設切換為「整週重新排班（保留所有假期）」。")
+        mode_opts = ("fill_blanks", "keep_all_leaves", "fresh_all")
+        mode_labels = {
+            "fill_blanks": "只補空白格（保留已填班次及假期）",
+            "keep_all_leaves": "重排上班（保留全部休假／年假）",
+            "fresh_all": "整週重新排班（只保留年假／病假）",
+        }
+        default_mode = "fresh_all" if existing_work_cnt > 0 else "fill_blanks"
+        mode = st.segmented_control(
+            "排班模式",
+            options=mode_opts,
+            default=default_mode,
+            format_func=lambda k: mode_labels[k],
+            key=f"ai-mode-{week_start.isoformat()}",
+        ) or default_mode
+        if existing_work_cnt > 0 and mode == "fresh_all":
+            st.caption(f"🔄 偵測到下星期已有 {existing_work_cnt} 格舊班次，已切換為「整週重新排班」（自動重排例假休假，仍強制保留年假／病假／勞工假）。")
+        elif existing_work_cnt > 0 and mode == "fill_blanks":
+            st.warning(f"⚠️ 下星期已有 {existing_work_cnt} 格上班班次——「只補空白格」不會覆蓋舊班次。")
 
         if st.button("✨ 開始 AI 智能排班", type="primary", width="stretch", key=f"ai-go-{week_start.isoformat()}"):
             new_id = submit_roster_ai_job(
@@ -374,7 +382,8 @@ def render_retail_ai_panel(week_dates, pool_people, pool_shop_list, staff_df, pa
                 pool_people,
                 staff_df=staff_df,
                 user_instructions=notes,
-                keep_existing_work=keep_work,
+                keep_existing_work=(mode == "fill_blanks"),
+                keep_regular_rest=(mode != "fresh_all"),
             )
             st.session_state[task_key] = new_id
             st.rerun()

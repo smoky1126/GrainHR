@@ -85,11 +85,13 @@ def _expected_min_headcount(rule, day_type):
     return int(rule.get("min_weekday") or 2)
 
 
-def build_locked_cells(existing_shifts, *, keep_existing_work=True):
+def build_locked_cells(existing_shifts, *, keep_existing_work=True, keep_regular_rest=True):
     """Build dict {(employee_no, work_date): shift_dict} that AI must preserve verbatim.
 
-    Leaves (`休假`, `年假`, `病假`, etc.) are ALWAYS locked. Working shifts are locked when
-    `keep_existing_work=True`.
+    - Special leaves (`年假`, `病假`, `勞工假`, `生日假`, `無薪假`) are ALWAYS locked.
+    - Regular `休假` is locked when `keep_regular_rest=True` (unless tagged `note == 'ai'` from a prior AI run
+      while `keep_existing_work=False`).
+    - Working shifts are locked when `keep_existing_work=True`.
     """
     locked = {}
     for row in existing_shifts or []:
@@ -98,7 +100,16 @@ def build_locked_cells(existing_shifts, *, keep_existing_work=True):
         txt = str(row.get("shift_text") or "").strip()
         if not emp or not iso or not txt:
             continue
-        if is_leave_text(txt) or keep_existing_work:
+        note = str(row.get("note") or "").strip()
+        is_leave = is_leave_text(txt)
+        is_regular_rest = is_leave and ("休假" in txt)
+        if is_leave and not is_regular_rest:
+            should_lock = True
+        elif is_regular_rest:
+            should_lock = keep_existing_work or (keep_regular_rest and note != "ai")
+        else:
+            should_lock = keep_existing_work
+        if should_lock:
             locked[(emp, iso)] = {
                 "employee_no": emp,
                 "work_date": iso,
@@ -106,7 +117,7 @@ def build_locked_cells(existing_shifts, *, keep_existing_work=True):
                 "shift_text": normalize_shift_text(txt),
                 "split_shop": str(row.get("split_shop") or "").strip(),
                 "split_end": str(row.get("split_end") or "").strip(),
-                "note": str(row.get("note") or "").strip(),
+                "note": note,
             }
     return locked
 
@@ -692,6 +703,7 @@ def run_retail_ai_schedule(
     staff_df=None,
     user_instructions="",
     keep_existing_work=True,
+    keep_regular_rest=True,
     shop_rules=None,
     enable_ai_review=True,
     cfg=None,
@@ -717,7 +729,11 @@ def run_retail_ai_schedule(
         raise ValueError("目前沒有在職的零售部同事，無法進行排班。")
 
     existing_week = load_shifts(week_dates[0].isoformat(), week_dates[-1].isoformat(), pool="retail")
-    locked_cells = build_locked_cells(existing_week, keep_existing_work=keep_existing_work)
+    locked_cells = build_locked_cells(
+        existing_week,
+        keep_existing_work=keep_existing_work,
+        keep_regular_rest=keep_regular_rest,
+    )
     hist_shifts = load_historical_shifts(retail_people, pool="retail", up_to_date=week_dates[0] - timedelta(days=1))
     profiles = build_staff_profiles(
         retail_people,
@@ -856,7 +872,13 @@ def apply_ai_schedule(result, *, who=""):
     shifts = (result or {}).get("shifts") or []
     if not shifts:
         return 0
-    return bulk_upsert_shifts(shifts, who=who or actor() or "ai-roster")
+    tagged = []
+    for s in shifts:
+        item = dict(s)
+        if "休假" in str(item.get("shift_text") or "") and not str(item.get("note") or "").strip():
+            item["note"] = "ai"
+        tagged.append(item)
+    return bulk_upsert_shifts(tagged, who=who or actor() or "ai-roster")
 
 
 def _prune_jobs_locked():
@@ -873,6 +895,7 @@ def submit_roster_ai_job(
     staff_df=None,
     user_instructions="",
     keep_existing_work=True,
+    keep_regular_rest=True,
     shop_rules=None,
     cfg=None,
     transport=None,
@@ -907,6 +930,7 @@ def submit_roster_ai_job(
                 staff_df=staff_df,
                 user_instructions=user_instructions,
                 keep_existing_work=keep_existing_work,
+                keep_regular_rest=keep_regular_rest,
                 shop_rules=shop_rules,
                 cfg=cfg,
                 transport=transport,

@@ -813,6 +813,77 @@ def solve_retail_schedule(
                 _put(emp, iso, home, "休假")
                 planned_rest[emp].add(iso)
 
+        # Pass F (Open/Close Emergency Guarantee): Ensure NO shop is ever left with 0 AM openers or 0 PM closers!
+        # Only triggers if a shop literally cannot open or close (e.g. both home staff & regular travelers locked off).
+        for sc in shop_codes:
+            workers = [
+                e for (oe, od), e in assign.items()
+                if od == iso and not is_leave_text(e["shift_text"]) and (e["shop_code"] == sc or e.get("split_shop") == sc)
+            ]
+            pols = [shift_polarity(e["shift_text"], e.get("split_end") or "") for e in workers]
+            missing_pols = []
+            if not any(x in {"AM", "LONG"} for x in pols):
+                missing_pols.append("AM")
+            if not any(x in {"PM", "LONG"} for x in pols):
+                missing_pols.append("PM")
+            if not missing_pols:
+                continue
+            day_slots = _slots_for_day(shop_rules[sc], dtype)
+            for mpol in missing_pols:
+                target_slot = next((sl for sl in day_slots if _slot_polarity(sl) == mpol), None)
+                if not target_slot:
+                    continue
+                # Try 1: Move a surplus worker from an overstaffed shop (tier 0: strict travelers to sc,
+                # tier 1: other mobile rovers with cross_shop_history, tier 2: last-resort stationary FT)
+                # Try 2: Recall a non-locked rest day (same priority order)
+                filled = False
+                for tier in (0, 1, 2):
+                    if filled:
+                        break
+                    for donor_sc in shop_codes:
+                        if donor_sc == sc or filled:
+                            continue
+                        d_min = max(1, _min_for_day(shop_rules[donor_sc], dtype) + extra_need.get((donor_sc, iso), 0))
+                        d_workers = [
+                            e for (oe, od), e in assign.items()
+                            if od == iso and not is_leave_text(e["shift_text"]) and e["shop_code"] == donor_sc
+                        ]
+                        if len(d_workers) <= d_min:
+                            continue
+                        for de in d_workers:
+                            d_emp = de["employee_no"]
+                            if (d_emp, iso) in hard_locked or by_emp[d_emp]["is_pt"]:
+                                continue
+                            dp = by_emp[d_emp]
+                            c_hist = dp.get("cross_shop_history") or []
+                            if tier == 0 and sc not in c_hist:
+                                continue
+                            if tier == 1 and not c_hist:
+                                continue
+                            rem_w = [x for x in d_workers if x["employee_no"] != d_emp]
+                            rem_p = [shift_polarity(x["shift_text"], x.get("split_end") or "") for x in rem_w]
+                            if not any(x in {"AM", "LONG"} for x in rem_p) or not any(x in {"PM", "LONG"} for x in rem_p):
+                                continue
+                            if not _can_work_polarity(d_emp, idx, mpol, ordered_isos, assign, dp.get("prev_streak_end"), max_streak=6):
+                                continue
+                            _put(d_emp, iso, sc, target_slot["time"])
+                            filled = True
+                            break
+                if not filled:
+                    # Prefer recalling home FT -> strict travelers -> other mobile rovers -> last-resort FT
+                    cands = (
+                        _eligible_ft(sc, mpol, allow_cross=False, allow_recall_rest=True, max_streak=6)
+                        or _eligible_ft(sc, mpol, allow_cross=True, require_travel_history=True, allow_recall_rest=True, max_streak=6)
+                        or [c for c in _eligible_ft(sc, mpol, allow_cross=True, require_travel_history=False, allow_recall_rest=True, max_streak=6) if by_emp[c[1]].get("cross_shop_history")]
+                        or _eligible_ft(sc, mpol, allow_cross=True, require_travel_history=False, allow_recall_rest=True, max_streak=6)
+                        or _eligible_ft(sc, mpol, allow_cross=True, require_travel_history=False, allow_recall_rest=True, max_streak=7)
+                    )
+                    if cands:
+                        chosen = cands[0][1]
+                        planned_rest[chosen].discard(iso)
+                        _put(chosen, iso, sc, target_slot["time"])
+                        ft_work_count[chosen] += 1
+
     # 7. Priority 3 — Opportunistic OT Compensation (ONLY on quieter slots, NEVER reducing headcount!)
     ot_running = {
         p["employee_no"]: float((p.get("balance") or {}).get("ot_balance") or 0.0)
