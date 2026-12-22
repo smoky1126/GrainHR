@@ -736,10 +736,64 @@ def solve_retail_schedule(
                 planned_rest[emp].add(iso)
                 continue
 
-            # Otherwise assign them a helpful shift at their home shop (respecting streak continuity!)
+            # Surplus rover holiday-cover swap: if this staff has low/negative rest remaining
+            # (e.g. mainland staff with 4 rest days/month) and travels to other shops, send them
+            # to sub for a colleague at those shops who has higher `rest_remaining` (or 0 rest days)
+            # instead of piling extra headcount onto their already-full home shop!
+            subbed_for_holiday = False
+            travel_targets = p.get("cross_shop_history") or []
+            if travel_targets:
+                best_swap = None
+                for target_sc in travel_targets:
+                    for (t_emp, t_iso), t_entry in list(assign.items()):
+                        if t_iso != iso or t_entry["shop_code"] != target_sc:
+                            continue
+                        if (t_emp, iso) in hard_locked or is_leave_text(t_entry["shift_text"]):
+                            continue
+                        tp = by_emp.get(t_emp)
+                        if not tp or tp["is_pt"]:
+                            continue
+                        t_rem = float((tp.get("balance") or {}).get("rest_remaining") or 0.0)
+                        t_rest_cnt = len(planned_rest[t_emp])
+                        # Only swap to give a colleague rest when they genuinely have rest entitlement to use
+                        # (more rest remaining than the rover, or 0 rest days so far)
+                        can_rest_target = (
+                            (t_rest_cnt == 0)
+                            or (t_rest_cnt == 1 and t_rem >= 1.5 and t_rem > rem)
+                            or (t_rest_cnt == 2 and t_rem >= 4.0 and t_rem > rem)
+                        )
+                        if not can_rest_target:
+                            continue
+                        t_pol = shift_polarity(t_entry["shift_text"], t_entry.get("split_end") or "")
+                        if not _can_work_polarity(emp, idx, t_pol, ordered_isos, assign, p.get("prev_streak_end"), max_streak=6):
+                            continue
+                        # Prefer freeing colleagues with 0 rest first, then consecutive rest, then highest rest_remaining
+                        swap_score = (
+                            0 if t_rest_cnt == 0 else 1,
+                            0 if (prev_iso and prev_iso in planned_rest[t_emp]) else 1,
+                            -t_rem,
+                            t_rest_cnt,
+                            travel_targets.index(target_sc),
+                        )
+                        if best_swap is None or swap_score < best_swap[0]:
+                            best_swap = (swap_score, t_emp, target_sc, t_entry["shift_text"])
+                if best_swap is not None:
+                    _sc_val, t_emp, target_sc, t_shift = best_swap
+                    _put(emp, iso, target_sc, t_shift)
+                    ft_work_count[emp] += 1
+                    _put(t_emp, iso, by_emp[t_emp]["home_shop"], "休假")
+                    planned_rest[t_emp].add(iso)
+                    ft_work_count[t_emp] = max(0, ft_work_count[t_emp] - 1)
+                    subbed_for_holiday = True
+            if subbed_for_holiday:
+                continue
+
+            # Otherwise assign them a helpful shift at their home shop (respecting target_pol & streak continuity!)
             home_slots = _slots_for_day(shop_rules.get(home, {}), dtype)
+            want_pol = target_pol.get(emp, "AM")
+            ordered_home = sorted(home_slots, key=lambda sl: 0 if _slot_polarity(sl) == want_pol else 1)
             picked_time = ""
-            for sl in home_slots:
+            for sl in ordered_home:
                 spol = _slot_polarity(sl)
                 if _can_work_polarity(emp, idx, spol, ordered_isos, assign, p.get("prev_streak_end"), max_streak=6):
                     picked_time = sl["time"]
