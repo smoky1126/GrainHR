@@ -287,7 +287,7 @@ class TestRetailAIRoster(unittest.TestCase):
         self.assertIn("早／夜連更", joined)
         self.assertIn("空店警告", joined)
 
-    def test_end_to_end_ai_schedule_auto_repairs_and_applies(self):
+    def test_end_to_end_hybrid_solver_and_cantonese_note_parser(self):
         self._seed_balances_and_pay_table()
         people, staff_df = self._sample_people_and_staff()
         week = full_week_dates(date(2026, 12, 28))
@@ -300,60 +300,57 @@ class TestRetailAIRoster(unittest.TestCase):
         rules = {self.s1: load_shop_rules("retail", shop_codes=[self.s1])[self.s1]}
         calls = []
 
-        def _make_clean_week():
-            out = []
-            for d in week:
-                iso = d.isoformat()
-                out.append({"employee_no": "R001", "work_date": iso, "shop_code": self.s1, "shift_text": "07:45-17:15"})
-                if iso == "2026-12-29":
-                    out.append({"employee_no": "R002", "work_date": iso, "shop_code": self.s1, "shift_text": "年假"})
-                    out.append({"employee_no": "ESL001", "work_date": iso, "shop_code": self.s1, "shift_text": "11:45-21:15"})
-                else:
-                    out.append({"employee_no": "R002", "work_date": iso, "shop_code": self.s1, "shift_text": "11:45-21:15"})
-                    out.append({"employee_no": "ESL001", "work_date": iso, "shop_code": self.s1, "shift_text": "休假"})
-            return out
-
-        def fake_transport(_url, _token, body):
+        def fake_note_transport(_url, _token, body):
             calls.append(body)
-            if len(calls) == 1:
-                # Pass 1 intentionally tampers with locked cell to trigger automatic repair retry!
-                bad = _make_clean_week()
-                for item in bad:
-                    if item["employee_no"] == "R002" and item["work_date"] == "2026-12-29":
-                        item["shift_text"] = "11:45-21:15"
-                return _vertex_ok({"shifts": bad, "summary_zh": "初稿"})
-            # Pass 2 returns clean repaired schedule
             return _vertex_ok({
-                "shifts": _make_clean_week(),
-                "ot_adjustments_summary": ["甲一維持正常工時"],
-                "rest_balance_summary": ["已保留乙二 12/29 年假"],
-                "cross_shop_summary": ["丙三 12/29 支援本店"],
-                "warnings": [],
-                "summary_zh": "已為你安排下星期更表並保留所有假期。",
+                "force_off": [{"employee_no": "ESL001", "work_date": "2026-12-31", "leave": "休假"}],
+                "force_shift": [],
+                "extra_headcount": [],
+                "prefer_extra_off": ["R001"],
+                "notes_parsed_zh": ["丙三 12/31 放假"],
             })
 
         cfg = {"project": "demo-proj", "location": "global", "model": "gemini-helium", "fallback_model": "gemini-4-hydrogen"}
+
+        # 1. No notes -> instant pure Python solver (0 AI calls, 0 critical violations, locked 年假 preserved!)
+        res_fast = run_retail_ai_schedule(
+            week,
+            people[:3],
+            staff_df=staff_df,
+            user_instructions="",
+            keep_existing_work=True,
+            shop_rules=rules,
+            cfg=cfg,
+            transport=fake_note_transport,
+        )
+        self.assertEqual(len(calls), 0)
+        self.assertEqual(res_fast["critical_violations"], [])
+        self.assertIn("Python Solver", res_fast["model"])
+
+        # 2. With Cantonese notes -> 1 tiny AI constraint parse call + Python solver
         res = run_retail_ai_schedule(
             week,
             people[:3],
             staff_df=staff_df,
-            user_instructions="12/29 乙二年假",
+            user_instructions="丙三 12/31 唔返，甲一有餘假可多放一日",
             keep_existing_work=True,
             shop_rules=rules,
             cfg=cfg,
-            transport=fake_transport,
+            transport=fake_note_transport,
         )
-        self.assertTrue(res["retried"])
-        self.assertEqual(len(calls), 2)
+        self.assertEqual(len(calls), 1)
         self.assertEqual(res["critical_violations"], [])
-        self.assertIn("已為你安排", res["summary_zh"])
+        self.assertIn("gemini-helium", res["model"])
+        self.assertIn("丙三 12/31 放假", res["summary_zh"])
 
-        # Apply to SQLite and verify persistence
+        # Apply to SQLite and verify BOTH pre-locked 年假 and Cantonese-parsed 12/31 休假 persisted!
         written = apply_ai_schedule(res, who="tester")
         self.assertGreater(written, 0)
         stored = load_shifts(week[0].isoformat(), week[-1].isoformat(), pool="retail")
         r002_dec29 = next(s for s in stored if s["employee_no"] == "R002" and s["work_date"] == "2026-12-29")
+        esl_dec31 = next(s for s in stored if s["employee_no"] == "ESL001" and s["work_date"] == "2026-12-31")
         self.assertEqual(r002_dec29["shift_text"], "年假")
+        self.assertEqual(esl_dec31["shift_text"], "休假")
 
         # Async background job queue works end-to-end
         tid = submit_roster_ai_job(
@@ -362,11 +359,11 @@ class TestRetailAIRoster(unittest.TestCase):
             staff_df=staff_df,
             shop_rules=rules,
             cfg=cfg,
-            transport=lambda u, t, b: _vertex_ok({"shifts": _make_clean_week(), "summary_zh": "背景完成"}),
+            transport=fake_note_transport,
         )
         job = wait_for_roster_ai_job(tid, timeout=5.0)
         self.assertEqual(job["status"], "done")
-        self.assertEqual(job["result"]["summary_zh"], "背景完成")
+        self.assertEqual(job["result"]["critical_violations"], [])
 
     def test_roster_ui_renders_ai_button_for_hr_and_admin(self):
         from streamlit.testing.v1 import AppTest
