@@ -402,6 +402,13 @@ def render_retail_ai_panel(week_dates, pool_people, pool_shop_list, staff_df, pa
         elif existing_work_cnt > 0 and mode == "fill_blanks":
             st.warning(f"⚠️ 所選分店下星期已有 {existing_work_cnt} 格上班班次——「只補空白格」不會覆蓋舊班次。")
 
+        auto_pt = st.toggle(
+            "自動按習慣預排兼職（關閉＝先排全職，只用已報更的兼職）",
+            value=True,
+            key=f"ai-auto-pt-{week_start.isoformat()}",
+            help="如果兼職同事仲未報更，可以關閉此項先用全職排好基本更表；之後兼職報更再補入並讓本地全職多放假。",
+        )
+
         if st.button(
             "✨ 開始 AI 智能排班",
             type="primary",
@@ -417,6 +424,7 @@ def render_retail_ai_panel(week_dates, pool_people, pool_shop_list, staff_df, pa
                 keep_existing_work=(mode == "fill_blanks"),
                 keep_regular_rest=(mode != "fresh_all"),
                 selected_shops=list(picked_shops),
+                auto_fill_pt=auto_pt,
             )
             st.session_state[task_key] = new_id
             st.rerun()

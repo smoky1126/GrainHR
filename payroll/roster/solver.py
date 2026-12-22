@@ -282,6 +282,7 @@ def solve_retail_schedule(
         or any((p["employee_no"], iso) in hard_locked for iso in ordered_isos)
     ]
     pt_exact = set(str(e).strip() for e in (constraints.get("pt_exact_schedule") or []) if str(e).strip())
+    auto_fill_pt = bool(constraints.get("auto_fill_pt", True))
     pt_days_used = defaultdict(int)
     for p in active_pt_profiles:
         emp = p["employee_no"]
@@ -291,8 +292,8 @@ def solve_retail_schedule(
         for iso in ordered_isos:
             if (emp, iso) in assign and not is_leave_text(assign[(emp, iso)]["shift_text"]):
                 pt_days_used[emp] += 1
-        if emp in pt_exact:
-            # Mom explicitly provided this PT's shifts for the week; never auto-add extra days
+        if (not auto_fill_pt) or (emp in pt_exact):
+            # Only use explicitly entered/provided shifts for this PT; do not auto-guess extra days
             for iso in ordered_isos:
                 if (emp, iso) not in assign:
                     pt_blocked.add((emp, iso))
@@ -716,19 +717,21 @@ def solve_retail_schedule(
             shop_open_slots[sc] = still_open
 
         # Pass E (Priority 3 — Surplus FT staff): Any FT staff still unassigned today!
-        # All 5 shops' required manpower today is ALREADY satisfied -> genuine surplus capacity!
-        # Prefer consecutive extra rest days (double/triple off) for staff with highest `rest_remaining`.
+        # All selected shops' required manpower today is ALREADY satisfied -> genuine surplus capacity!
+        # Spread double days off (max 2 auto rest days/week) fairly across local staff first; avoid 3-day auto rest
+        # so every local colleague gets a fair share of extra holidays (3rd day only if explicitly requested).
         unassigned_ft = [p for p in ft_profiles if (p["employee_no"], iso) not in assign]
         prev_iso = ordered_isos[idx - 1] if idx > 0 else ""
         for p in sorted(
             unassigned_ft,
             key=lambda x: (
                 0 if x["employee_no"] in set(constraints.get("prefer_extra_off") or []) else 1,
-                # Local staff (6 base rest days/mo) prioritized ahead of mainland (4 base days/mo) for extra days off
+                # Local staff (6 base rest days/mo) prioritized ahead of mainland (4 base days/mo)
                 1 if (x.get("balance") or {}).get("scheme") == "rent" else 0,
+                # Fair distribution: staff with fewer rest days so far get priority before anyone gets more
+                len(planned_rest[x["employee_no"]]),
                 0 if (prev_iso and prev_iso in planned_rest[x["employee_no"]]) else 1,
                 -float((x.get("balance") or {}).get("rest_remaining") or 0.0),
-                len(planned_rest[x["employee_no"]]),
             ),
         ):
             emp = p["employee_no"]
@@ -737,12 +740,12 @@ def solve_retail_schedule(
             rem = float(bal.get("rest_remaining") or 0.0)
             is_mainland = bal.get("scheme") == "rent"
             already_rest = len(planned_rest[emp])
-            # Local staff (6 base rest days/mo) dispense leftover holidays via double/triple days off;
-            # Mainland staff (4 base rest days/mo) normally take 1 day off/week unless rem >= 3.0.
+            # Cap automatic rest at 2 days/week for local staff (avoid 3-day auto rest so others enjoy too!);
+            # Mainland staff (4 base rest days/mo) stay at 1 day/week unless rem >= 3.0.
             if is_mainland:
                 allow_extra_off = (already_rest == 0) or (already_rest == 1 and rem >= 3.0)
             else:
-                allow_extra_off = (already_rest == 0) or (already_rest == 1 and rem >= 1.0) or (already_rest == 2 and rem >= 3.5)
+                allow_extra_off = (already_rest == 0) or (already_rest == 1 and rem >= 1.0)
             if emp in set(constraints.get("prefer_extra_off") or []) and already_rest < 3:
                 allow_extra_off = True
 
@@ -751,10 +754,9 @@ def solve_retail_schedule(
                 planned_rest[emp].add(iso)
                 continue
 
-            # Surplus rover holiday-cover swap: if this staff has low/negative rest remaining
-            # (e.g. mainland staff with 4 rest days/month) and travels to other shops, send them
-            # to sub for a colleague at those shops who has higher `rest_remaining` (or 0 rest days)
-            # instead of piling extra headcount onto their already-full home shop!
+            # Surplus rover holiday-cover swap: if this staff does not need another rest day
+            # (e.g. mainland staff with low rest_remaining or local staff already at 2 rest days),
+            # send them to sub for a colleague at an eligible travel shop who still has < 2 rest days!
             subbed_for_holiday = False
             travel_targets = p.get("cross_shop_history") or []
             if travel_targets:
@@ -768,26 +770,27 @@ def solve_retail_schedule(
                         tp = by_emp.get(t_emp)
                         if not tp or tp["is_pt"]:
                             continue
-                        t_rem = float((tp.get("balance") or {}).get("rest_remaining") or 0.0)
+                        t_bal = tp.get("balance") or {}
+                        t_rem = float(t_bal.get("rest_remaining") or 0.0)
+                        t_is_mainland = t_bal.get("scheme") == "rent"
                         t_rest_cnt = len(planned_rest[t_emp])
-                        # Only swap to give a colleague rest when they genuinely have rest entitlement to use
-                        # (more rest remaining than the rover, or 0 rest days so far)
+                        # Cap auto holiday swaps at 2 rest days/week so all local staff share fairly
                         can_rest_target = (
                             (t_rest_cnt == 0)
-                            or (t_rest_cnt == 1 and t_rem >= 1.5 and t_rem > rem)
-                            or (t_rest_cnt == 2 and t_rem >= 4.0 and t_rem > rem)
+                            or (t_rest_cnt == 1 and not t_is_mainland and t_rem >= 1.0)
+                            or (t_rest_cnt == 1 and t_is_mainland and t_rem >= 3.0 and t_rem > rem)
                         )
                         if not can_rest_target:
                             continue
                         t_pol = shift_polarity(t_entry["shift_text"], t_entry.get("split_end") or "")
                         if not _can_work_polarity(emp, idx, t_pol, ordered_isos, assign, p.get("prev_streak_end"), max_streak=6):
                             continue
-                        # Prefer freeing colleagues with 0 rest first, then consecutive rest, then highest rest_remaining
+                        # Prefer freeing colleagues with 0 rest first, then local staff with 1 rest, then consecutive rest
                         swap_score = (
                             0 if t_rest_cnt == 0 else 1,
+                            1 if t_is_mainland else 0,
                             0 if (prev_iso and prev_iso in planned_rest[t_emp]) else 1,
                             -t_rem,
-                            t_rest_cnt,
                             travel_targets.index(target_sc),
                         )
                         if best_swap is None or swap_score < best_swap[0]:

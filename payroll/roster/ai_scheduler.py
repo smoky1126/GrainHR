@@ -481,7 +481,7 @@ Your job is to evaluate whether the schedule is OPTIMAL in real-world operations
 PRIORITY HIERARCHY TO JUDGE BY:
 1. Store manpower & opening/closing coverage first (every shop meets weekday/Sat/Sun/PH targets; full-day or half-day cross-shop subs are welcome).
 2. Shift continuity (NEVER flip AM<->PM mid-streak without a rest day) & fair weekly rest (ideally >=1 rest day per FT staff).
-3. Once manpower is satisfied: smooth OT compensation (keeping exact opening/closing hours), consecutive double/triple days off for staff with high leftover rest days, and weekly AM<->PM rotation.
+3. Once manpower is satisfied: smooth OT compensation (keeping exact opening/closing hours), fair double days off (max 2 auto rest days/week spread evenly across local staff — avoid giving one person 3 days off so other local colleagues can enjoy 2 days off too!), and weekly AM<->PM rotation.
 
 HARD RULES FOR ANY `recommended_tweaks`:
 - NEVER modify any cell listed in `locked_cells`.
@@ -711,6 +711,7 @@ def run_retail_ai_schedule(
     keep_existing_work=True,
     keep_regular_rest=True,
     selected_shops=None,
+    auto_fill_pt=True,
     shop_rules=None,
     enable_ai_review=True,
     cfg=None,
@@ -793,7 +794,9 @@ def run_retail_ai_schedule(
         except Exception as exc:
             ai_warnings.append(f"AI 讀取特別要求時失敗（{exc}），已先按 5 店規矩完成基礎排班。")
 
-    _stage("步驟 2/3：Python 引擎高速計算全 5 店最佳排班（人手優先 → 連更輪換 → 跨店支援 → 補鐘／連休）…")
+    _stage("步驟 2/3：Python 引擎高速計算所選分店最佳排班（人手優先 → 連更輪換 → 跨店支援 → 公平雙休／補鐘）…")
+    constraints = dict(constraints or {})
+    constraints["auto_fill_pt"] = bool(auto_fill_pt)
     solved = solve_retail_schedule(
         week_dates=week_dates,
         staff_profiles=profiles,
@@ -927,6 +930,7 @@ def submit_roster_ai_job(
     keep_existing_work=True,
     keep_regular_rest=True,
     selected_shops=None,
+    auto_fill_pt=True,
     shop_rules=None,
     cfg=None,
     transport=None,
@@ -963,6 +967,7 @@ def submit_roster_ai_job(
                 keep_existing_work=keep_existing_work,
                 keep_regular_rest=keep_regular_rest,
                 selected_shops=selected_shops,
+                auto_fill_pt=auto_fill_pt,
                 shop_rules=shop_rules,
                 cfg=cfg,
                 transport=transport,
