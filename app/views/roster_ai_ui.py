@@ -168,16 +168,23 @@ def _render_preview_table(result, week_dates, pool_people, pool_shop_list):
                 rec[col] = "" if (focus_sc and home != focus_sc) else s["shift_text"]
             else:
                 sc = s.get("shop_code") or home
+                sp_sc = s.get("split_shop") or ""
+                sp_end = s.get("split_end") or ""
+                sp_suffix = f"/{short_shop_name(sp_sc)}-{sp_end}" if (sp_sc and sp_end) else ""
                 if focus_sc:
                     if sc == focus_sc:
-                        rec[col] = f"🔄 {s['shift_text']}" if home != focus_sc else s["shift_text"]
-                    elif s.get("split_shop") == focus_sc:
-                        rec[col] = f"⚡半日←{short_shop_name(sc)} -{s.get('split_end') or ''}"
+                        base = f"🔄 {s['shift_text']}" if home != focus_sc else s["shift_text"]
+                        rec[col] = f"{base}{sp_suffix}"
+                    elif sp_sc == focus_sc:
+                        parts = s["shift_text"].split("-")
+                        start2 = parts[1].strip() if len(parts) > 1 else ""
+                        span = f"{start2}-{sp_end}" if (start2 and sp_end) else (sp_end or s["shift_text"])
+                        rec[col] = f"⚡半日←{short_shop_name(sc)} {span}"
                     else:
-                        rec[col] = f"🔄 去{short_shop_name(sc)} {s['shift_text']}"
+                        rec[col] = f"🔄 去{short_shop_name(sc)} {s['shift_text']}{sp_suffix}"
                 else:
                     prefix = f"🔄{short_shop_name(sc)} " if (home and sc != home) else f"{short_shop_name(sc)} "
-                    rec[col] = f"{prefix}{s['shift_text']}"
+                    rec[col] = f"{prefix}{s['shift_text']}{sp_suffix}"
         if p["is_pt"]:
             rec["OT／休假變化"] = f"{d_info.get('week_hours', 0):g}h"
         else:

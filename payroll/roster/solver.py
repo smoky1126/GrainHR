@@ -590,7 +590,8 @@ def solve_retail_schedule(
             min_target = max(1, _min_for_day(shop_rules[sc], dtype) + extra_need.get((sc, iso), 0))
             cur_count = sum(
                 1 for (emp, d), e in assign.items()
-                if d == iso and not is_leave_text(e["shift_text"]) and e["shop_code"] == sc
+                if d == iso and not is_leave_text(e["shift_text"])
+                and (e["shop_code"] == sc or e.get("split_shop") == sc)
             )
             still_open = []
             for sl in shop_open_slots[sc]:
@@ -671,72 +672,6 @@ def solve_retail_schedule(
                     still_open.append(sl)
             shop_open_slots[sc] = still_open
 
-        # Pass B3: Partial-day / half-day split transfer (e.g. 5-6h afternoon/evening support)!
-        # If a shop still has an unfilled PM/evening slot (or optional PT evening slot like TW 15:45-21:45
-        # when no PT reported), split an eligible traveler's existing shift at their home shop so they
-        # work the first half at home and move ~5-6h to the target shop (keeping ~9.5h total = 0 OT!).
-        for sc in shop_codes:
-            if not shop_open_slots[sc]:
-                continue
-            still_open = []
-            for sl in shop_open_slots[sc]:
-                spol = _slot_polarity(sl)
-                t_norm = normalize_shift_text(sl["time"])
-                if "-" not in t_norm or spol not in {"PM", "LONG"}:
-                    still_open.append(sl)
-                    continue
-                _t_start, t_end = t_norm.split("-", 1)
-                t_end_h, t_end_m = (int(x) for x in t_end.split(":"))
-                t_end_mins = t_end_h * 60 + t_end_m
-                # Target ~5.5h at destination shop (leaving 30m travel buffer, e.g. 15:45->21:45 or 15:15->20:45)
-                handoff_mins = max(12 * 60, t_end_mins - int(5.5 * 60))
-                handoff_str = f"{handoff_mins // 60:02d}:{handoff_mins % 60:02d}"
-
-                split_done = False
-                for p in ft_profiles:
-                    emp = p["employee_no"]
-                    if sc not in (p.get("cross_shop_history") or []):
-                        continue
-                    cur = assign.get((emp, iso))
-                    if not cur or (emp, iso) in hard_locked or is_leave_text(cur["shift_text"]) or cur.get("split_shop"):
-                        continue
-                    donor_sc = cur["shop_code"]
-                    if donor_sc == sc:
-                        continue
-                    cur_norm = normalize_shift_text(cur["shift_text"])
-                    if "-" not in cur_norm:
-                        continue
-                    c_start, _c_end = cur_norm.split("-", 1)
-                    c_start_h, c_start_m = (int(x) for x in c_start.split(":"))
-                    c_start_mins = c_start_h * 60 + c_start_m
-                    # Keep total combined duration reasonable (<= 11.5h, ideally ~9.5h when splitting a PM shift!)
-                    total_hrs = (t_end_mins - c_start_mins) / 60.0
-                    first_leg_hrs = (handoff_mins - c_start_mins) / 60.0
-                    if first_leg_hrs < 2.5 or total_hrs > 11.5 or total_hrs < 8.0:
-                        continue
-                    # Donor shop must have >= 1 OTHER PM/LONG closer remaining so donor still closes cleanly!
-                    other_pm_at_donor = sum(
-                        1 for (oe, od), oe_row in assign.items()
-                        if od == iso and oe != emp and not is_leave_text(oe_row["shift_text"])
-                        and (oe_row["shop_code"] == donor_sc or oe_row.get("split_shop") == donor_sc)
-                        and shift_polarity(oe_row["shift_text"], oe_row.get("split_end") or "") in {"PM", "LONG"}
-                    )
-                    if other_pm_at_donor < 1:
-                        continue
-                    _put(
-                        emp,
-                        iso,
-                        donor_sc,
-                        f"{c_start}-{handoff_str}",
-                        split_shop=sc,
-                        split_end=t_end,
-                    )
-                    split_done = True
-                    break
-                if not split_done:
-                    still_open.append(sl)
-            shop_open_slots[sc] = still_open
-
         # Pass C: Try active PT staff ONLY for their own home shop or recent cross_shop_history
         for sc in shop_codes:
             still_open = []
@@ -761,13 +696,110 @@ def solve_retail_schedule(
                     still_open.append(sl)
             shop_open_slots[sc] = still_open
 
+        # Pass C2 (Partial-Hour / Half-Day Split-Shift Transfer):
+        # Just like real rosters (e.g. 3.5-5.5h at Shop A -> 5-5.5h at Shop B), if a shop is STILL
+        # below min_target, split an eligible traveler's shift across both shops instead of recalling
+        # a rest day (creating a 7-day streak) or leaving the shop short!
+        def _mins_of(hhmm):
+            h, m = hhmm.split(":", 1)
+            return int(h) * 60 + int(m)
+
+        def _fmt_mins(total_m):
+            total_m = total_m % (24 * 60)
+            return f"{total_m // 60:02d}:{total_m % 60:02d}"
+
+        for sc in shop_codes:
+            min_target = max(1, _min_for_day(shop_rules[sc], dtype) + extra_need.get((sc, iso), 0))
+            cur_count = sum(
+                1 for (emp, d), e in assign.items()
+                if d == iso and not is_leave_text(e["shift_text"])
+                and (e["shop_code"] == sc or e.get("split_shop") == sc)
+            )
+            still_open = []
+            for sl in shop_open_slots[sc]:
+                if cur_count >= min_target:
+                    still_open.append(sl)
+                    continue
+                sl_time = normalize_shift_text(sl.get("time") or "")
+                if "-" not in sl_time:
+                    still_open.append(sl)
+                    continue
+                _t_start_s, t_end_s = sl_time.split("-", 1)
+                t_end_m = _mins_of(t_end_s)
+                # Prefer travelers who work at a donor shop with >=2 workers (and a PM closer if they leave early)
+                best_split = None
+                for p in ft_profiles:
+                    emp = p["employee_no"]
+                    if sc not in (p.get("cross_shop_history") or []):
+                        continue
+                    cur = assign.get((emp, iso))
+                    if not cur or (emp, iso) in hard_locked or is_leave_text(cur["shift_text"]):
+                        continue
+                    if cur.get("split_shop") or cur["shop_code"] == sc:
+                        continue
+                    donor_sc = cur["shop_code"]
+                    donor_workers = [
+                        e for (oe, od), e in assign.items()
+                        if od == iso and not is_leave_text(e["shift_text"]) and e["shop_code"] == donor_sc
+                    ]
+                    if len(donor_workers) < 2:
+                        continue
+                    d_time = normalize_shift_text(cur["shift_text"])
+                    if "-" not in d_time:
+                        continue
+                    d_start_s, d_end_s = d_time.split("-", 1)
+                    d_start_m, d_end_m = _mins_of(d_start_s), _mins_of(d_end_s)
+                    # Ensure donor_sc still has at least 1 other PM/LONG closer if emp leaves mid-day
+                    other_pm = sum(
+                        1 for (oe, od), e in assign.items()
+                        if od == iso and oe != emp and not is_leave_text(e["shift_text"]) and (
+                            (e["shop_code"] == donor_sc and not e.get("split_shop")
+                             and shift_polarity(e["shift_text"]) in {"PM", "LONG"})
+                            or (e.get("split_shop") == donor_sc
+                                and shift_polarity(e["shift_text"], e.get("split_end") or "") in {"PM", "LONG"})
+                        )
+                    )
+                    if other_pm < 1:
+                        continue
+                    # Pick natural split handoff point (~3.5-5.5h at donor_sc, ~4.5-6h at sc, total <= 12.75h)
+                    total_span_h = (t_end_m - d_start_m) / 60.0
+                    if total_span_h < 7.5 or total_span_h > 12.75:
+                        continue
+                    if d_start_m >= 11 * 60:
+                        # Midday/PM split (e.g. 11:45-15:45 at JD -> 15:45-21:45 at TW = 9.5-10h)
+                        split_m = min(d_end_m - 240, max(d_start_m + 210, 15 * 60 + 45))
+                    else:
+                        # Morning split (e.g. 08:15-12:15 or 08:30-14:00 at Shop A -> afternoon/close at Shop B)
+                        split_m = min(d_end_m, max(d_start_m + 240, t_end_m - 330))
+                    first_leg_h = (split_m - d_start_m) / 60.0
+                    second_leg_h = (t_end_m - split_m) / 60.0
+                    if first_leg_h < 3.0 or second_leg_h < 4.0:
+                        continue
+                    # Prefer minimal overtime (closest to 9.5h total) and larger donor shop
+                    score = (
+                        abs(total_span_h - 9.5),
+                        -len(donor_workers),
+                        (p.get("cross_shop_history") or []).index(sc),
+                    )
+                    if best_split is None or score < best_split[0]:
+                        best_split = (score, emp, donor_sc, f"{d_start_s}-{_fmt_mins(split_m)}", t_end_s)
+
+                if best_split is not None:
+                    _sc_v, emp, donor_sc, first_shift, split_end = best_split
+                    _put(emp, iso, donor_sc, first_shift, split_shop=sc, split_end=split_end)
+                    cur_count += 1
+                else:
+                    still_open.append(sl)
+            shop_open_slots[sc] = still_open
+
         # Pass D (Priority 1 guarantee): If a shop is STILL below min_target, recall a non-locked rest day
         # Order: home FT -> recent travelers to this shop -> relax streak to 7 (never randomly move non-travelers unless truly empty)
         for sc in shop_codes:
             min_target = max(1, _min_for_day(shop_rules[sc], dtype) + extra_need.get((sc, iso), 0))
             cur_count = sum(
                 1 for (emp, d), e in assign.items()
-                if d == iso and not is_leave_text(e["shift_text"]) and e["shop_code"] == sc
+                if d == iso and not is_leave_text(e["shift_text"])
+                and (e["shop_code"] == sc or e.get("split_shop") == sc)
             )
             still_open = list(shop_open_slots[sc])
             while cur_count < min_target and still_open:
@@ -1183,11 +1215,10 @@ def solve_retail_schedule(
             continue
         p = by_emp[s["employee_no"]]
         if s.get("split_shop"):
-            dst_lbl = shop_label(s["split_shop"]) or s["split_shop"]
             src_lbl = shop_label(s["shop_code"]) or s["shop_code"]
-            end_t = s.get("split_end") or ""
+            dst_lbl = shop_label(s["split_shop"]) or s["split_shop"]
             cross_notes.append(
-                f"{p['display_name']} {s['work_date'][5:]} 半日支援 {dst_lbl}（{src_lbl} {s['shift_text']} → 轉 {dst_lbl} 至 {end_t}）"
+                f"⚡半日轉店：{p['display_name']} {s['work_date'][5:]} {src_lbl} {s['shift_text']} → {dst_lbl} -{s.get('split_end') or ''}"
             )
         elif s["home_shop"] and s["shop_code"] != s["home_shop"]:
             cross_notes.append(

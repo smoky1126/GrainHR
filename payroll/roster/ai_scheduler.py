@@ -408,7 +408,12 @@ def validate_schedule(
         if key in daily_coverage:
             bucket = daily_coverage[key]
             bucket["count"] += 1
-            pol = shift_polarity(entry["shift_text"], entry.get("split_end") or "")
+            # If this shift splits away to another shop mid-day, only its first leg covers Shop A
+            pol = (
+                shift_polarity(entry["shift_text"], "")
+                if entry.get("split_shop")
+                else shift_polarity(entry["shift_text"], entry.get("split_end") or "")
+            )
             if pol == "AM":
                 bucket["am"] += 1
             elif pol == "PM":
@@ -485,7 +490,7 @@ OPTIMALITY_REVIEW_SYSTEM = """You are a senior Hong Kong retail bakery operation
 Your job is to evaluate whether the schedule is OPTIMAL in real-world operations and suggest up to 6 targeted, high-value tweaks ONLY if they clearly improve the schedule WITHOUT breaking hard rules.
 
 PRIORITY HIERARCHY TO JUDGE BY:
-1. Store manpower & opening/closing coverage first (every shop meets weekday/Sat/Sun/PH targets; BOTH full-day cross-shop subs AND partial-day 5-6h split transfers via `split_shop` + `split_end` are encouraged among eligible travelers).
+1. Store manpower & opening/closing coverage first (every shop meets weekday/Sat/Sun/PH targets; full-day or half-day cross-shop subs are welcome).
 2. Shift continuity (NEVER flip AM<->PM mid-streak without a rest day) & fair weekly rest (ideally >=1 rest day per FT staff).
 3. Once manpower is satisfied: smooth OT compensation (keeping exact opening/closing hours), fair double days off (max 2 auto rest days/week spread evenly across local staff — avoid giving one person 3 days off so other local colleagues can enjoy 2 days off too!), and weekly AM<->PM rotation.
 
@@ -494,7 +499,7 @@ HARD RULES FOR ANY `recommended_tweaks`:
 - NEVER move an employee to a shop outside their `home` or recent `cross_shop_history` (staff who didn't travel to that shop in recent months stay in their own shop!).
 - NEVER schedule inactive PT staff who have `recent_work_days == 0`.
 - NEVER create an AM<->PM mid-streak flip or leave a shop below its minimum headcount.
-- If `remaining_issues` is non-empty (e.g. a 7-day work streak warning or coverage gap), PRIORITIZE outputting `recommended_tweaks` that cleanly resolve those issues BEFORE the schedule is shown to the user!
+- If `remaining_issues` is non-empty (e.g. a 7-day work streak warning or coverage gap), PRIORITIZE outputting `recommended_tweaks` that cleanly resolve those issues BEFORE the schedule is shown to the user! Partial-hour / half-day split transfers (`split_shop` + `split_end`, e.g. 4-5.5h at Shop A then 5-5.5h closing Shop B) are welcome for eligible travelers.
 - Otherwise only include a tweak if it genuinely makes the schedule noticeably better (e.g. smarter cross-shop swap among eligible travelers, grouping 2 rest days together, or a cleaner OT comp). If already optimal, return `"recommended_tweaks": []`.
 
 OUTPUT STRICT JSON ONLY (concise Traditional Chinese / Hong Kong Cantonese):
