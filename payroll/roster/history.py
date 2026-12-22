@@ -220,6 +220,13 @@ def load_historical_shifts(people, *, pool="retail", up_to_date=None):
     def _store_same_source(emp, iso, scode, stxt, ssplit, send, source_name):
         """Insert or merge split-shift rows from the same source on the same (emp, date)."""
         norm_txt = normalize_shift_text(stxt)
+        # Normalize full-day cross-shop notation like "12:15-21:45/TW" (split_shop set, no later split_end)
+        if ssplit and not is_leave_text(norm_txt):
+            m_full = re.match(r"(\d{2}:\d{2})-(\d{2}:\d{2})", norm_txt)
+            if not send or (m_full and send == m_full.group(2)):
+                scode = ssplit
+                ssplit = ""
+                send = ""
         key = (emp, iso)
         existing = merged.get(key)
         if (
@@ -617,6 +624,7 @@ def build_staff_profiles(people, week_dates, *, staff_df=None, rules_by_shop=Non
 
     prev_week_isos = [(week_start - timedelta(days=7 - i)).isoformat() for i in range(7)]
     recent_cutoff = (week_start - timedelta(days=62)).isoformat()
+    pattern_cutoff = (week_start - timedelta(days=92)).isoformat()
     travel_cutoff = recent_cutoff
     travel_overrides = roster_travel_config()
     profiles = []
@@ -625,8 +633,11 @@ def build_staff_profiles(people, week_dates, *, staff_df=None, rules_by_shop=Non
         emp = person["employee_no"]
         emp_hist = by_emp.get(emp, {})
 
-        # 1. Cross-shop history (recent ~2 months, e.g. Dec/Nov), recent activity (~2 months), stable rest weekdays, PT habits
+        # 1. Cross-shop history (recent ~2 months, e.g. Dec/Nov), actual cross-shop full/split timings (~3 months),
+        #    recent activity (~2 months), stable rest weekdays, PT habits
         travel_shop_counts = Counter()
+        full_shifts_by_shop = defaultdict(Counter)
+        split_patterns_by_shop = defaultdict(Counter)
         recent_work_days = 0
         rest_wd = Counter()
         pt_wd = Counter()
@@ -643,17 +654,34 @@ def build_staff_profiles(people, week_dates, *, staff_df=None, rules_by_shop=Non
                 continue
             is_recent = iso >= recent_cutoff
             is_travel_window = iso >= travel_cutoff
+            is_pattern_window = iso >= pattern_cutoff
             if is_leave_text(txt):
                 if "休假" in txt:
                     rest_wd[d.weekday()] += 1
             else:
                 sc = str(row.get("shop_code") or "").strip()
                 sp = str(row.get("split_shop") or "").strip()
+                se = str(row.get("split_end") or "").strip()
                 if is_travel_window:
                     if sc:
                         travel_shop_counts[sc] += 1
                     if sp:
                         travel_shop_counts[sp] += 1
+                if is_pattern_window:
+                    if sp and se and sc and sp != sc:
+                        m_leg = re.match(r"(\d{2}:\d{2})-(\d{2}:\d{2})", normalize_shift_text(txt))
+                        m_se = re.match(r"(\d{2}):(\d{2})", se)
+                        if m_leg and m_se:
+                            eh1, em1 = (int(x) for x in m_leg.group(2).split(":"))
+                            eh2, em2 = int(m_se.group(1)), int(m_se.group(2))
+                            second_leg_mins = (eh2 * 60 + em2) - (eh1 * 60 + em1)
+                            if second_leg_mins < 0:
+                                second_leg_mins += 24 * 60
+                            # Only treat as a true mid-shift split if second leg >= 1.5h (filters merge artifacts)
+                            if second_leg_mins >= 90:
+                                split_patterns_by_shop[sp][(sc, normalize_shift_text(txt), se)] += 1
+                    elif sc:
+                        full_shifts_by_shop[sc][txt] += 1
                 if is_recent:
                     recent_work_days += 1
                     if person.get("is_pt"):
@@ -668,6 +696,21 @@ def build_staff_profiles(people, week_dates, *, staff_df=None, rules_by_shop=Non
             # Require >= 2 shifts at another shop over the past ~2 months (filters out 1-off emergencies)
             min_travel = 2 if recent_work_days >= 10 else 1
             cross_shops = [s for s, cnt in travel_shop_counts.most_common(5) if s != home and cnt >= min_travel]
+
+        cross_shop_patterns = {}
+        for target_sc in cross_shops:
+            f_cnts = full_shifts_by_shop.get(target_sc) or Counter()
+            s_cnts = split_patterns_by_shop.get(target_sc) or Counter()
+            cross_shop_patterns[target_sc] = {
+                "recent_count": int(travel_shop_counts.get(target_sc, 0)),
+                "full_count": int(sum(f_cnts.values())),
+                "split_count": int(sum(s_cnts.values())),
+                "typical_full_shifts": [sh for sh, _ in f_cnts.most_common(3)],
+                "typical_splits": [
+                    {"from_shop": src_sc, "first_leg": first_leg, "split_end": s_end, "count": int(c)}
+                    for (src_sc, first_leg, s_end), c in s_cnts.most_common(4)
+                ],
+            }
         stable_rest = [_WEEKDAY_EN[wd] for wd, _ in rest_wd.most_common(2)]
         pt_weekdays = [_WEEKDAY_EN[wd] for wd, _ in pt_wd.most_common(5)]
         pt_top_shifts = [s for s, _ in pt_shifts.most_common(3)]
@@ -717,6 +760,7 @@ def build_staff_profiles(people, week_dates, *, staff_df=None, rules_by_shop=Non
                 "is_pt": bool(person.get("is_pt")),
                 "home_shop": home,
                 "cross_shop_history": cross_shops,
+                "cross_shop_patterns": cross_shop_patterns,
                 "recent_work_days": recent_work_days,
                 "stable_rest_weekdays": stable_rest,
                 "pt_typical_weekdays": pt_weekdays,

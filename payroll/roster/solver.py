@@ -535,7 +535,13 @@ def solve_retail_schedule(
                 # and staff whose home shop's own open slots today are already filled
                 if allow_cross:
                     if sc in (p.get("cross_shop_history") or []):
-                        score -= 2.5
+                        pat = (p.get("cross_shop_patterns") or {}).get(sc) or {}
+                        freq = int(pat.get("recent_count") or 0)
+                        score -= 2.5 + min(freq, 15) * 0.25
+                        # If this staff historically prefers mid-shift splits to `sc` rather than full days,
+                        # gently prefer full-day travelers first so their home shop isn't emptied needlessly
+                        if int(pat.get("split_count") or 0) > int(pat.get("full_count") or 0):
+                            score += 1.5
                     home_still_needs = len(shop_open_slots.get(p["home_shop"], []))
                     score += home_still_needs * 4.0
                     home_ft_size = sum(1 for x in ft_profiles if x["home_shop"] == p["home_shop"])
@@ -726,7 +732,10 @@ def solve_retail_schedule(
                     continue
                 _t_start_s, t_end_s = sl_time.split("-", 1)
                 t_end_m = _mins_of(t_end_s)
-                # Prefer travelers who work at a donor shop with >=2 workers (and a PM closer if they leave early)
+                # Prefer travelers who work at a donor shop with >=2 workers (and safe AM/PM coverage if they leave early).
+                # Tier 0: Use this staff's ACTUAL proven historical split timing (e.g. WC 09:15-11:00 -> TKS -21:15,
+                #         JD 12:15-15:45 -> TW -21:45, JD 08:15-12:00 -> HKU -17:45) whenever it fits continuity!
+                # Tier 1: Synthesize a clean half-day split (~3-5.5h at Shop A -> 4-6h at Shop B, closest to 9.5h).
                 best_split = None
                 for p in ft_profiles:
                     emp = p["employee_no"]
@@ -761,28 +770,74 @@ def solve_retail_schedule(
                     )
                     if other_pm < 1:
                         continue
-                    # Pick natural split handoff point (~3.5-5.5h at donor_sc, ~4.5-6h at sc, total <= 12.75h)
-                    total_span_h = (t_end_m - d_start_m) / 60.0
-                    if total_span_h < 7.5 or total_span_h > 12.75:
-                        continue
-                    if d_start_m >= 11 * 60:
-                        # Midday/PM split (e.g. 11:45-15:45 at JD -> 15:45-21:45 at TW = 9.5-10h)
-                        split_m = min(d_end_m - 240, max(d_start_m + 210, 15 * 60 + 45))
-                    else:
-                        # Morning split (e.g. 08:15-12:15 or 08:30-14:00 at Shop A -> afternoon/close at Shop B)
-                        split_m = min(d_end_m, max(d_start_m + 240, t_end_m - 330))
-                    first_leg_h = (split_m - d_start_m) / 60.0
-                    second_leg_h = (t_end_m - split_m) / 60.0
-                    if first_leg_h < 3.0 or second_leg_h < 4.0:
-                        continue
-                    # Prefer minimal overtime (closest to 9.5h total) and larger donor shop
-                    score = (
-                        abs(total_span_h - 9.5),
-                        -len(donor_workers),
-                        (p.get("cross_shop_history") or []).index(sc),
+                    other_am = sum(
+                        1 for (oe, od), e in assign.items()
+                        if od == iso and oe != emp and not is_leave_text(e["shift_text"])
+                        and e["shop_code"] == donor_sc
+                        and shift_polarity(e["shift_text"], "") in {"AM", "LONG"}
                     )
-                    if best_split is None or score < best_split[0]:
-                        best_split = (score, emp, donor_sc, f"{d_start_s}-{_fmt_mins(split_m)}", t_end_s)
+                    pat = (p.get("cross_shop_patterns") or {}).get(sc) or {}
+                    freq = int(pat.get("recent_count") or 0)
+
+                    # Tier 0: Try this staff's real historical split timings for (donor_sc -> sc)
+                    for sp in (pat.get("typical_splits") or []):
+                        if sp.get("from_shop") != donor_sc:
+                            continue
+                        hist_first = normalize_shift_text(sp.get("first_leg") or "")
+                        hist_end = str(sp.get("split_end") or "").strip()
+                        if "-" not in hist_first or not hist_end:
+                            continue
+                        hf_start_s, hf_end_s = hist_first.split("-", 1)
+                        # Make sure donor_sc keeps AM opening coverage if emp switches start time
+                        if shift_polarity(hist_first, "") not in {"AM", "LONG"} and other_am < 1:
+                            continue
+                        # Verify continuity for emp's streak with the split's combined polarity
+                        cand_pol = shift_polarity(hist_first, hist_end)
+                        saved_e = assign.pop((emp, iso))
+                        ok_pol = _can_work_polarity(emp, idx, cand_pol, ordered_isos, assign, p.get("prev_streak_end"), max_streak=6)
+                        assign[(emp, iso)] = saved_e
+                        if not ok_pol:
+                            continue
+                        span_h = (_mins_of(hist_end) - _mins_of(hf_start_s)) / 60.0
+                        if span_h < 7.0 or span_h > 13.0:
+                            continue
+                        score = (
+                            0,  # Tier 0: proven historical split timing!
+                            abs(span_h - 9.5),
+                            -freq,
+                            -int(sp.get("count") or 0),
+                            -len(donor_workers),
+                        )
+                        if best_split is None or score < best_split[0]:
+                            best_split = (score, emp, donor_sc, hist_first, hist_end)
+
+                    # Tier 1: Generic mid-shift split preserving emp's current start time at donor_sc
+                    total_span_h = (t_end_m - d_start_m) / 60.0
+                    if 7.5 <= total_span_h <= 12.75:
+                        if d_start_m >= 11 * 60:
+                            # Midday/PM split (e.g. 11:45-15:45 at JD -> 15:45-21:45 at TW = 9.5-10h)
+                            split_m = min(d_end_m - 240, max(d_start_m + 210, 15 * 60 + 45))
+                        else:
+                            # Morning split (e.g. 08:15-12:15 or 08:30-14:00 at Shop A -> afternoon/close at Shop B)
+                            split_m = min(d_end_m, max(d_start_m + 240, t_end_m - 330))
+                        first_leg_h = (split_m - d_start_m) / 60.0
+                        second_leg_h = (t_end_m - split_m) / 60.0
+                        if first_leg_h >= 3.0 and second_leg_h >= 4.0:
+                            first_txt = f"{d_start_s}-{_fmt_mins(split_m)}"
+                            cand_pol = shift_polarity(first_txt, t_end_s)
+                            saved_e = assign.pop((emp, iso))
+                            ok_pol = _can_work_polarity(emp, idx, cand_pol, ordered_isos, assign, p.get("prev_streak_end"), max_streak=6)
+                            assign[(emp, iso)] = saved_e
+                            if ok_pol:
+                                score = (
+                                    1,  # Tier 1: synthesized generic split
+                                    abs(total_span_h - 9.5),
+                                    -freq,
+                                    0,
+                                    -len(donor_workers),
+                                )
+                                if best_split is None or score < best_split[0]:
+                                    best_split = (score, emp, donor_sc, first_txt, t_end_s)
 
                 if best_split is not None:
                     _sc_v, emp, donor_sc, first_shift, split_end = best_split
@@ -871,55 +926,84 @@ def solve_retail_schedule(
                 planned_rest[emp].add(iso)
                 continue
 
-            # Surplus rover holiday-cover swap: if this staff does not need another rest day
-            # (e.g. mainland staff with low rest_remaining or local staff already at 2 rest days),
-            # send them to sub for a colleague at an eligible travel shop who still has < 2 rest days!
+            # Surplus holiday-cover swap (HOME SHOP FIRST — only 調店 if truly necessary!):
+            # 1) First try covering a teammate at the SAME home shop who still has < 2 rest days (zero commuting!).
+            # 2) Only send a rover to another shop if a colleague there STILL has 0 rest days all week!
             subbed_for_holiday = False
+            best_swap = None
+            # Step 1: Same-shop swap (home staff covers home teammate for their 1st or 2nd rest day)
+            for (t_emp, t_iso), t_entry in list(assign.items()):
+                if t_iso != iso or t_entry["shop_code"] != home or t_entry.get("split_shop"):
+                    continue
+                if (t_emp, iso) in hard_locked or is_leave_text(t_entry["shift_text"]):
+                    continue
+                tp = by_emp.get(t_emp)
+                if not tp or tp["is_pt"]:
+                    continue
+                t_bal = tp.get("balance") or {}
+                t_rem = float(t_bal.get("rest_remaining") or 0.0)
+                t_is_mainland = t_bal.get("scheme") == "rent"
+                t_rest_cnt = len(planned_rest[t_emp])
+                can_rest_target = (
+                    (t_rest_cnt == 0)
+                    or (t_rest_cnt == 1 and not t_is_mainland and t_rem >= 1.0)
+                    or (t_rest_cnt == 1 and t_is_mainland and t_rem >= 3.0 and t_rem > rem)
+                )
+                if not can_rest_target:
+                    continue
+                t_pol = shift_polarity(t_entry["shift_text"], t_entry.get("split_end") or "")
+                if not _can_work_polarity(emp, idx, t_pol, ordered_isos, assign, p.get("prev_streak_end"), max_streak=6):
+                    continue
+                swap_score = (
+                    0 if t_rest_cnt == 0 else 1,
+                    1 if t_is_mainland else 0,
+                    0 if (prev_iso and prev_iso in planned_rest[t_emp]) else 1,
+                    -t_rem,
+                    0,
+                )
+                if best_swap is None or swap_score < best_swap[0]:
+                    best_swap = (swap_score, t_emp, home, t_entry["shift_text"])
+
+            # Step 2: Cross-shop swap ONLY when a colleague at a travel shop literally has 0 rest days all week!
             travel_targets = p.get("cross_shop_history") or []
-            if travel_targets:
-                best_swap = None
+            if best_swap is None and travel_targets:
                 for target_sc in travel_targets:
+                    pat = (p.get("cross_shop_patterns") or {}).get(target_sc) or {}
+                    freq = int(pat.get("recent_count") or 0)
                     for (t_emp, t_iso), t_entry in list(assign.items()):
-                        if t_iso != iso or t_entry["shop_code"] != target_sc:
+                        if t_iso != iso or t_entry["shop_code"] != target_sc or t_entry.get("split_shop"):
                             continue
                         if (t_emp, iso) in hard_locked or is_leave_text(t_entry["shift_text"]):
                             continue
                         tp = by_emp.get(t_emp)
                         if not tp or tp["is_pt"]:
                             continue
-                        t_bal = tp.get("balance") or {}
-                        t_rem = float(t_bal.get("rest_remaining") or 0.0)
-                        t_is_mainland = t_bal.get("scheme") == "rent"
                         t_rest_cnt = len(planned_rest[t_emp])
-                        # Cap auto holiday swaps at 2 rest days/week so all local staff share fairly
-                        can_rest_target = (
-                            (t_rest_cnt == 0)
-                            or (t_rest_cnt == 1 and not t_is_mainland and t_rem >= 1.0)
-                            or (t_rest_cnt == 1 and t_is_mainland and t_rem >= 3.0 and t_rem > rem)
-                        )
-                        if not can_rest_target:
-                            continue
+                        if t_rest_cnt > 0:
+                            continue  # Only 調店 if necessary (target colleague has 0 rest days!)
                         t_pol = shift_polarity(t_entry["shift_text"], t_entry.get("split_end") or "")
                         if not _can_work_polarity(emp, idx, t_pol, ordered_isos, assign, p.get("prev_streak_end"), max_streak=6):
                             continue
-                        # Prefer freeing colleagues with 0 rest first, then local staff with 1 rest, then consecutive rest
+                        t_bal = tp.get("balance") or {}
+                        t_rem = float(t_bal.get("rest_remaining") or 0.0)
                         swap_score = (
-                            0 if t_rest_cnt == 0 else 1,
-                            1 if t_is_mainland else 0,
-                            0 if (prev_iso and prev_iso in planned_rest[t_emp]) else 1,
+                            0,
+                            1 if t_bal.get("scheme") == "rent" else 0,
+                            -freq,
                             -t_rem,
                             travel_targets.index(target_sc),
                         )
                         if best_swap is None or swap_score < best_swap[0]:
                             best_swap = (swap_score, t_emp, target_sc, t_entry["shift_text"])
-                if best_swap is not None:
-                    _sc_val, t_emp, target_sc, t_shift = best_swap
-                    _put(emp, iso, target_sc, t_shift)
-                    ft_work_count[emp] += 1
-                    _put(t_emp, iso, by_emp[t_emp]["home_shop"], "休假")
-                    planned_rest[t_emp].add(iso)
-                    ft_work_count[t_emp] = max(0, ft_work_count[t_emp] - 1)
-                    subbed_for_holiday = True
+
+            if best_swap is not None:
+                _sc_val, t_emp, target_sc, t_shift = best_swap
+                _put(emp, iso, target_sc, t_shift)
+                ft_work_count[emp] += 1
+                _put(t_emp, iso, by_emp[t_emp]["home_shop"], "休假")
+                planned_rest[t_emp].add(iso)
+                ft_work_count[t_emp] = max(0, ft_work_count[t_emp] - 1)
+                subbed_for_holiday = True
             if subbed_for_holiday:
                 continue
 
@@ -988,16 +1072,69 @@ def solve_retail_schedule(
                             if tier == 1 and not c_hist:
                                 continue
                             rem_w = [x for x in d_workers if x["employee_no"] != d_emp]
-                            rem_p = [shift_polarity(x["shift_text"], x.get("split_end") or "") for x in rem_w]
-                            if not any(x in {"AM", "LONG"} for x in rem_p) or not any(x in {"PM", "LONG"} for x in rem_p):
+                            rem_has_am = any(shift_polarity(x["shift_text"], "") in {"AM", "LONG"} for x in rem_w)
+                            rem_has_pm = any(
+                                not x.get("split_shop") and shift_polarity(x["shift_text"], "") in {"PM", "LONG"}
+                                for x in rem_w
+                            )
+                            if not rem_has_am or not rem_has_pm:
                                 continue
-                            if not _can_work_polarity(d_emp, idx, mpol, ordered_isos, assign, dp.get("prev_streak_end"), max_streak=6):
+                            saved_de = assign.pop((d_emp, iso))
+                            ok_pol = _can_work_polarity(d_emp, idx, mpol, ordered_isos, assign, dp.get("prev_streak_end"), max_streak=6)
+                            assign[(d_emp, iso)] = saved_de
+                            if not ok_pol:
                                 continue
                             _put(d_emp, iso, sc, target_slot["time"])
                             filled = True
                             break
                 if not filled:
-                    # Prefer recalling home FT -> strict travelers -> other mobile rovers -> last-resort FT
+                    # Try 1b: 2-step strict-traveler backfill swap BEFORE sending a non-traveler!
+                    # If a strict traveler to `sc` is currently working at `donor_sc`, recall a resting home FT
+                    # of `donor_sc` to cover `donor_sc`, freeing the strict traveler to go to `sc`!
+                    for p_tr in ft_profiles:
+                        if filled:
+                            break
+                        tr_emp = p_tr["employee_no"]
+                        if p_tr["home_shop"] == sc or sc not in (p_tr.get("cross_shop_history") or []):
+                            continue
+                        tr_e = assign.get((tr_emp, iso))
+                        if not tr_e or (tr_emp, iso) in hard_locked or is_leave_text(tr_e["shift_text"]) or tr_e.get("split_shop"):
+                            continue
+                        donor_sc = tr_e["shop_code"]
+                        if donor_sc == sc:
+                            continue
+                        saved_tr = assign.pop((tr_emp, iso))
+                        ok_tr = _can_work_polarity(tr_emp, idx, mpol, ordered_isos, assign, p_tr.get("prev_streak_end"), max_streak=6)
+                        if not ok_tr:
+                            assign[(tr_emp, iso)] = saved_tr
+                            continue
+                        donor_pol = shift_polarity(saved_tr["shift_text"], "")
+                        backfill = [
+                            c for c in _eligible_ft(donor_sc, donor_pol, allow_cross=False, allow_recall_rest=True, max_streak=6)
+                            if c[1] != tr_emp
+                        ]
+                        if backfill:
+                            bf_emp = backfill[0][1]
+                            planned_rest[bf_emp].discard(iso)
+                            _put(bf_emp, iso, donor_sc, saved_tr["shift_text"])
+                            ft_work_count[bf_emp] += 1
+                            _put(tr_emp, iso, sc, target_slot["time"])
+                            # Reschedule replacement rest day for bf_emp if they now have 0 rest days
+                            if not planned_rest[bf_emp] and idx <= 5:
+                                bf_home = by_emp[bf_emp]["home_shop"]
+                                prev_c = int((by_emp[bf_emp].get("prev_streak_end") or {}).get("consecutive_days") or 0)
+                                start_rep = idx + 1 if (prev_c + idx + 1) >= 5 else min(6, idx + 2)
+                                for rep_idx in range(start_rep, 7):
+                                    rep_iso = ordered_isos[rep_idx]
+                                    if (bf_emp, rep_iso) not in assign:
+                                        _put(bf_emp, rep_iso, bf_home, "休假")
+                                        planned_rest[bf_emp].add(rep_iso)
+                                        break
+                            filled = True
+                        else:
+                            assign[(tr_emp, iso)] = saved_tr
+                if not filled:
+                    # Try 2: Recall a non-locked rest day (home FT -> strict travelers -> other mobile rovers -> last resort)
                     cands = (
                         _eligible_ft(sc, mpol, allow_cross=False, allow_recall_rest=True, max_streak=6)
                         or _eligible_ft(sc, mpol, allow_cross=True, require_travel_history=True, allow_recall_rest=True, max_streak=6)
@@ -1079,10 +1216,16 @@ def solve_retail_schedule(
                             continue
                         if is_leave_text(ea1["shift_text"]) == is_leave_text(ea2["shift_text"]):
                             continue
-                        # Ensure the two working shifts have identical shop_code (so shop coverage is 100% invariant)
+                        # Ensure both working shifts are pure home-shop non-split shifts (never swap cross-shop shifts onto non-travelers!)
                         w1 = eb1 if is_leave_text(ea1["shift_text"]) else ea1
                         w2 = eb2 if is_leave_text(ea2["shift_text"]) else ea2
-                        if w1["shop_code"] != w2["shop_code"]:
+                        home_ab = ft_profiles[i_a]["home_shop"]
+                        if (
+                            w1["shop_code"] != w2["shop_code"]
+                            or w1["shop_code"] != home_ab
+                            or w1.get("split_shop")
+                            or w2.get("split_shop")
+                        ):
                             continue
 
                         before_adj = _rest_adj_score(emp_a) + _rest_adj_score(emp_b)
