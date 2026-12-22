@@ -163,7 +163,7 @@ def open_retail_ai_dialog(week_dates, pool_people, pool_shop_list, staff_df):
             bits.append(f"⏱️ **待補鐘**：{'、'.join(ot_highlights[:6])}")
         if rest_highlights:
             bits.append(f"🌴 **餘假較多**：{'、'.join(rest_highlights[:6])}")
-        st.info("　｜　".join(bits))
+        st.info("　｜　".join(bits) + "\n\n*（優先確保各店每日足夠人手，下星期補唔切嘅鐘或休假會自動順延結轉。）*")
 
     task_id = st.session_state.get(task_key)
     job = get_roster_ai_job(task_id) if task_id else None
