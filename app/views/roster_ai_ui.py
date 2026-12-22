@@ -409,10 +409,10 @@ def render_retail_ai_panel(week_dates, pool_people, pool_shop_list, staff_df, pa
             st.warning(f"⚠️ 所選分店下星期已有 {existing_work_cnt} 格上班班次——「只補空白格」不會覆蓋舊班次。")
 
         auto_pt = st.toggle(
-            "自動按習慣預排兼職（關閉＝先排全職，只用已報更的兼職）",
-            value=True,
+            "額外按歷史習慣自動補排未報更兼職（預設關閉＝先排全職，只用已報更的兼職）",
+            value=False,
             key=f"ai-auto-pt-{week_start.isoformat()}",
-            help="如果兼職同事仲未報更，可以關閉此項先用全職排好基本更表；之後兼職報更再補入並讓本地全職多放假。",
+            help="預設只會安排你已在表格或備註寫低的兼職更；打開後才會額外按歷史習慣自動預排其他兼職。",
         )
 
         # Show exact locked manual PT shifts & leaves right inside the generation box so there is zero confusion!
