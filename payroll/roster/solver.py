@@ -544,6 +544,19 @@ def solve_retail_schedule(
                 score += ft_work_count[emp] * 0.4
                 rem = float((p.get("balance") or {}).get("rest_remaining") or 0.0)
                 score += rem * 0.15
+                # Consecutive double-day-off preference: if an eligible local staff rested YESTERDAY
+                # and only has 1 rest day so far, gently prefer letting a coworker take today's shift
+                prev_day_iso = ordered_isos[idx - 1] if idx > 0 else ""
+                is_ml = (p.get("balance") or {}).get("scheme") == "rent"
+                if (
+                    not allow_recall_rest
+                    and not is_ml
+                    and prev_day_iso
+                    and prev_day_iso in planned_rest[emp]
+                    and len(planned_rest[emp]) == 1
+                    and rem >= 1.0
+                ):
+                    score += 2.2
                 # In Pass A (home shop), slightly prefer keeping versatile cross-shop travelers free
                 # if a non-traveling home teammate can take the slot!
                 if not allow_cross and (p.get("cross_shop_history") or []):
@@ -899,6 +912,111 @@ def solve_retail_schedule(
                         planned_rest[chosen].discard(iso)
                         _put(chosen, iso, sc, target_slot["time"])
                         ft_work_count[chosen] += 1
+
+    # 6b. Polish: Turn scattered 2-day rest (e.g. Mon+Wed / Tue+Thu ping-pong) into
+    #     consecutive double days off (Mon+Tue / Wed+Thu) by swapping identical-shop/polarity days
+    #     between two coworkers whenever all hard rules (locked cells, continuity, <=6 streak) stay intact!
+    def _max_streak_for(emp):
+        prev = by_emp[emp].get("prev_streak_end") or {}
+        streak = int(prev.get("consecutive_days") or 0)
+        best = streak
+        for iso_c in ordered_isos:
+            e = assign.get((emp, iso_c))
+            if not e or is_leave_text(e["shift_text"]):
+                streak = 0
+            else:
+                streak += 1
+                if streak > best:
+                    best = streak
+        return best
+
+    def _has_continuity_flip(emp):
+        prev = by_emp[emp].get("prev_streak_end") or {}
+        streak = int(prev.get("consecutive_days") or 0)
+        cur_pol = str(prev.get("last_polarity") or "")
+        for iso_c in ordered_isos:
+            e = assign.get((emp, iso_c))
+            if not e or is_leave_text(e["shift_text"]):
+                streak = 0
+                cur_pol = ""
+                continue
+            pol = shift_polarity(e["shift_text"], e.get("split_end") or "")
+            if pol in {"AM", "PM"}:
+                if streak > 0 and cur_pol in {"AM", "PM"} and pol != cur_pol:
+                    return True
+                cur_pol = pol
+            streak += 1
+        return False
+
+    def _rest_adj_score(emp):
+        idxs = [i for i, iso_c in enumerate(ordered_isos) if (emp, iso_c) in assign and is_leave_text(assign[(emp, iso_c)]["shift_text"])]
+        return sum(1 for a, b in zip(idxs, idxs[1:]) if b - a == 1)
+
+    for _round in range(3):
+        improved = False
+        for i_a in range(len(ft_profiles)):
+            emp_a = ft_profiles[i_a]["employee_no"]
+            for i_b in range(i_a + 1, len(ft_profiles)):
+                emp_b = ft_profiles[i_b]["employee_no"]
+                if ft_profiles[i_a]["home_shop"] != ft_profiles[i_b]["home_shop"]:
+                    continue
+                for d1 in range(len(ordered_isos)):
+                    iso1 = ordered_isos[d1]
+                    if (emp_a, iso1) in hard_locked or (emp_b, iso1) in hard_locked:
+                        continue
+                    ea1, eb1 = assign.get((emp_a, iso1)), assign.get((emp_b, iso1))
+                    if not ea1 or not eb1:
+                        continue
+                    # Look for opposite rest/work pair on d1, and complementary pair on d2
+                    if is_leave_text(ea1["shift_text"]) == is_leave_text(eb1["shift_text"]):
+                        continue
+                    for d2 in range(d1 + 1, len(ordered_isos)):
+                        iso2 = ordered_isos[d2]
+                        if (emp_a, iso2) in hard_locked or (emp_b, iso2) in hard_locked:
+                            continue
+                        ea2, eb2 = assign.get((emp_a, iso2)), assign.get((emp_b, iso2))
+                        if not ea2 or not eb2:
+                            continue
+                        if is_leave_text(ea2["shift_text"]) == is_leave_text(eb2["shift_text"]):
+                            continue
+                        if is_leave_text(ea1["shift_text"]) == is_leave_text(ea2["shift_text"]):
+                            continue
+                        # Ensure the two working shifts have identical shop_code (so shop coverage is 100% invariant)
+                        w1 = eb1 if is_leave_text(ea1["shift_text"]) else ea1
+                        w2 = eb2 if is_leave_text(ea2["shift_text"]) else ea2
+                        if w1["shop_code"] != w2["shop_code"]:
+                            continue
+
+                        before_adj = _rest_adj_score(emp_a) + _rest_adj_score(emp_b)
+                        before_max = max(_max_streak_for(emp_a), _max_streak_for(emp_b))
+
+                        # Tentatively swap BOTH d1 and d2 between emp_a and emp_b (preserves exact rest counts & shop coverage!)
+                        saved_a1, saved_b1 = dict(ea1), dict(eb1)
+                        saved_a2, saved_b2 = dict(ea2), dict(eb2)
+                        _put(emp_a, iso1, saved_b1["shop_code"], saved_b1["shift_text"], split_shop=saved_b1["split_shop"], split_end=saved_b1["split_end"])
+                        _put(emp_b, iso1, saved_a1["shop_code"], saved_a1["shift_text"], split_shop=saved_a1["split_shop"], split_end=saved_a1["split_end"])
+                        _put(emp_a, iso2, saved_b2["shop_code"], saved_b2["shift_text"], split_shop=saved_b2["split_shop"], split_end=saved_b2["split_end"])
+                        _put(emp_b, iso2, saved_a2["shop_code"], saved_a2["shift_text"], split_shop=saved_a2["split_shop"], split_end=saved_a2["split_end"])
+                        after_adj = _rest_adj_score(emp_a) + _rest_adj_score(emp_b)
+                        after_max = max(_max_streak_for(emp_a), _max_streak_for(emp_b))
+
+                        if (
+                            after_adj > before_adj
+                            and after_max <= max(6, before_max)
+                            and not _has_continuity_flip(emp_a)
+                            and not _has_continuity_flip(emp_b)
+                        ):
+                            improved = True
+                            break
+                        # Revert if swap didn't cleanly improve consecutive days off
+                        assign[(emp_a, iso1)] = saved_a1
+                        assign[(emp_b, iso1)] = saved_b1
+                        assign[(emp_a, iso2)] = saved_a2
+                        assign[(emp_b, iso2)] = saved_b2
+                    if improved:
+                        break
+        if not improved:
+            break
 
     # 7. Priority 3 — Opportunistic OT Compensation (ONLY on quieter slots, NEVER reducing headcount!)
     ot_running = {
