@@ -12,7 +12,7 @@ from datetime import date
 import pandas as pd
 
 from payroll.core.config import home, parse_month
-from payroll.core.holidays import holiday_count
+from payroll.core.holidays import holiday_count, statutory_holidays_for
 from payroll.core.money import unused_rest
 from payroll.staff.staff import _as_date, _text
 
@@ -251,7 +251,7 @@ def _number(value):
 def _apply_month(balances, table, book, info, already, taken=None):
     taken_rest, taken_annual = taken if taken is not None else _attendance(info)
     entitlement = _entitlements(table, book, info)
-    statutory = 0 if book == "admin" else holiday_count(info, book)
+    joins = _join_dates()
     gone = _left_before(info)
     numbers = {_text(row.get("employee_no")) for _, row in table.iterrows()}
     numbers.discard("")
@@ -262,11 +262,28 @@ def _apply_month(balances, table, book, info, already, taken=None):
         if item is None:
             continue
         granted = entitlement.get(number, 0)
+        statutory = 0 if book == "admin" else statutory_holidays_for(info, book, joins.get(number))
         # Office staff and owners have no monthly rest-day bank. Roster days off are not a debt.
         if granted is not None and (granted or statutory):
             opening = item.get("rest") or 0
             item["rest"] = unused_rest(opening, granted, statutory, taken_rest.get(number, 0))
         _spend_annual(item, taken_annual.get(number, 0))
+
+
+def _join_dates():
+    from payroll.staff.staff import load_staff
+
+    try:
+        staff = load_staff()
+    except SystemExit:
+        return {}
+    out = {}
+    for _, row in staff.iterrows():
+        number = _text(row.get("employee_no"))
+        joined = _as_date(row.get("join_date"))
+        if number and joined is not None:
+            out[number] = joined
+    return out
 
 
 def _spend_annual(item, taken):

@@ -11,7 +11,45 @@ in December, so the month count is the same.
 General holidays are used for the office. Sundays are already the office
 weekend, so they are not in this list.
 """
+import calendar
 from datetime import date
+
+
+STATUTORY_PROBATION_FROM = (2026, 12)
+
+
+def probation_end_date(join_date):
+    """Exact 3-calendar-month completion date under HK Employment Ordinance (Cap. 57, s.40)."""
+    if join_date is None:
+        return None
+    if not isinstance(join_date, date):
+        return None
+    y, m, d = join_date.year, join_date.month + 3, join_date.day
+    while m > 12:
+        m -= 12
+        y += 1
+    last = calendar.monthrange(y, m)[1]
+    return date(y, m, min(d, last))
+
+
+def statutory_holidays_for(info, book, join_date=None):
+    """Statutory/general holiday count for one employee in `info`'s month.
+
+    Under HK law, non-office employees are only entitled to paid statutory holidays
+    falling on or after completing 3 months of continuous employment (applied from
+    2026-12 onwards so earlier issued slips stay untouched).
+    """
+    days = holiday_days(info["year"], info["month"], book)
+    if (
+        book == "admin"
+        or join_date is None
+        or (int(info["year"]), int(info["month"])) < STATUTORY_PROBATION_FROM
+    ):
+        return len(days)
+    eligible_from = probation_end_date(join_date)
+    if eligible_from is None:
+        return len(days)
+    return sum(1 for day in days if day >= eligible_from)
 
 
 STATUTORY = {

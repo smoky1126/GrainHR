@@ -256,6 +256,17 @@ class TestRetailAIRoster(unittest.TestCase):
         self.assertEqual(jan1["day_type"], "PH")
         self.assertIn("元旦", jan1["label"])
 
+        # Probation new joiner (< 3 months) is NOT entitled to statutory holidays in Dec 2026 or Jan 2027
+        from payroll.core.config import parse_month
+        from payroll.core.holidays import statutory_holidays_for
+
+        self.assertEqual(statutory_holidays_for(parse_month("2026-12"), "bg", date(2026, 12, 1)), 0)
+        self.assertEqual(statutory_holidays_for(parse_month("2027-01"), "bg", date(2026, 12, 1)), 0)
+        self.assertEqual(statutory_holidays_for(parse_month("2026-12"), "bg", date(2026, 9, 26)), 1)  # 26/12 only
+        self.assertEqual(statutory_holidays_for(parse_month("2026-12"), "bg", date(2026, 9, 25)), 2)  # 25/12 + 26/12
+        # Issued months <= 2026-11 stay untouched
+        self.assertEqual(statutory_holidays_for(parse_month("2026-10"), "bg", date(2026, 10, 1)), 2)
+
     def test_validator_catches_continuity_locked_doublebook_and_coverage(self):
         people, staff_df = self._sample_people_and_staff()
         week = full_week_dates(date(2026, 12, 28))

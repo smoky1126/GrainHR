@@ -21,7 +21,7 @@ from openpyxl import load_workbook
 import pandas as pd
 
 from payroll.core.config import SKIPROWS, home as payroll_home, parse_month
-from payroll.core.holidays import GENERAL, STATUTORY, holiday_count
+from payroll.core.holidays import GENERAL, STATUTORY, holiday_count, statutory_holidays_for
 from payroll.core.money import rest_days_given, unused_rest
 from payroll.core.settings import name_aliases, roster_travel_config
 from payroll.roster.io import _match_person, parse_shift_cell
@@ -486,6 +486,7 @@ def compute_retail_balances(people, week_dates, *, staff_df=None, historical_shi
         last_opening = running_rest
         last_entitlement = 0.0
         last_statutory = 0
+        last_in_probation = False
         last_taken = 0
         last_sick_flag = prev_had_sick
         ot_delta_total = 0.0
@@ -502,7 +503,9 @@ def compute_retail_balances(people, week_dates, *, staff_df=None, historical_shi
                 ent = min(ent, float(math.floor(emp_days / 5)))
             if scheme != "rent" and prev_had_sick:
                 ent = max(0.0, ent - 1.0)
-            stat = holiday_count(m_info, "bg")
+            full_stat = holiday_count(m_info, "bg")
+            stat = statutory_holidays_for(m_info, "bg", joined)
+            in_probation = joined is not None and stat < full_stat
 
             m_shifts = shifts_by_emp_ym.get((emp, y, m), [])
             taken_rest = 0
@@ -528,6 +531,7 @@ def compute_retail_balances(people, week_dates, *, staff_df=None, historical_shi
             last_opening = running_rest
             last_entitlement = ent
             last_statutory = stat
+            last_in_probation = in_probation
             last_taken = taken_rest
             last_sick_flag = prev_had_sick
             running_rest = unused_rest(running_rest, ent, stat, taken_rest)
@@ -541,7 +545,7 @@ def compute_retail_balances(people, week_dates, *, staff_df=None, historical_shi
             n_ent = rest_days_given("bg", scheme, stored_rest, nm_info)
             if scheme != "rent" and prev_had_sick:
                 n_ent = max(0.0, n_ent - 1.0)
-            n_stat = holiday_count(nm_info, "bg")
+            n_stat = statutory_holidays_for(nm_info, "bg", joined)
             next_pool = {
                 "month": f"{ny:04d}-{nm:02d}",
                 "entitlement": n_ent,
@@ -554,8 +558,9 @@ def compute_retail_balances(people, week_dates, *, staff_df=None, historical_shi
         ot_month_delta = _round_quarter(ot_delta_total)
 
         sick_txt = "（上月病假-1）" if (scheme != "rent" and last_sick_flag) else ""
+        prob_txt = "（未滿3個月試用期）" if last_in_probation else ""
         rest_breakdown = (
-            f"承上{last_opening:+g} + 月休{last_entitlement:g}{sick_txt} + 勞工假{last_statutory} - 已放{last_taken} = 剩{running_rest:g}日"
+            f"承上{last_opening:+g} + 月休{last_entitlement:g}{sick_txt} + 勞工假{last_statutory}{prob_txt} - 已放{last_taken} = 剩{running_rest:g}日"
         )
         ot_parts = [f"承上{ot_opening:+g}h", f"本月累計{ot_month_delta:+g}h"]
         if ot_paid_total:

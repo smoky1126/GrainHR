@@ -11,7 +11,7 @@ from payroll.core.coerce import as_date as _as_date
 from payroll.core.coerce import as_float as _num
 from payroll.core.coerce import as_text as _text
 from payroll.core.coerce import is_blank as _is_blank
-from payroll.core.holidays import holiday_count
+from payroll.core.holidays import holiday_count, statutory_holidays_for
 from payroll.core.labels import (
     DUPLICATE, LEFT, MANUAL_PAY, NEW_JOINER, NOT_IN_STAFF, NO_ROSTER_NAME,
     VARYING_PAY, chinese_note,
@@ -517,7 +517,7 @@ def price_person(
     if banked and scheme != "rent" and _num(bal.get("had_sick") if hasattr(bal, "get") else 0):
         entitlement = max(0, entitlement - 1)
         fewer_rest = True
-    statutory = 0 if left or owner else _picked_number(adj.statutory_days, holiday_count(info, book))
+    statutory = 0 if left or owner else _picked_number(adj.statutory_days, statutory_holidays_for(info, book, joined))
     taken = 0 if left else _picked_number(adj.taken_rest, detected["rest_days"])
     rest_extra = 0 if book == "admin" else statutory
     unused_calc = unused_rest(opening_rest, entitlement, rest_extra, taken) if banked else 0
