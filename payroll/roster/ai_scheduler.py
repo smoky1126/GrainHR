@@ -537,8 +537,8 @@ def parse_cantonese_notes_with_ai(
         user_prompt=json.dumps(compact_payload, ensure_ascii=False),
         expect_json=True,
         temperature=0.1,
-        max_output_tokens=2048,
-        thinking_budget=512,
+        max_output_tokens=12288,
+        thinking_budget=None,
         cfg=cfg,
         transport=transport,
     )
@@ -611,8 +611,8 @@ def review_schedule_with_ai(
         user_prompt=json.dumps(payload, ensure_ascii=False),
         expect_json=True,
         temperature=0.2,
-        max_output_tokens=2048,
-        thinking_budget=512,
+        max_output_tokens=12288,
+        thinking_budget=None,
         cfg=cfg,
         transport=transport,
     )

@@ -356,7 +356,7 @@ def solve_retail_schedule(
         prev_pol = str(prev.get("last_polarity") or "")
         need_flip_mon = bool(prev_days > 0 and prev_pol in {"AM", "PM"} and target_pol.get(p["employee_no"]) != prev_pol)
         rem = float((p.get("balance") or {}).get("rest_remaining") or 0.0)
-        return (0 if need_flip_mon else 1, -prev_days, -rem, p["employee_no"])
+        return (0 if prev_days >= 5 else 1, -prev_days, 0 if need_flip_mon else 1, -rem, p["employee_no"])
 
     for p in sorted(ft_profiles, key=_rest_priority):
         emp = p["employee_no"]
@@ -528,6 +528,9 @@ def solve_retail_schedule(
                 eff_target = before_pol if (before_days > 0 and before_pol in {"AM", "PM"}) else target_pol.get(emp, "AM")
                 if slot_pol in {"AM", "PM"} and eff_target != slot_pol:
                     score += 4.0
+                # When recalling a rest day, heavily penalize staff already near a 6-day streak!
+                if allow_recall_rest:
+                    score += before_days * 3.0
                 # Cross-shop preference: prefer staff from larger shops (e.g. 5-FT WC over 2-FT HKU)
                 # and staff whose home shop's own open slots today are already filled
                 if allow_cross:
@@ -705,10 +708,13 @@ def solve_retail_schedule(
                 ft_work_count[chosen] += 1
                 cur_count += 1
                 # If we just recalled this staff's only rest day early in the week, reschedule a replacement rest day
-                # 2-4 days later so they don't hit a 7-day streak lockout at the end of the week!
-                if not planned_rest[chosen] and idx <= 4:
+                # respecting their existing streak so they stay <= 6 consecutive days!
+                if not planned_rest[chosen] and idx <= 5:
                     c_home = by_emp[chosen]["home_shop"]
-                    for rep_idx in range(min(6, idx + 2), 7):
+                    prev_c = int((by_emp[chosen].get("prev_streak_end") or {}).get("consecutive_days") or 0)
+                    # If prior streak + today already hits 5-6 days, put replacement rest IMMEDIATELY tomorrow (idx + 1)!
+                    start_rep = idx + 1 if (prev_c + idx + 1) >= 5 else min(6, idx + 2)
+                    for rep_idx in range(start_rep, 7):
                         rep_iso = ordered_isos[rep_idx]
                         if (chosen, rep_iso) not in assign:
                             _put(chosen, rep_iso, c_home, "休假")
