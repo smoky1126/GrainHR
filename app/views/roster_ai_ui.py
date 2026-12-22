@@ -214,10 +214,35 @@ def render_retail_ai_panel(week_dates, pool_people, pool_shop_list, staff_df, pa
         if job and job["status"] == "done" and job.get("result"):
             res = job["result"]
             st.success(
-                f"**🤖 AI 排班總結**（模型：`{res.get('model', '')}`"
-                + (" · 已自動覆核修正" if res.get("retried") else "")
+                f"**🤖 排班總結**（引擎：`{res.get('model', '')}`"
+                + (" · 已自動套用 AI 微調優化" if res.get("retried") else "")
                 + f"）\n\n{res.get('summary_zh') or '已完成全 5 店下星期更表編排。'}"
             )
+
+            review = res.get("ai_review")
+            if isinstance(review, dict) and (review.get("verdict_zh") or review.get("score") is not None):
+                with st.container(border=True):
+                    score_txt = f"　**最優化評分：{review['score']} / 100**" if review.get("score") is not None else ""
+                    st.markdown(f"**🧠 Google AI 最優化覆核分析**{score_txt}")
+                    if review.get("verdict_zh"):
+                        st.write(review["verdict_zh"])
+                    r1, r2 = st.columns(2)
+                    with r1:
+                        if review.get("strengths_zh"):
+                            st.markdown("**✅ 做得好的地方**")
+                            for s in review["strengths_zh"]:
+                                st.markdown(f"- {s}")
+                        if review.get("applied_tweaks"):
+                            st.markdown("**✨ AI 已自動優化調整**")
+                            for tw in review["applied_tweaks"]:
+                                st.markdown(f"- {tw}")
+                    with r2:
+                        if review.get("suggestions_zh"):
+                            st.markdown("**💡 實務微調建議**")
+                            for sg in review["suggestions_zh"]:
+                                st.markdown(f"- {sg}")
+                        if review.get("rejected_tweaks"):
+                            st.caption("已自動攔截不合規建議：" + "；".join(review["rejected_tweaks"]))
 
             c1, c2 = st.columns(2)
             with c1:

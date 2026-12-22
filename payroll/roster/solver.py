@@ -592,12 +592,14 @@ def solve_retail_schedule(
 
         # Pass E (Priority 3 — Surplus FT staff): Any FT staff still unassigned today!
         # All 5 shops' required manpower today is ALREADY satisfied -> genuine surplus capacity!
-        # Let staff with highest `rest_remaining` (or preferred extra off) take an extra rest day (double/triple off)!
+        # Prefer consecutive extra rest days (double/triple off) for staff with highest `rest_remaining`.
         unassigned_ft = [p for p in ft_profiles if (p["employee_no"], iso) not in assign]
+        prev_iso = ordered_isos[idx - 1] if idx > 0 else ""
         for p in sorted(
             unassigned_ft,
             key=lambda x: (
                 0 if x["employee_no"] in set(constraints.get("prefer_extra_off") or []) else 1,
+                0 if (prev_iso and prev_iso in planned_rest[x["employee_no"]]) else 1,
                 -float((x.get("balance") or {}).get("rest_remaining") or 0.0),
                 len(planned_rest[x["employee_no"]]),
             ),

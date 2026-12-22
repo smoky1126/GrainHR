@@ -300,19 +300,31 @@ class TestRetailAIRoster(unittest.TestCase):
         rules = {self.s1: load_shop_rules("retail", shop_codes=[self.s1])[self.s1]}
         calls = []
 
-        def fake_note_transport(_url, _token, body):
+        def fake_hybrid_transport(_url, _token, body):
             calls.append(body)
+            sys_txt = (((body.get("systemInstruction") or {}).get("parts") or [{}])[0]).get("text", "")
+            if "translate a Hong Kong bakery scheduler" in sys_txt:
+                return _vertex_ok({
+                    "force_off": [{"employee_no": "ESL001", "work_date": "2026-12-31", "leave": "休假"}],
+                    "force_shift": [],
+                    "extra_headcount": [],
+                    "prefer_extra_off": ["R001"],
+                    "notes_parsed_zh": ["丙三 12/31 放假"],
+                })
+            # Stage 3 AI optimality review: 1 invalid locked-cell tweak (must be blocked!) + score/verdict
             return _vertex_ok({
-                "force_off": [{"employee_no": "ESL001", "work_date": "2026-12-31", "leave": "休假"}],
-                "force_shift": [],
-                "extra_headcount": [],
-                "prefer_extra_off": ["R001"],
-                "notes_parsed_zh": ["丙三 12/31 放假"],
+                "optimality_score": 92,
+                "verdict_zh": "整體人手齊全，連更與補鐘安排合理。",
+                "strengths_zh": ["每日開關舖人手足夠"],
+                "suggestions_zh": ["可留意跨年人流變化"],
+                "recommended_tweaks": [
+                    {"employee_no": "R002", "work_date": "2026-12-29", "shop_code": self.s1, "shift_text": "08:00-17:30", "reason": "嘗試改鎖定年假"},
+                ],
             })
 
         cfg = {"project": "demo-proj", "location": "global", "model": "gemini-helium", "fallback_model": "gemini-4-hydrogen"}
 
-        # 1. No notes -> instant pure Python solver (0 AI calls, 0 critical violations, locked 年假 preserved!)
+        # 1. No notes -> Python solver + Stage 3 AI optimality review (1 AI call, 0 critical violations, locked tweak blocked!)
         res_fast = run_retail_ai_schedule(
             week,
             people[:3],
@@ -321,13 +333,14 @@ class TestRetailAIRoster(unittest.TestCase):
             keep_existing_work=True,
             shop_rules=rules,
             cfg=cfg,
-            transport=fake_note_transport,
+            transport=fake_hybrid_transport,
         )
-        self.assertEqual(len(calls), 0)
+        self.assertEqual(len(calls), 1)
         self.assertEqual(res_fast["critical_violations"], [])
-        self.assertIn("Python Solver", res_fast["model"])
+        self.assertEqual(res_fast["ai_review"]["score"], 92)
+        self.assertEqual(len(res_fast["ai_review"]["rejected_tweaks"]), 1)
 
-        # 2. With Cantonese notes -> 1 tiny AI constraint parse call + Python solver
+        # 2. With Cantonese notes -> Stage 1 AI note parse + Stage 2 Python solver + Stage 3 AI optimality review (2 AI calls)
         res = run_retail_ai_schedule(
             week,
             people[:3],
@@ -336,12 +349,13 @@ class TestRetailAIRoster(unittest.TestCase):
             keep_existing_work=True,
             shop_rules=rules,
             cfg=cfg,
-            transport=fake_note_transport,
+            transport=fake_hybrid_transport,
         )
-        self.assertEqual(len(calls), 1)
+        self.assertEqual(len(calls), 3)
         self.assertEqual(res["critical_violations"], [])
         self.assertIn("gemini-helium", res["model"])
         self.assertIn("丙三 12/31 放假", res["summary_zh"])
+        self.assertEqual(res["ai_review"]["score"], 92)
 
         # Apply to SQLite and verify BOTH pre-locked 年假 and Cantonese-parsed 12/31 休假 persisted!
         written = apply_ai_schedule(res, who="tester")
@@ -359,7 +373,7 @@ class TestRetailAIRoster(unittest.TestCase):
             staff_df=staff_df,
             shop_rules=rules,
             cfg=cfg,
-            transport=fake_note_transport,
+            transport=fake_hybrid_transport,
         )
         job = wait_for_roster_ai_job(tid, timeout=5.0)
         self.assertEqual(job["status"], "done")
