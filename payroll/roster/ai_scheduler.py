@@ -485,7 +485,7 @@ OPTIMALITY_REVIEW_SYSTEM = """You are a senior Hong Kong retail bakery operation
 Your job is to evaluate whether the schedule is OPTIMAL in real-world operations and suggest up to 6 targeted, high-value tweaks ONLY if they clearly improve the schedule WITHOUT breaking hard rules.
 
 PRIORITY HIERARCHY TO JUDGE BY:
-1. Store manpower & opening/closing coverage first (every shop meets weekday/Sat/Sun/PH targets; full-day or half-day cross-shop subs are welcome).
+1. Store manpower & opening/closing coverage first (every shop meets weekday/Sat/Sun/PH targets; BOTH full-day cross-shop subs AND partial-day 5-6h split transfers via `split_shop` + `split_end` are encouraged among eligible travelers).
 2. Shift continuity (NEVER flip AM<->PM mid-streak without a rest day) & fair weekly rest (ideally >=1 rest day per FT staff).
 3. Once manpower is satisfied: smooth OT compensation (keeping exact opening/closing hours), fair double days off (max 2 auto rest days/week spread evenly across local staff — avoid giving one person 3 days off so other local colleagues can enjoy 2 days off too!), and weekly AM<->PM rotation.
 
