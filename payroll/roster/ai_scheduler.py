@@ -61,10 +61,10 @@ STRONG PREFERENCES (FOLLOW THIS EXACT ORDER ONCE STORE MANPOWER IS SATISFIED):
 4. PART-TIME (PT) HABITS: Schedule PT staff on their usual shop, typical weekdays, and typical shifts unless user instructions state they are unavailable.
 5. MOM'S WEEKLY INSTRUCTIONS: Honor any special notes in `user_instructions` with top priority (second only to zero double-booking and locked cells).
 
-OUTPUT STRICT JSON ONLY (no markdown prose outside JSON):
+OUTPUT STRICT JSON ONLY (no markdown prose outside JSON; omit `split_shop`, `split_end`, `note` when empty to keep JSON compact):
 {
   "shifts": [
-    {"employee_no": "R001", "work_date": "2026-12-28", "shop_code": "S1_Retail", "shift_text": "08:15-17:45", "split_shop": "", "split_end": "", "note": ""}
+    {"employee_no": "R001", "work_date": "2026-12-28", "shop_code": "S1_Retail", "shift_text": "08:15-17:45"}
   ],
   "ot_adjustments_summary": ["短句說明今星期誰有補鐘／加班（繁體中文）"],
   "rest_balance_summary": ["短句說明今星期休假分配重點（繁體中文）"],
@@ -500,6 +500,8 @@ def run_retail_ai_schedule(
         user_prompt=prompt,
         expect_json=True,
         temperature=0.2,
+        max_output_tokens=32768,
+        thinking_budget=4096,
         cfg=cfg,
         transport=transport,
     )
@@ -533,6 +535,8 @@ def run_retail_ai_schedule(
             user_prompt=repair_prompt,
             expect_json=True,
             temperature=0.15,
+            max_output_tokens=32768,
+            thinking_budget=4096,
             cfg=cfg,
             transport=transport,
         )

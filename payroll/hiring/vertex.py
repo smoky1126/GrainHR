@@ -23,7 +23,7 @@ import urllib.request
 from payroll.core.settings import ai_config
 
 _TOKEN_LOCK = threading.Lock()
-_TOKEN_CACHE = {"token": "", "expires_at": 0.0, "source": ""}
+_TOKEN_CACHE = {"token": "", "expires_at": 0.0, "source": "", "key_path": ""}
 
 IMAGE_MIMES = {"image/jpeg", "image/png", "image/webp"}
 CV_ALLOWED_MIMES = IMAGE_MIMES | {"application/pdf", "video/mp4", "video/quicktime", "video/webm"}
@@ -172,12 +172,16 @@ def get_gcp_access_token(cfg=None):
     """Obtain a cached GCP OAuth2 Bearer token (SA JSON -> GCE Metadata -> gcloud ADC)."""
     cfg = cfg or ai_config()
     now = time.time()
+    key_path = cfg.get("credentials_file") or ""
     with _TOKEN_LOCK:
-        if _TOKEN_CACHE["token"] and _TOKEN_CACHE["expires_at"] - now > 120:
+        if (
+            _TOKEN_CACHE["token"]
+            and _TOKEN_CACHE["expires_at"] - now > 120
+            and _TOKEN_CACHE.get("key_path", "") == key_path
+        ):
             return _TOKEN_CACHE["token"], _TOKEN_CACHE["source"]
 
     # Path 1: Explicit Service Account JSON key
-    key_path = cfg.get("credentials_file") or ""
     if key_path and Path(key_path).is_file():
         sa = json.loads(Path(key_path).read_text(encoding="utf-8"))
         jwt_assertion = _sign_sa_jwt(sa)
@@ -198,7 +202,7 @@ def get_gcp_access_token(cfg=None):
         ttl = int(payload.get("expires_in") or 3600)
         source = f"Service Account ({sa.get('client_email', '')})"
         with _TOKEN_LOCK:
-            _TOKEN_CACHE.update(token=token, expires_at=now + ttl, source=source)
+            _TOKEN_CACHE.update(token=token, expires_at=now + ttl, source=source, key_path=key_path)
         return token, source
 
     # Path 2: GCE VM Metadata Server (automatic on GCP VM)
@@ -213,7 +217,7 @@ def get_gcp_access_token(cfg=None):
         ttl = int(payload.get("expires_in") or 3000)
         source = "GCE VM Metadata Server"
         with _TOKEN_LOCK:
-            _TOKEN_CACHE.update(token=token, expires_at=now + ttl, source=source)
+            _TOKEN_CACHE.update(token=token, expires_at=now + ttl, source=source, key_path=key_path)
         return token, source
     except Exception:
         pass
@@ -230,7 +234,7 @@ def get_gcp_access_token(cfg=None):
         if proc.returncode == 0 and token:
             source = "Local gcloud ADC"
             with _TOKEN_LOCK:
-                _TOKEN_CACHE.update(token=token, expires_at=now + 1800, source=source)
+                _TOKEN_CACHE.update(token=token, expires_at=now + 1800, source=source, key_path=key_path)
             return token, source
     except Exception:
         pass
@@ -304,6 +308,8 @@ def call_vertex_ai(
     inline_parts=None,
     expect_json=True,
     temperature=0.3,
+    max_output_tokens=16384,
+    thinking_budget=None,
     cfg=None,
     transport=None,
 ):
@@ -320,16 +326,30 @@ def call_vertex_ai(
 
     token, _source = ("test-token", "test") if transport is not None else get_gcp_access_token(cfg)
     parts = [{"text": user_prompt}, *(list(inline_parts) if inline_parts else [])]
-    body = {
-        "systemInstruction": {"role": "system", "parts": [{"text": system_instruction}]},
-        "contents": [{"role": "user", "parts": parts}],
-        "generationConfig": {"temperature": float(temperature), "maxOutputTokens": 8192},
-    }
-    if expect_json:
-        body["generationConfig"]["responseMimeType"] = "application/json"
+
+    def _build_body(include_thinking):
+        gen_cfg = {
+            "temperature": float(temperature),
+            "maxOutputTokens": int(max_output_tokens or 16384),
+        }
+        if expect_json:
+            gen_cfg["responseMimeType"] = "application/json"
+        if include_thinking and thinking_budget is not None:
+            gen_cfg["thinkingConfig"] = {"thinkingBudget": int(thinking_budget)}
+        return {
+            "systemInstruction": {"role": "system", "parts": [{"text": system_instruction}]},
+            "contents": [{"role": "user", "parts": parts}],
+            "generationConfig": gen_cfg,
+        }
 
     post_fn = transport or _post_vertex
+    body = _build_body(include_thinking=thinking_budget is not None)
     status, payload = post_fn(vertex_endpoint(project, location, active_model), token, body)
+
+    # If a model rejects thinkingConfig with HTTP 400, retry cleanly without thinkingConfig
+    if status == 400 and thinking_budget is not None:
+        body = _build_body(include_thinking=False)
+        status, payload = post_fn(vertex_endpoint(project, location, active_model), token, body)
 
     if (
         status != 200
@@ -338,6 +358,7 @@ def call_vertex_ai(
         and status in {403, 404, 429, 500, 502, 503, 504}
     ):
         active_model = fallback_model
+        body = _build_body(include_thinking=False)
         status, payload = post_fn(vertex_endpoint(project, location, active_model), token, body)
 
     if status != 200:
@@ -345,14 +366,23 @@ def call_vertex_ai(
         raise RuntimeError(f"Vertex AI HTTP {status}: {str(detail)[:360]}")
 
     candidates = (payload or {}).get("candidates") or []
-    content_parts = ((candidates[0] if candidates else {}).get("content") or {}).get("parts") or []
-    raw_text = "\n".join(str(p.get("text") or "") for p in content_parts).strip()
+    cand0 = candidates[0] if candidates else {}
+    content_parts = (cand0.get("content") or {}).get("parts") or []
+    # Skip model internal thought parts when extracting final JSON / text
+    answer_parts = [p for p in content_parts if not p.get("thought")]
+    raw_text = "\n".join(str(p.get("text") or "") for p in (answer_parts or content_parts)).strip()
     if not raw_text:
-        raise RuntimeError("Vertex AI 回傳空白內容，請稍後再試。")
+        finish = cand0.get("finishReason") or "UNKNOWN"
+        usage = (payload or {}).get("usageMetadata") or {}
+        thoughts = usage.get("thoughtsTokenCount")
+        extra = f"（finishReason={finish}" + (f", thoughts={thoughts}" if thoughts else "") + "）"
+        raise RuntimeError(f"Vertex AI 回傳空白內容{extra}，請稍後再試。")
 
     parsed = extract_json_from_text(raw_text) if expect_json else None
     if expect_json and not isinstance(parsed, dict):
-        raise RuntimeError("AI 回傳格式異常（無法解析 JSON），請重試。")
+        finish = cand0.get("finishReason") or ""
+        suffix = f"（finishReason={finish}）" if finish else ""
+        raise RuntimeError(f"AI 回傳格式異常（無法解析 JSON）{suffix}，請重試。")
 
     return {
         "parsed": parsed,
