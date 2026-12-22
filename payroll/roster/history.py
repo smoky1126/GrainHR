@@ -612,7 +612,7 @@ def build_staff_profiles(people, week_dates, *, staff_df=None, rules_by_shop=Non
 
     prev_week_isos = [(week_start - timedelta(days=7 - i)).isoformat() for i in range(7)]
     recent_cutoff = (week_start - timedelta(days=62)).isoformat()
-    travel_cutoff = (week_start - timedelta(days=185)).isoformat()
+    travel_cutoff = recent_cutoff
     travel_overrides = roster_travel_config()
     profiles = []
 
@@ -620,7 +620,7 @@ def build_staff_profiles(people, week_dates, *, staff_df=None, rules_by_shop=Non
         emp = person["employee_no"]
         emp_hist = by_emp.get(emp, {})
 
-        # 1. Cross-shop history (past ~6 months), recent activity (~2 months), stable rest weekdays, PT habits
+        # 1. Cross-shop history (recent ~2 months, e.g. Dec/Nov), recent activity (~2 months), stable rest weekdays, PT habits
         travel_shop_counts = Counter()
         recent_work_days = 0
         rest_wd = Counter()
@@ -637,14 +637,14 @@ def build_staff_profiles(people, week_dates, *, staff_df=None, rules_by_shop=Non
             if not txt:
                 continue
             is_recent = iso >= recent_cutoff
-            is_half_year = iso >= travel_cutoff
+            is_travel_window = iso >= travel_cutoff
             if is_leave_text(txt):
                 if "休假" in txt:
                     rest_wd[d.weekday()] += 1
             else:
                 sc = str(row.get("shop_code") or "").strip()
                 sp = str(row.get("split_shop") or "").strip()
-                if is_half_year:
+                if is_travel_window:
                     if sc:
                         travel_shop_counts[sc] += 1
                     if sp:
@@ -660,7 +660,9 @@ def build_staff_profiles(people, week_dates, *, staff_df=None, rules_by_shop=Non
         if emp in travel_overrides:
             cross_shops = [s for s in travel_overrides[emp] if s != home]
         else:
-            cross_shops = [s for s, _ in travel_shop_counts.most_common(5) if s != home]
+            # Require >= 2 shifts at another shop over the past ~2 months (filters out 1-off emergencies)
+            min_travel = 2 if recent_work_days >= 10 else 1
+            cross_shops = [s for s, cnt in travel_shop_counts.most_common(5) if s != home and cnt >= min_travel]
         stable_rest = [_WEEKDAY_EN[wd] for wd, _ in rest_wd.most_common(2)]
         pt_weekdays = [_WEEKDAY_EN[wd] for wd, _ in pt_wd.most_common(5)]
         pt_top_shifts = [s for s, _ in pt_shifts.most_common(3)]
