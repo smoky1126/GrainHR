@@ -188,6 +188,23 @@ def roster_rules_config():
     return out
 
 
+def roster_travel_config():
+    """Optional per-employee allowed cross-shop list from company.toml [roster_travel]."""
+    raw = load().get("roster_travel") or {}
+    out = {}
+    if not isinstance(raw, dict):
+        return out
+    for emp, shops in raw.items():
+        key = str(emp).strip()
+        if not key:
+            continue
+        if isinstance(shops, (list, tuple)):
+            out[key] = [str(s).strip() for s in shops if str(s).strip()]
+        elif isinstance(shops, str):
+            out[key] = [s.strip() for s in shops.split(",") if s.strip()]
+    return out
+
+
 def match_tokens():
     return [str(token) for token in (load().get("match") or {}).get("second_company") or [] if str(token)]
 

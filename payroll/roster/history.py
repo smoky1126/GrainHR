@@ -23,7 +23,7 @@ import pandas as pd
 from payroll.core.config import SKIPROWS, home as payroll_home, parse_month
 from payroll.core.holidays import GENERAL, STATUTORY, holiday_count
 from payroll.core.money import rest_days_given, unused_rest
-from payroll.core.settings import name_aliases
+from payroll.core.settings import name_aliases, roster_travel_config
 from payroll.roster.io import _match_person, parse_shift_cell
 from payroll.roster.store import (
     is_leave_text,
@@ -613,6 +613,7 @@ def build_staff_profiles(people, week_dates, *, staff_df=None, rules_by_shop=Non
     prev_week_isos = [(week_start - timedelta(days=7 - i)).isoformat() for i in range(7)]
     recent_cutoff = (week_start - timedelta(days=62)).isoformat()
     travel_cutoff = (week_start - timedelta(days=185)).isoformat()
+    travel_overrides = roster_travel_config()
     profiles = []
 
     for person in people:
@@ -656,7 +657,10 @@ def build_staff_profiles(people, week_dates, *, staff_df=None, rules_by_shop=Non
                         pt_weeks_seen.add(d.isocalendar()[:2])
 
         home = person.get("home_shop") or ""
-        cross_shops = [s for s, _ in travel_shop_counts.most_common(5) if s != home]
+        if emp in travel_overrides:
+            cross_shops = [s for s in travel_overrides[emp] if s != home]
+        else:
+            cross_shops = [s for s, _ in travel_shop_counts.most_common(5) if s != home]
         stable_rest = [_WEEKDAY_EN[wd] for wd, _ in rest_wd.most_common(2)]
         pt_weekdays = [_WEEKDAY_EN[wd] for wd, _ in pt_wd.most_common(5)]
         pt_top_shifts = [s for s, _ in pt_shifts.most_common(3)]

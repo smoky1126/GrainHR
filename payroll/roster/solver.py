@@ -520,13 +520,15 @@ def solve_retail_schedule(
                 eff_target = before_pol if (before_days > 0 and before_pol in {"AM", "PM"}) else target_pol.get(emp, "AM")
                 if slot_pol in {"AM", "PM"} and eff_target != slot_pol:
                     score += 4.0
-                # Cross-shop preference: prefer staff who have actually worked at `sc` before, AND from shops with more FT staff!
+                # Cross-shop preference: prefer staff from larger shops (e.g. 5-FT WC over 2-FT HKU)
+                # and staff whose home shop's own open slots today are already filled
                 if allow_cross:
                     if sc in (p.get("cross_shop_history") or []):
                         score -= 2.5
-                    # Prefer borrowing from shops whose own open slots today are already filled
                     home_still_needs = len(shop_open_slots.get(p["home_shop"], []))
                     score += home_still_needs * 4.0
+                    home_ft_size = sum(1 for x in ft_profiles if x["home_shop"] == p["home_shop"])
+                    score -= home_ft_size * 0.8
                 # Prefer staff with fewer shifts worked so far & lower rest_remaining
                 score += ft_work_count[emp] * 0.4
                 rem = float((p.get("balance") or {}).get("rest_remaining") or 0.0)
@@ -568,7 +570,7 @@ def solve_retail_schedule(
             )
             still_open = []
             for sl in shop_open_slots[sc]:
-                if sl.get("prefer_pt") and _slot_polarity(sl) != "LONG" and cur_count >= min_target:
+                if cur_count >= min_target:
                     still_open.append(sl)
                     continue
                 spol = _slot_polarity(sl)
@@ -607,13 +609,35 @@ def solve_retail_schedule(
                         cur_count += 1
                         swapped = True
                         break
-                    # Can a DIFFERENT unassigned home FT of donor_sc backfill saved_donor_entry's slot?
+                    # Can a DIFFERENT unassigned home FT, eligible 3rd-shop traveler, or active home PT backfill donor_sc?
                     donor_pol = shift_polarity(saved_donor_entry["shift_text"])
                     repl = [c for c in _eligible_ft(donor_sc, donor_pol, allow_cross=False) if c[1] != emp]
+                    if not repl:
+                        repl = [
+                            c for c in _eligible_ft(donor_sc, donor_pol, allow_cross=True, require_travel_history=True)
+                            if c[1] != emp and by_emp[c[1]]["home_shop"] != sc
+                        ]
                     if repl:
                         rep_emp = repl[0][1]
                         _put(rep_emp, iso, donor_sc, saved_donor_entry["shift_text"])
                         ft_work_count[rep_emp] += 1
+                        _put(emp, iso, sc, sl["time"])
+                        cur_count += 1
+                        swapped = True
+                        break
+                    # Check if an active home PT of donor_sc is free today to backfill donor_sc!
+                    pt_repl = [
+                        pt_p["employee_no"]
+                        for pt_p in active_pt_profiles
+                        if pt_p["home_shop"] == donor_sc
+                        and (pt_p["employee_no"], iso) not in assign
+                        and (pt_p["employee_no"], iso) not in pt_blocked
+                        and pt_days_used[pt_p["employee_no"]] < 5
+                    ]
+                    if pt_repl:
+                        rep_pt = pt_repl[0]
+                        _put(rep_pt, iso, donor_sc, saved_donor_entry["shift_text"])
+                        pt_days_used[rep_pt] += 1
                         _put(emp, iso, sc, sl["time"])
                         cur_count += 1
                         swapped = True
@@ -672,6 +696,16 @@ def solve_retail_schedule(
                 _put(chosen, iso, sc, sl["time"])
                 ft_work_count[chosen] += 1
                 cur_count += 1
+                # If we just recalled this staff's only rest day early in the week, reschedule a replacement rest day
+                # 2-4 days later so they don't hit a 7-day streak lockout at the end of the week!
+                if not planned_rest[chosen] and idx <= 4:
+                    c_home = by_emp[chosen]["home_shop"]
+                    for rep_idx in range(min(6, idx + 2), 7):
+                        rep_iso = ordered_isos[rep_idx]
+                        if (chosen, rep_iso) not in assign:
+                            _put(chosen, rep_iso, c_home, "休假")
+                            planned_rest[chosen].add(rep_iso)
+                            break
             shop_open_slots[sc] = still_open
 
         # Pass E (Priority 3 — Surplus FT staff): Any FT staff still unassigned today!
