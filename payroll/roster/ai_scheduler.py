@@ -24,6 +24,7 @@ from payroll.roster.solver import solve_retail_schedule
 from payroll.roster.store import (
     LEAVE_CODES,
     bulk_upsert_shifts,
+    clear_week_shifts,
     is_leave_text,
     load_shifts,
     load_shop_rules,
@@ -889,6 +890,7 @@ def run_retail_ai_schedule(
         "week_start": week_dates[0].isoformat(),
         "week_end": week_dates[-1].isoformat(),
         "selected_shops": list(shop_rules.keys()),
+        "selected_employees": sorted(selected_emps),
         "shifts": final_shifts,
         "locked_count": len(locked_cells),
         "model": model_label,
@@ -908,7 +910,11 @@ def run_retail_ai_schedule(
 
 
 def apply_ai_schedule(result, *, who=""):
-    """Write an approved AI schedule preview atomically into local SQLite roster.db."""
+    """Write an approved AI schedule preview atomically into local SQLite roster.db.
+
+    Clears stale shifts (e.g. previously auto-scheduled PT shifts that are no longer scheduled)
+    for `selected_employees` in that week before writing the new schedule.
+    """
     shifts = (result or {}).get("shifts") or []
     if not shifts:
         return 0
@@ -918,6 +924,8 @@ def apply_ai_schedule(result, *, who=""):
     if w_start and w_end:
         for row in load_shifts(w_start, w_end, pool="retail"):
             locked_existing[(row["employee_no"], row["work_date"])] = row
+        sel_emps = (result or {}).get("selected_employees") or sorted({s["employee_no"] for s in shifts})
+        clear_week_shifts(w_start, w_end, employee_nos=sel_emps)
     tagged = []
     for s in shifts:
         item = dict(s)

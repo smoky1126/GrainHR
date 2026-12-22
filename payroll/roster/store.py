@@ -486,6 +486,24 @@ def delete_shift(employee_no, work_date):
         db.close()
 
 
+def clear_week_shifts(start_iso, end_iso, *, employee_nos):
+    """Delete all shifts in [start_iso, end_iso] for the given employee_nos (used on clean apply / PT reset)."""
+    emps = [str(e).strip() for e in (employee_nos or []) if str(e).strip()]
+    if not emps:
+        return 0
+    placeholders = ",".join("?" for _ in emps)
+    db = _connect()
+    try:
+        cur = db.execute(
+            f"DELETE FROM shifts WHERE work_date >= ? AND work_date <= ? AND employee_no IN ({placeholders})",
+            [str(start_iso)[:10], str(end_iso)[:10], *emps],
+        )
+        db.commit()
+        return cur.rowcount
+    finally:
+        db.close()
+
+
 def copy_week(src_monday, dst_monday, *, pool=None, month_filter=None, overwrite=False, who=""):
     """Copy a 7-day Monday-to-Sunday block onto another week (only dates within month_filter if set)."""
     src_end = src_monday + timedelta(days=6)

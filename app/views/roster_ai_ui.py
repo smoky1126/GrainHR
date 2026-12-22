@@ -18,6 +18,7 @@ from payroll.roster.ai_scheduler import (
 from payroll.roster.history import compute_retail_balances, week_holiday_context
 from payroll.roster.store import (
     bulk_save_ot_adjustments,
+    clear_week_shifts,
     is_leave_text,
     load_shifts,
     load_shop_rules,
@@ -449,6 +450,14 @@ def render_retail_ai_panel(week_dates, pool_people, pool_shop_list, staff_df, pa
                 parts.append(f"📌 **已鎖定現有全職班次**：{locked_ft_work_cnt} 格")
             if parts:
                 st.info("🔒 **今次排班會自動保留以下項目（唔使重打）：**\n\n" + "\n\n".join(parts))
+            if locked_pt_tags:
+                if st.button(
+                    f"🧹 清除所選分店本週全部 {len(locked_pt_tags)} 格兼職更（重新填已報更兼職）",
+                    key=f"ai-clear-pt-{week_start.isoformat()}",
+                ):
+                    removed = clear_week_shifts(week_start.isoformat(), week_end.isoformat(), employee_nos=pt_emp_set)
+                    st.toast(f"已清除本週 {removed} 格兼職更！可於主表格重新只填已報更的兼職。")
+                    st.rerun()
 
         if st.button(
             "✨ 開始 AI 智能排班",
