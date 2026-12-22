@@ -330,8 +330,19 @@ def render_retail_ai_panel(week_dates, pool_people, pool_shop_list, staff_df, pa
             else:
                 st.caption("✅ 所有硬性規則（零撞更、保留鎖定假期、早夜更連續不亂轉、每店開關舖人手）全部通過！")
 
-            st.markdown("**📋 預覽全 5 店新更表**")
-            _render_preview_table(res, week_dates, pool_people, pool_shop_list)
+            sel_shops = res.get("selected_shops")
+            preview_shops = (
+                [(c, lbl) for c, lbl in pool_shop_list if c in set(sel_shops)]
+                if sel_shops
+                else pool_shop_list
+            )
+            preview_people = (
+                [p for p in pool_people if p["home_shop"] in set(sel_shops)]
+                if sel_shops
+                else pool_people
+            )
+            st.markdown(f"**📋 預覽已選 {len(preview_shops)} 店新更表**")
+            _render_preview_table(res, week_dates, preview_people, preview_shops)
 
             a1, a2 = st.columns([1.8, 1.0])
             if a1.button("✅ 套用到下星期更表", type="primary", width="stretch", key=f"ai-apply-{task_id}"):
@@ -348,14 +359,29 @@ def render_retail_ai_panel(week_dates, pool_people, pool_shop_list, staff_df, pa
             return
 
         # Input step (before running AI)
-        st.caption("💡 如果同事下星期有指定放假（年假／休假），請先喺主表格填好，AI 會自動鎖定絕對唔會郁佢。")
+        shop_codes = [c for c, _ in pool_shop_list]
+        picked_shops = st.pills(
+            "🏪 選擇今次要排班的分店（未交更的分店可先取消勾選，系統唔會郁佢）",
+            options=shop_codes,
+            default=shop_codes,
+            format_func=lambda c: short_shop_name(c),
+            selection_mode="multi",
+            key=f"ai-shops-{week_start.isoformat()}",
+        ) or []
+
+        st.caption("💡 如果同事有指定假期或兼職已報更，可先填喺主表格，或直接喺下面用廣東話寫低（例如邊日返邊更）。")
         notes = st.text_area(
-            "🗣️ 本週特別要求（選填，可直接打廣東話）",
-            placeholder="例如：兼職同事星期三唔得閒；星期五六假期分店 A 要多 1 個幫手；陳小明想星期二放假…",
+            "🗣️ 本週特別要求／兼職已報更（選填，可直接打廣東話）",
+            placeholder="例如：兼職同事只返星期一二四 08:30-21:15；星期五六假期分店 A 要多 1 個幫手；陳小明想星期二放假…",
             height=90,
             key=f"ai-notes-{week_start.isoformat()}",
         )
-        existing_week = load_shifts(week_start.isoformat(), week_end.isoformat(), pool="retail")
+
+        selected_emps = {p["employee_no"] for p in pool_people if p["home_shop"] in set(picked_shops)}
+        existing_week = [
+            r for r in load_shifts(week_start.isoformat(), week_end.isoformat(), pool="retail")
+            if r.get("employee_no") in selected_emps
+        ]
         existing_work_cnt = sum(1 for r in existing_week if r.get("shift_text") and not is_leave_text(r["shift_text"]))
         mode_opts = ("fill_blanks", "keep_all_leaves", "fresh_all")
         mode_labels = {
@@ -372,11 +398,17 @@ def render_retail_ai_panel(week_dates, pool_people, pool_shop_list, staff_df, pa
             key=f"ai-mode-{week_start.isoformat()}",
         ) or default_mode
         if existing_work_cnt > 0 and mode == "fresh_all":
-            st.caption(f"🔄 偵測到下星期已有 {existing_work_cnt} 格舊班次，已切換為「整週重新排班」（自動重排例假休假，仍強制保留年假／病假／勞工假）。")
+            st.caption(f"🔄 偵測到所選分店下星期已有 {existing_work_cnt} 格舊班次，已切換為「整週重新排班」（自動重排例假休假，仍強制保留年假／病假／勞工假）。")
         elif existing_work_cnt > 0 and mode == "fill_blanks":
-            st.warning(f"⚠️ 下星期已有 {existing_work_cnt} 格上班班次——「只補空白格」不會覆蓋舊班次。")
+            st.warning(f"⚠️ 所選分店下星期已有 {existing_work_cnt} 格上班班次——「只補空白格」不會覆蓋舊班次。")
 
-        if st.button("✨ 開始 AI 智能排班", type="primary", width="stretch", key=f"ai-go-{week_start.isoformat()}"):
+        if st.button(
+            "✨ 開始 AI 智能排班",
+            type="primary",
+            width="stretch",
+            disabled=not picked_shops,
+            key=f"ai-go-{week_start.isoformat()}",
+        ):
             new_id = submit_roster_ai_job(
                 week_dates,
                 pool_people,
@@ -384,6 +416,7 @@ def render_retail_ai_panel(week_dates, pool_people, pool_shop_list, staff_df, pa
                 user_instructions=notes,
                 keep_existing_work=(mode == "fill_blanks"),
                 keep_regular_rest=(mode != "fresh_all"),
+                selected_shops=list(picked_shops),
             )
             st.session_state[task_key] = new_id
             st.rerun()

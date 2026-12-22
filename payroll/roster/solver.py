@@ -281,6 +281,7 @@ def solve_retail_schedule(
         if p.get("recent_work_days", 1) > 0
         or any((p["employee_no"], iso) in hard_locked for iso in ordered_isos)
     ]
+    pt_exact = set(str(e).strip() for e in (constraints.get("pt_exact_schedule") or []) if str(e).strip())
     pt_days_used = defaultdict(int)
     for p in active_pt_profiles:
         emp = p["employee_no"]
@@ -290,6 +291,12 @@ def solve_retail_schedule(
         for iso in ordered_isos:
             if (emp, iso) in assign and not is_leave_text(assign[(emp, iso)]["shift_text"]):
                 pt_days_used[emp] += 1
+        if emp in pt_exact:
+            # Mom explicitly provided this PT's shifts for the week; never auto-add extra days
+            for iso in ordered_isos:
+                if (emp, iso) not in assign:
+                    pt_blocked.add((emp, iso))
+            continue
 
         max_days = max(1, min(5, round(float(p.get("pt_avg_days_per_week") or 2.0))))
         pref_wds = p.get("pt_typical_weekdays") or ["Mon", "Tue", "Wed", "Thu", "Fri"]
