@@ -91,6 +91,13 @@ CREATE TABLE IF NOT EXISTS ot_bank_adjustments (
     updated_at TEXT NOT NULL DEFAULT '',
     updated_by TEXT NOT NULL DEFAULT ''
 );
+
+CREATE TABLE IF NOT EXISTS roster_week_notes (
+    week_start TEXT PRIMARY KEY,
+    notes TEXT NOT NULL DEFAULT '',
+    updated_at TEXT NOT NULL DEFAULT '',
+    updated_by TEXT NOT NULL DEFAULT ''
+);
 """
 
 
@@ -726,3 +733,38 @@ def bulk_save_ot_adjustments(items, *, who=""):
         db.close()
     snapshot_if_due()
     return len(rows)
+
+
+def load_week_note(week_start):
+    """Return saved Cantonese weekly instruction note for `week_start` (YYYY-MM-DD)."""
+    db = _connect()
+    try:
+        row = db.execute(
+            "SELECT notes FROM roster_week_notes WHERE week_start = ?",
+            (str(week_start)[:10],),
+        ).fetchone()
+        return str(row["notes"] or "") if row else ""
+    finally:
+        db.close()
+
+
+def save_week_note(week_start, notes, *, who=""):
+    """Persist weekly AI scheduling note in roster.db so it survives regenerates & refreshes."""
+    now = _now()
+    user = who or actor() or "user"
+    db = _connect()
+    try:
+        db.execute(
+            """
+            INSERT INTO roster_week_notes(week_start, notes, updated_at, updated_by)
+            VALUES(?, ?, ?, ?)
+            ON CONFLICT(week_start) DO UPDATE SET
+                notes = excluded.notes,
+                updated_at = excluded.updated_at,
+                updated_by = excluded.updated_by
+            """,
+            (str(week_start)[:10], str(notes or "").strip(), now, user),
+        )
+        db.commit()
+    finally:
+        db.close()

@@ -20,8 +20,10 @@ from payroll.roster.store import (
     is_leave_text,
     load_shifts,
     load_shop_rules,
+    load_week_note,
     normalize_shift_text,
     save_shop_rule,
+    save_week_note,
     shift_polarity,
 )
 
@@ -369,12 +371,15 @@ def render_retail_ai_panel(week_dates, pool_people, pool_shop_list, staff_df, pa
             key=f"ai-shops-{week_start.isoformat()}",
         ) or []
 
-        st.caption("💡 如果同事有指定假期或兼職已報更，可先填喺主表格，或直接喺下面用廣東話寫低（例如邊日返邊更）。")
+        st.caption("💡 主表格手動填入的兼職更與特別假期，以及下方特別要求都會自動記住，重新生成唔使重打。")
+        notes_key = f"ai-notes-{week_start.isoformat()}"
+        if notes_key not in st.session_state:
+            st.session_state[notes_key] = load_week_note(week_start.isoformat())
         notes = st.text_area(
-            "🗣️ 本週特別要求／兼職已報更（選填，可直接打廣東話）",
+            "🗣️ 本週特別要求／兼職已報更（自動儲存，重新生成唔使重打）",
             placeholder="例如：兼職同事只返星期一二四 08:30-21:15；星期五六假期分店 A 要多 1 個幫手；陳小明想星期二放假…",
             height=90,
-            key=f"ai-notes-{week_start.isoformat()}",
+            key=notes_key,
         )
 
         selected_emps = {p["employee_no"] for p in pool_people if p["home_shop"] in set(picked_shops)}
@@ -416,6 +421,7 @@ def render_retail_ai_panel(week_dates, pool_people, pool_shop_list, staff_df, pa
             disabled=not picked_shops,
             key=f"ai-go-{week_start.isoformat()}",
         ):
+            save_week_note(week_start.isoformat(), notes)
             new_id = submit_roster_ai_job(
                 week_dates,
                 pool_people,

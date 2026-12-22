@@ -85,14 +85,17 @@ def _expected_min_headcount(rule, day_type):
     return int(rule.get("min_weekday") or 2)
 
 
-def build_locked_cells(existing_shifts, *, keep_existing_work=True, keep_regular_rest=True):
+def build_locked_cells(existing_shifts, *, keep_existing_work=True, keep_regular_rest=True, pt_emps=None):
     """Build dict {(employee_no, work_date): shift_dict} that AI must preserve verbatim.
 
     - Special leaves (`年假`, `病假`, `勞工假`, `生日假`, `無薪假`) are ALWAYS locked.
+    - Manually entered PT shifts (`emp in pt_emps` and `note != 'ai'`) are ALWAYS locked so Mom never
+      loses reported PT availability on regenerate.
     - Regular `休假` is locked when `keep_regular_rest=True` (unless tagged `note == 'ai'` from a prior AI run
       while `keep_existing_work=False`).
-    - Working shifts are locked when `keep_existing_work=True`.
+    - Other working shifts are locked when `keep_existing_work=True`.
     """
+    pt_set = set(pt_emps or ())
     locked = {}
     for row in existing_shifts or []:
         emp = str(row.get("employee_no") or "").strip()
@@ -107,6 +110,8 @@ def build_locked_cells(existing_shifts, *, keep_existing_work=True, keep_regular
             should_lock = True
         elif is_regular_rest:
             should_lock = keep_existing_work or (keep_regular_rest and note != "ai")
+        elif emp in pt_set and note != "ai":
+            should_lock = True
         else:
             should_lock = keep_existing_work
         if should_lock:
@@ -752,6 +757,7 @@ def run_retail_ai_schedule(
         raise ValueError("所選分店目前沒有在職的零售部同事，無法進行排班。")
 
     selected_emps = {p["employee_no"] for p in retail_people}
+    pt_emps = {p["employee_no"] for p in retail_people if p.get("is_pt")}
     existing_week = [
         r for r in load_shifts(week_dates[0].isoformat(), week_dates[-1].isoformat(), pool="retail")
         if r.get("employee_no") in selected_emps
@@ -760,6 +766,7 @@ def run_retail_ai_schedule(
         existing_week,
         keep_existing_work=keep_existing_work,
         keep_regular_rest=keep_regular_rest,
+        pt_emps=pt_emps,
     )
     hist_shifts = load_historical_shifts(retail_people, pool="retail", up_to_date=week_dates[0] - timedelta(days=1))
     profiles = build_staff_profiles(
@@ -905,10 +912,23 @@ def apply_ai_schedule(result, *, who=""):
     shifts = (result or {}).get("shifts") or []
     if not shifts:
         return 0
+    locked_existing = {}
+    w_start = (result or {}).get("week_start") or ""
+    w_end = (result or {}).get("week_end") or ""
+    if w_start and w_end:
+        for row in load_shifts(w_start, w_end, pool="retail"):
+            locked_existing[(row["employee_no"], row["work_date"])] = row
     tagged = []
     for s in shifts:
         item = dict(s)
-        if "休假" in str(item.get("shift_text") or "") and not str(item.get("note") or "").strip():
+        prev = locked_existing.get((item.get("employee_no"), item.get("work_date")))
+        # Preserve manual entry's blank note if the exact same shift was already manually entered
+        is_same_manual = (
+            prev is not None
+            and str(prev.get("note") or "").strip() != "ai"
+            and normalize_shift_text(prev.get("shift_text") or "") == normalize_shift_text(item.get("shift_text") or "")
+        )
+        if not is_same_manual and not str(item.get("note") or "").strip():
             item["note"] = "ai"
         tagged.append(item)
     return bulk_upsert_shifts(tagged, who=who or actor() or "ai-roster")
