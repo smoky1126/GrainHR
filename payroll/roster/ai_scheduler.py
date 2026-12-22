@@ -390,15 +390,34 @@ def validate_schedule(
         }
 
     # 3. Per-shop daily coverage check
+    def _req_pm(rule_d, d_type):
+        if d_type == "PH":
+            sl = rule_d.get("ph_slots") or rule_d.get("sun_slots") or rule_d.get("sat_slots") or rule_d.get("weekday_slots") or []
+        elif d_type == "Sat":
+            sl = rule_d.get("sat_slots") or rule_d.get("weekday_slots") or []
+        elif d_type == "Sun":
+            sl = rule_d.get("sun_slots") or rule_d.get("sat_slots") or rule_d.get("weekday_slots") or []
+        else:
+            sl = rule_d.get("weekday_slots") or []
+        pm_c = 0
+        for item in sl:
+            role = str(item.get("role") or "").strip().lower()
+            pol = "AM" if role == "am" else ("PM" if role == "pm" else ("LONG" if role == "long" else (shift_polarity(item.get("time") or "") or "AM")))
+            if pol in {"PM", "LONG"}:
+                pm_c += 1
+        return max(1, pm_c)
+
     daily_coverage = {}
     for code, rule in shop_rules.items():
         for iso in ordered_isos:
+            dt = day_types.get(iso, "Weekday")
             daily_coverage[(code, iso)] = {
                 "count": 0,
                 "am": 0,
                 "pm": 0,
                 "long": 0,
-                "min_target": _expected_min_headcount(rule, day_types.get(iso, "Weekday")),
+                "min_target": _expected_min_headcount(rule, dt),
+                "min_pm": _req_pm(rule, dt),
             }
 
     for entry in clean_shifts:
@@ -426,6 +445,7 @@ def validate_schedule(
                 daily_coverage[skey]["count"] += 1
                 daily_coverage[skey]["pm"] += 1
 
+    active_ft_total = sum(1 for p in staff_profiles if not p["is_pt"])
     for (code, iso), cov in sorted(daily_coverage.items()):
         lbl = shop_label(code) or code
         if cov["count"] == 0:
@@ -433,8 +453,11 @@ def validate_schedule(
         else:
             if cov["am"] + cov["long"] == 0:
                 critical.append(f"缺開門早更：{lbl} 在 {iso} 沒有早更同事開門。")
-            if cov["pm"] + cov["long"] == 0:
+            closers = cov["pm"] + cov["long"]
+            if closers == 0:
                 critical.append(f"缺收舖夜更：{lbl} 在 {iso} 沒有夜更同事收舖。")
+            elif closers < cov["min_pm"] and active_ft_total >= cov["min_pm"] + 2:
+                critical.append(f"夜更人手不足：{lbl} 在 {iso} 只有 {closers} 人收舖（需要 {cov['min_pm']} 人夜更／長更）。")
             if cov["count"] < cov["min_target"]:
                 warnings.append(f"人手偏少：{lbl} 在 {iso} 只有 {cov['count']} 人（目標 {cov['min_target']} 人）。")
 

@@ -62,6 +62,39 @@ def _slot_polarity(slot):
     return shift_polarity(slot.get("time") or "") or "AM"
 
 
+def _required_pm_for_day(rule, day_type):
+    """Number of closing (PM / LONG / evening PT) staff required for a shop on `day_type`.
+
+    TW, TKS, JD, WC all have 2 closing slots every day (e.g. TW: 12:00-21:45 + 15:45-21:45/PT;
+    TKS: 08:30-21:15 + 11:45-21:15); HKU has 1 closing slot.
+    """
+    slots = _slots_for_day(rule, day_type)
+    pm_slots = sum(1 for sl in slots if _slot_polarity(sl) in {"PM", "LONG"})
+    return max(1, pm_slots)
+
+
+def _ft_time_for_slot(rule, day_type, slot):
+    """If a `prefer_pt` evening slot (e.g. TW 15:45-21:45, 6h) is covered by an FT staff,
+    use the shop's full-time PM shift (e.g. 12:15-21:45 / 12:00-21:45) so FT gets normal hours."""
+    raw = str(slot.get("time") or "").strip()
+    if not slot.get("prefer_pt") or _slot_polarity(slot) != "PM" or shift_hours(raw) >= 8.0:
+        return raw
+    # Look for a full-time PM slot (>= 8h) in sat/sun/weekday templates for this shop
+    for key in ("sat_slots", "sun_slots", "weekday_slots"):
+        for cand in (rule.get(key) or []):
+            ct = str(cand.get("time") or "").strip()
+            if not cand.get("prefer_pt") and _slot_polarity(cand) == "PM" and shift_hours(ct) >= 8.0:
+                # Prefer a distinct 2nd PM shift (e.g. 12:15-21:45) if available, otherwise 12:00-21:45
+                if ct != "12:00-21:45":
+                    return ct
+    for key in ("weekday_slots", "sat_slots", "sun_slots"):
+        for cand in (rule.get(key) or []):
+            ct = str(cand.get("time") or "").strip()
+            if not cand.get("prefer_pt") and _slot_polarity(cand) == "PM" and shift_hours(ct) >= 8.0:
+                return ct
+    return raw
+
+
 def _streak_state_before(emp, day_idx, ordered_isos, assign, prev_streak):
     """Return (consecutive_work_days_before, last_am_pm_polarity_in_streak) right before `day_idx`."""
     streak = 0
@@ -387,9 +420,20 @@ def solve_retail_schedule(
             if idx > max_first_rest:
                 continue
             dtype = day_types.get(iso, "Weekday")
-            home_min = _min_for_day(shop_rules.get(home, {}), dtype)
+            home_rule = shop_rules.get(home, {})
+            home_min = max(
+                _min_for_day(home_rule, dtype),
+                1 + _required_pm_for_day(home_rule, dtype)
+                if not any(_slot_polarity(sl) == "LONG" for sl in _slots_for_day(home_rule, dtype))
+                else _min_for_day(home_rule, dtype),
+            )
+            # Count any reported/locked PT working at this shop today — they directly free up FT rest capacity!
+            pt_here = sum(
+                1 for (pe, pd), pe_row in assign.items()
+                if pd == iso and by_emp[pe]["is_pt"] and pe_row["shop_code"] == home and not is_leave_text(pe_row["shift_text"])
+            )
             # How many FT from this shop can comfortably rest today without creating a deficit or forcing 調店
-            safe_rest_cap = max(0, home_ft_cnt - home_min)
+            safe_rest_cap = max(0, home_ft_cnt + pt_here - home_min)
             # Score lower = better day to take rest
             score = 0.0
             # Strongly prefer Monday if flipping polarity from Sunday (ONLY if shop hasn't hit its Monday rest cap!)
@@ -403,10 +447,11 @@ def solve_retail_schedule(
             if wd in pref_wds:
                 score -= 3.0 - (pref_wds.index(wd) * 0.5)
             # Strongly prevent multiple staff from the same shop resting on the same day beyond safe_rest_cap!
-            # Also avoid resting on peak days where home_ft_cnt <= home_min (safe_rest_cap == 0) if a weekday is open!
+            # Also avoid resting on peak Sat/Sun/PH when home_ft_cnt <= home_min (prefer weekday rest Mon-Thu)!
             cur_rest_here = rest_count_by_shop_day[(home, iso)]
             if safe_rest_cap == 0:
-                score += 12.0 + cur_rest_here * 25.0
+                peak_extra = 10.0 if dtype in {"Sat", "Sun", "PH"} else 0.0
+                score += 12.0 + peak_extra + cur_rest_here * 25.0
             elif cur_rest_here >= safe_rest_cap:
                 score += 25.0 * (cur_rest_here - safe_rest_cap + 1)
             else:
@@ -647,48 +692,85 @@ def solve_retail_schedule(
             cands.sort()
             return cands
 
-        # Pass A: Fill mandatory non-PT slots with HOME FT staff first (tightest shops first!)
+        # Pass A: Fill mandatory slots with HOME FT staff first (tightest shops first!)
+        # If a `prefer_pt` evening slot (e.g. TW 15:45-21:45) was NOT filled by any reported PT today,
+        # STILL fill it with a free Home FT (upgraded to full-time PM hours) so night shift keeps 2 closers!
         ordered_shops = sorted(shop_codes, key=lambda c: sum(1 for p in ft_profiles if p["home_shop"] == c))
         for sc in ordered_shops:
             still_open = []
             for sl in shop_open_slots[sc]:
-                if sl.get("prefer_pt") and _slot_polarity(sl) != "LONG":
-                    still_open.append(sl)
-                    continue
                 spol = _slot_polarity(sl)
-                cands = _eligible_ft(sc, spol, allow_cross=False, slot_time=sl["time"])
+                ft_time = _ft_time_for_slot(shop_rules[sc], dtype, sl)
+                cands = _eligible_ft(sc, spol, allow_cross=False, slot_time=ft_time)
                 if cands:
                     chosen = cands[0][1]
-                    _put(chosen, iso, sc, sl["time"])
+                    _put(chosen, iso, sc, ft_time)
                     ft_work_count[chosen] += 1
                     _refresh_ot_live(chosen)
                 else:
                     still_open.append(sl)
             shop_open_slots[sc] = still_open
 
+        def _shop_pm_count(sc_code):
+            cnt = 0
+            for (_e, _d), _r in assign.items():
+                if _d != iso or is_leave_text(_r["shift_text"]):
+                    continue
+                if _r["shop_code"] == sc_code and not _r.get("split_shop"):
+                    if shift_polarity(_r["shift_text"], "") in {"PM", "LONG"}:
+                        cnt += 1
+                elif _r.get("split_shop") == sc_code:
+                    if shift_polarity(_r["shift_text"], _r.get("split_end") or "") in {"PM", "LONG"}:
+                        cnt += 1
+            return cnt
+
         # Pass B: Fill remaining open slots using CROSS-SHOP FT staff (recent travelers ONLY!)
         # Also allow pulling a recent traveler from another shop if that shop currently has surplus (> min_target)
         # or if a non-traveling FT at that shop is free to backfill them!
         for sc in ordered_shops:
             min_target = max(1, _min_for_day(shop_rules[sc], dtype) + extra_need.get((sc, iso), 0))
+            req_pm = _required_pm_for_day(shop_rules[sc], dtype)
             cur_count = sum(
                 1 for (emp, d), e in assign.items()
                 if d == iso and not is_leave_text(e["shift_text"])
                 and (e["shop_code"] == sc or e.get("split_shop") == sc)
             )
+            cur_pm = _shop_pm_count(sc)
             still_open = []
             for sl in shop_open_slots[sc]:
-                if cur_count >= min_target:
+                spol = _slot_polarity(sl)
+                need_pm_slot = spol in {"PM", "LONG"} and cur_pm < req_pm
+                if cur_count >= min_target and not need_pm_slot:
                     still_open.append(sl)
                     continue
-                spol = _slot_polarity(sl)
-                cands = _eligible_ft(sc, spol, allow_cross=True, require_travel_history=True, slot_time=sl["time"])
+                ft_time = _ft_time_for_slot(shop_rules[sc], dtype, sl)
+                # If this is a `prefer_pt` evening slot (e.g. TW 15:45-21:45) and a higher-frequency traveler
+                # has a proven historical mid-shift split into `sc` (e.g. Carol JD 09:45-13:00 -> TW -21:45),
+                # let Pass C2 use that proven mid-shift split instead of pulling a rare full-day traveler away!
+                if sl.get("prefer_pt") and spol == "PM":
+                    has_proven_split_avail = any(
+                        sc in (p_sp.get("cross_shop_history") or [])
+                        and any(
+                            sp.get("from_shop") == (assign.get((p_sp["employee_no"], iso)) or {}).get("shop_code")
+                            for sp in (((p_sp.get("cross_shop_patterns") or {}).get(sc) or {}).get("typical_splits") or [])
+                        )
+                        and (p_sp["employee_no"], iso) in assign
+                        and not is_leave_text(assign[(p_sp["employee_no"], iso)]["shift_text"])
+                        and not assign[(p_sp["employee_no"], iso)].get("split_shop")
+                        for p_sp in ft_profiles
+                    )
+                    if has_proven_split_avail:
+                        still_open.append(sl)
+                        continue
+                cands = _eligible_ft(sc, spol, allow_cross=True, require_travel_history=True, slot_time=ft_time)
                 if cands:
                     chosen = cands[0][1]
-                    _put(chosen, iso, sc, sl["time"])
+                    _put(chosen, iso, sc, ft_time)
                     ft_work_count[chosen] += 1
                     _refresh_ot_live(chosen)
                     cur_count += 1
+                    if spol in {"PM", "LONG"}:
+                        cur_pm += 1
                     continue
                 # Try swapping/borrowing a recent traveler currently assigned at another shop that has surplus or a free home replacement
                 swapped = False
@@ -714,8 +796,10 @@ def solve_retail_schedule(
                         assign[(emp, iso)] = saved_donor_entry
                         continue
                     if donor_cnt > donor_min:
-                        _put(emp, iso, sc, sl["time"])
+                        _put(emp, iso, sc, ft_time)
                         cur_count += 1
+                        if spol in {"PM", "LONG"}:
+                            cur_pm += 1
                         swapped = True
                         break
                     # Can a DIFFERENT unassigned home FT, eligible 3rd-shop traveler, or active home PT backfill donor_sc?
@@ -730,8 +814,10 @@ def solve_retail_schedule(
                         rep_emp = repl[0][1]
                         _put(rep_emp, iso, donor_sc, saved_donor_entry["shift_text"])
                         ft_work_count[rep_emp] += 1
-                        _put(emp, iso, sc, sl["time"])
+                        _put(emp, iso, sc, ft_time)
                         cur_count += 1
+                        if spol in {"PM", "LONG"}:
+                            cur_pm += 1
                         swapped = True
                         break
                     # Check if an active home PT of donor_sc is free today to backfill donor_sc!
@@ -747,8 +833,10 @@ def solve_retail_schedule(
                         rep_pt = pt_repl[0]
                         _put(rep_pt, iso, donor_sc, saved_donor_entry["shift_text"])
                         pt_days_used[rep_pt] += 1
-                        _put(emp, iso, sc, sl["time"])
+                        _put(emp, iso, sc, ft_time)
                         cur_count += 1
+                        if spol in {"PM", "LONG"}:
+                            cur_pm += 1
                         swapped = True
                         break
                     assign[(emp, iso)] = saved_donor_entry
@@ -794,14 +882,19 @@ def solve_retail_schedule(
 
         for sc in shop_codes:
             min_target = max(1, _min_for_day(shop_rules[sc], dtype) + extra_need.get((sc, iso), 0))
+            req_pm = _required_pm_for_day(shop_rules[sc], dtype)
             cur_count = sum(
                 1 for (emp, d), e in assign.items()
                 if d == iso and not is_leave_text(e["shift_text"])
                 and (e["shop_code"] == sc or e.get("split_shop") == sc)
             )
+            cur_pm = _shop_pm_count(sc)
             still_open = []
             for sl in shop_open_slots[sc]:
-                if cur_count >= min_target:
+                spol = _slot_polarity(sl)
+                need_pm_slot = spol in {"PM", "LONG"} and cur_pm < req_pm
+                # A mid-shift split arrives at Shop B in the afternoon/evening, so only split into PM/LONG slots!
+                if spol not in {"PM", "LONG"} or (cur_count >= min_target and not need_pm_slot):
                     still_open.append(sl)
                     continue
                 sl_time = normalize_shift_text(sl.get("time") or "")
@@ -836,7 +929,11 @@ def solve_retail_schedule(
                         continue
                     d_start_s, d_end_s = d_time.split("-", 1)
                     d_start_m, d_end_m = _mins_of(d_start_s), _mins_of(d_end_s)
-                    # Ensure donor_sc still has at least 1 other PM/LONG closer if emp leaves mid-day
+                    # If `emp` is currently closing donor_sc (PM/LONG), splitting them away reduces donor_sc's closers by 1,
+                    # so require donor_sc to still keep >= donor_req_pm closers. If `emp` is an AM worker (e.g. Carol 08:15-17:45
+                    # splitting JD 09:45-13:00 -> TW -21:45), they weren't closing donor_sc anyway (just require >= 1 PM peer)!
+                    donor_req_pm = _required_pm_for_day(shop_rules[donor_sc], dtype)
+                    emp_was_closing_donor = shift_polarity(cur["shift_text"], "") in {"PM", "LONG"}
                     other_pm = sum(
                         1 for (oe, od), e in assign.items()
                         if od == iso and oe != emp and not is_leave_text(e["shift_text"]) and (
@@ -846,7 +943,7 @@ def solve_retail_schedule(
                                 and shift_polarity(e["shift_text"], e.get("split_end") or "") in {"PM", "LONG"})
                         )
                     )
-                    if other_pm < 1:
+                    if other_pm < (donor_req_pm if emp_was_closing_donor else 1):
                         continue
                     other_am = sum(
                         1 for (oe, od), e in assign.items()
@@ -921,26 +1018,36 @@ def solve_retail_schedule(
                     _sc_v, emp, donor_sc, first_shift, split_end = best_split
                     _put(emp, iso, donor_sc, first_shift, split_shop=sc, split_end=split_end)
                     cur_count += 1
+                    if spol in {"PM", "LONG"}:
+                        cur_pm += 1
                 else:
                     still_open.append(sl)
             shop_open_slots[sc] = still_open
 
-        # Pass D (Priority 1 guarantee): If a shop is STILL below min_target, recall a non-locked rest day
-        # Order: home FT -> recent travelers to this shop -> relax streak to 7 (never randomly move non-travelers unless truly empty)
+        # Pass D (Priority 1 guarantee): If a shop is STILL below min_target OR below required PM closers,
+        # recall a non-locked rest day (Order: home FT -> recent travelers -> 2-step backfill -> relax streak to 7)
         for sc in shop_codes:
             min_target = max(1, _min_for_day(shop_rules[sc], dtype) + extra_need.get((sc, iso), 0))
+            req_pm = _required_pm_for_day(shop_rules[sc], dtype)
             cur_count = sum(
                 1 for (emp, d), e in assign.items()
                 if d == iso and not is_leave_text(e["shift_text"])
                 and (e["shop_code"] == sc or e.get("split_shop") == sc)
             )
+            cur_pm = _shop_pm_count(sc)
             still_open = list(shop_open_slots[sc])
-            while cur_count < min_target and still_open:
+            remaining_after_d = []
+            while still_open:
                 sl = still_open.pop(0)
                 spol = _slot_polarity(sl)
+                need_pm_slot = spol in {"PM", "LONG"} and cur_pm < req_pm
+                if cur_count >= min_target and not need_pm_slot:
+                    remaining_after_d.append(sl)
+                    continue
+                ft_time = _ft_time_for_slot(shop_rules[sc], dtype, sl)
                 cands = (
-                    _eligible_ft(sc, spol, allow_cross=False, allow_recall_rest=True, max_streak=6, slot_time=sl["time"])
-                    or _eligible_ft(sc, spol, allow_cross=True, require_travel_history=True, allow_recall_rest=True, max_streak=6, slot_time=sl["time"])
+                    _eligible_ft(sc, spol, allow_cross=False, allow_recall_rest=True, max_streak=6, slot_time=ft_time)
+                    or _eligible_ft(sc, spol, allow_cross=True, require_travel_history=True, allow_recall_rest=True, max_streak=6, slot_time=ft_time)
                 )
                 if not cands:
                     # Before relaxing max_streak to 7, try 2-step strict-traveler home backfill (max_streak=6)!
@@ -971,8 +1078,10 @@ def solve_retail_schedule(
                             planned_rest[bf_emp].discard(iso)
                             _put(bf_emp, iso, donor_sc, saved_tr["shift_text"])
                             ft_work_count[bf_emp] += 1
-                            _put(tr_emp, iso, sc, sl["time"])
+                            _put(tr_emp, iso, sc, ft_time)
                             cur_count += 1
+                            if spol in {"PM", "LONG"}:
+                                cur_pm += 1
                             if not planned_rest[bf_emp] and idx <= 5:
                                 bf_home = by_emp[bf_emp]["home_shop"]
                                 prev_c = int((by_emp[bf_emp].get("prev_streak_end") or {}).get("consecutive_days") or 0)
@@ -987,16 +1096,19 @@ def solve_retail_schedule(
                     if swapped_d:
                         continue
                     cands = (
-                        _eligible_ft(sc, spol, allow_cross=False, allow_recall_rest=True, max_streak=7, slot_time=sl["time"])
-                        or _eligible_ft(sc, spol, allow_cross=True, require_travel_history=True, allow_recall_rest=True, max_streak=7, slot_time=sl["time"])
+                        _eligible_ft(sc, spol, allow_cross=False, allow_recall_rest=True, max_streak=7, slot_time=ft_time)
+                        or _eligible_ft(sc, spol, allow_cross=True, require_travel_history=True, allow_recall_rest=True, max_streak=7, slot_time=ft_time)
                     )
                 if not cands:
+                    remaining_after_d.append(sl)
                     continue
                 chosen = cands[0][1]
                 planned_rest[chosen].discard(iso)
-                _put(chosen, iso, sc, sl["time"])
+                _put(chosen, iso, sc, ft_time)
                 ft_work_count[chosen] += 1
                 cur_count += 1
+                if spol in {"PM", "LONG"}:
+                    cur_pm += 1
                 # If we just recalled this staff's only rest day early in the week, reschedule a replacement rest day
                 # respecting their existing streak so they stay <= 6 consecutive days!
                 if not planned_rest[chosen] and idx <= 5:
@@ -1008,7 +1120,7 @@ def solve_retail_schedule(
                     if rep_iso:
                         _put(chosen, rep_iso, c_home, "休假")
                         planned_rest[chosen].add(rep_iso)
-            shop_open_slots[sc] = still_open
+            shop_open_slots[sc] = remaining_after_d
 
         # Pass E (Priority 3 — Surplus FT staff): Any FT staff still unassigned today!
         # All selected shops' required manpower today is ALREADY satisfied -> genuine surplus capacity!
@@ -1200,18 +1312,23 @@ def solve_retail_schedule(
                 _put(emp, iso, home, "休假")
                 planned_rest[emp].add(iso)
 
-        # Pass F (Open/Close Emergency Guarantee): Ensure NO shop is ever left with 0 AM openers or 0 PM closers!
-        # Only triggers if a shop literally cannot open or close (e.g. both home staff & regular travelers locked off).
+        # Pass F (Open/Close Emergency Guarantee): Ensure EVERY shop has >=1 AM opener AND >=req_pm PM closers!
+        # (TW, TKS, JD, WC require 2 closing night-shift staff every day; HKU requires 1.)
         for sc in shop_codes:
             workers = [
                 e for (oe, od), e in assign.items()
                 if od == iso and not is_leave_text(e["shift_text"]) and (e["shop_code"] == sc or e.get("split_shop") == sc)
             ]
-            pols = [shift_polarity(e["shift_text"], e.get("split_end") or "") for e in workers]
+            am_cnt = sum(
+                1 for e in workers
+                if e["shop_code"] == sc and shift_polarity(e["shift_text"], "" if e.get("split_shop") else (e.get("split_end") or "")) in {"AM", "LONG"}
+            )
+            pm_cnt = _shop_pm_count(sc)
+            req_pm = _required_pm_for_day(shop_rules[sc], dtype)
             missing_pols = []
-            if not any(x in {"AM", "LONG"} for x in pols):
+            if am_cnt < 1:
                 missing_pols.append("AM")
-            if not any(x in {"PM", "LONG"} for x in pols):
+            for _ in range(max(0, req_pm - pm_cnt)):
                 missing_pols.append("PM")
             if not missing_pols:
                 continue
@@ -1220,11 +1337,14 @@ def solve_retail_schedule(
                 target_slot = next((sl for sl in day_slots if _slot_polarity(sl) == mpol), None)
                 if not target_slot:
                     continue
-                # Try 1: Move a surplus worker from an overstaffed shop (tier 0: strict travelers to sc,
-                # tier 1: other mobile rovers with cross_shop_history, tier 2: last-resort stationary FT)
-                # Try 2: Recall a non-locked rest day (same priority order)
+                target_time = _ft_time_for_slot(shop_rules[sc], dtype, target_slot)
+                # Only allow non-traveler fallback in a true 0-opener / 0-closer emergency (never for 2nd closer!)
+                is_zero_emergency = (mpol == "AM" and am_cnt == 0) or (mpol == "PM" and _shop_pm_count(sc) == 0)
+                # Try 1: Move a surplus worker from an overstaffed shop (tier 0: strict travelers to sc;
+                # tier 1/2 only in true 0-opener/0-closer emergency)
                 filled = False
-                for tier in (0, 1, 2):
+                tiers_to_try = (0, 1, 2) if is_zero_emergency else (0,)
+                for tier in tiers_to_try:
                     if filled:
                         break
                     for donor_sc in shop_codes:
@@ -1249,18 +1369,19 @@ def solve_retail_schedule(
                                 continue
                             rem_w = [x for x in d_workers if x["employee_no"] != d_emp]
                             rem_has_am = any(shift_polarity(x["shift_text"], "") in {"AM", "LONG"} for x in rem_w)
-                            rem_has_pm = any(
-                                not x.get("split_shop") and shift_polarity(x["shift_text"], "") in {"PM", "LONG"}
-                                for x in rem_w
+                            d_req_pm = _required_pm_for_day(shop_rules[donor_sc], dtype)
+                            rem_pm_cnt = sum(
+                                1 for x in rem_w
+                                if not x.get("split_shop") and shift_polarity(x["shift_text"], "") in {"PM", "LONG"}
                             )
-                            if not rem_has_am or not rem_has_pm:
+                            if not rem_has_am or rem_pm_cnt < d_req_pm:
                                 continue
                             saved_de = assign.pop((d_emp, iso))
                             ok_pol = _can_work_polarity(d_emp, idx, mpol, ordered_isos, assign, dp.get("prev_streak_end"), max_streak=6)
                             assign[(d_emp, iso)] = saved_de
                             if not ok_pol:
                                 continue
-                            _put(d_emp, iso, sc, target_slot["time"])
+                            _put(d_emp, iso, sc, target_time)
                             filled = True
                             break
                 if not filled:
@@ -1294,7 +1415,7 @@ def solve_retail_schedule(
                             planned_rest[bf_emp].discard(iso)
                             _put(bf_emp, iso, donor_sc, saved_tr["shift_text"])
                             ft_work_count[bf_emp] += 1
-                            _put(tr_emp, iso, sc, target_slot["time"])
+                            _put(tr_emp, iso, sc, target_time)
                             # Reschedule replacement rest day for bf_emp if they now have 0 rest days
                             if not planned_rest[bf_emp] and idx <= 5:
                                 bf_home = by_emp[bf_emp]["home_shop"]
@@ -1308,18 +1429,23 @@ def solve_retail_schedule(
                         else:
                             assign[(tr_emp, iso)] = saved_tr
                 if not filled:
-                    # Try 2: Recall a non-locked rest day (home FT -> strict travelers -> other mobile rovers -> last resort)
+                    # Try 2: Recall a non-locked rest day (home FT -> strict travelers; non-travelers ONLY if 0-emergency!)
                     cands = (
-                        _eligible_ft(sc, mpol, allow_cross=False, allow_recall_rest=True, max_streak=6)
-                        or _eligible_ft(sc, mpol, allow_cross=True, require_travel_history=True, allow_recall_rest=True, max_streak=6)
-                        or [c for c in _eligible_ft(sc, mpol, allow_cross=True, require_travel_history=False, allow_recall_rest=True, max_streak=6) if by_emp[c[1]].get("cross_shop_history")]
-                        or _eligible_ft(sc, mpol, allow_cross=True, require_travel_history=False, allow_recall_rest=True, max_streak=6)
-                        or _eligible_ft(sc, mpol, allow_cross=True, require_travel_history=False, allow_recall_rest=True, max_streak=7)
+                        _eligible_ft(sc, mpol, allow_cross=False, allow_recall_rest=True, max_streak=6, slot_time=target_time)
+                        or _eligible_ft(sc, mpol, allow_cross=True, require_travel_history=True, allow_recall_rest=True, max_streak=6, slot_time=target_time)
+                        or _eligible_ft(sc, mpol, allow_cross=False, allow_recall_rest=True, max_streak=7, slot_time=target_time)
+                        or _eligible_ft(sc, mpol, allow_cross=True, require_travel_history=True, allow_recall_rest=True, max_streak=7, slot_time=target_time)
                     )
+                    if not cands and is_zero_emergency:
+                        cands = (
+                            [c for c in _eligible_ft(sc, mpol, allow_cross=True, require_travel_history=False, allow_recall_rest=True, max_streak=6, slot_time=target_time) if by_emp[c[1]].get("cross_shop_history")]
+                            or _eligible_ft(sc, mpol, allow_cross=True, require_travel_history=False, allow_recall_rest=True, max_streak=6, slot_time=target_time)
+                            or _eligible_ft(sc, mpol, allow_cross=True, require_travel_history=False, allow_recall_rest=True, max_streak=7, slot_time=target_time)
+                        )
                     if cands:
                         chosen = cands[0][1]
                         planned_rest[chosen].discard(iso)
-                        _put(chosen, iso, sc, target_slot["time"])
+                        _put(chosen, iso, sc, target_time)
                         ft_work_count[chosen] += 1
 
     # 6b. Polish: Turn scattered 2-day rest (e.g. Mon+Wed / Tue+Thu ping-pong) into
