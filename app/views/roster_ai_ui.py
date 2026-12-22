@@ -133,144 +133,159 @@ def _render_preview_table(result, week_dates, pool_people):
         )
 
 
-@st.dialog("✨ AI 智能排班（零售全 5 店）", width="large")
-def open_retail_ai_dialog(week_dates, pool_people, pool_shop_list, staff_df):
+def render_retail_ai_panel(week_dates, pool_people, pool_shop_list, staff_df, panel_key="roster-ai-panel-open"):
+    """Inline full-width AI scheduling panel (never disappears on rerun or fragment polling)."""
     week_start = week_dates[0]
     week_end = week_dates[-1]
     task_key = f"roster-ai-task-{week_start.isoformat()}"
 
-    # Top context strip: dates + HK public holidays + key live OT/rest callouts
-    h_ctx = week_holiday_context(week_dates)
-    ph_labels = [f"{d['date'][5:]} {d['label']}" for d in h_ctx["days"] if d["day_type"] == "PH" or "平安夜" in d["label"] or "除夕" in d["label"]]
-    span_txt = f"{week_start.month}月{week_start.day}日（一）– {week_end.month}月{week_end.day}日（日）"
-    st.markdown(f"**排班週期：{span_txt}**" + (f"　·　🎉 {'、'.join(ph_labels)}" if ph_labels else ""))
-
-    balances = compute_retail_balances(pool_people, week_dates, staff_df=staff_df)
-    ot_highlights = []
-    rest_highlights = []
-    for p in pool_people:
-        if p["is_pt"]:
-            continue
-        b = balances.get(p["employee_no"]) or {}
-        if float(b.get("ot_balance") or 0) >= 1.0:
-            ot_highlights.append(f"{p['display_name']} {b['ot_balance']:+g}h")
-        if b.get("rest_remaining") is not None and float(b["rest_remaining"]) >= 3.0:
-            rest_highlights.append(f"{p['display_name']} 剩{b['rest_remaining']:g}日")
-
-    if ot_highlights or rest_highlights:
-        bits = []
-        if ot_highlights:
-            bits.append(f"⏱️ **待補鐘**：{'、'.join(ot_highlights[:6])}")
-        if rest_highlights:
-            bits.append(f"🌴 **餘假較多**：{'、'.join(rest_highlights[:6])}")
-        st.info("　｜　".join(bits) + "\n\n*（優先確保各店每日足夠人手，下星期補唔切嘅鐘或休假會自動順延結轉。）*")
-
-    task_id = st.session_state.get(task_key)
-    job = get_roster_ai_job(task_id) if task_id else None
-
-    # Live polling block when AI job is running
-    if job and job["status"] == "running":
-        @st.fragment(run_every=1.5)
-        def _poll_running():
-            cur = get_roster_ai_job(task_id)
-            if not cur:
-                st.rerun()
-                return
-            if cur["status"] == "running":
-                elapsed = int(max(0, time.time() - cur["started_at"]))
-                st.info(f"🤖 AI 正在編排全 5 間零售分店更表（早夜連更、週輪換、系統休假餘額、補鐘及跨店支援）… 已用 {elapsed} 秒")
-                if st.button("取消等待", key=f"ai-cancel-{task_id}"):
-                    clear_roster_ai_job(task_id)
-                    st.session_state.pop(task_key, None)
-                    st.rerun()
-            else:
-                st.rerun()
-
-        _poll_running()
-        return
-
-    # Error display
-    if job and job["status"] == "error":
-        st.error(f"AI 排班未能完成：{job['error']}")
-        if st.button("🔄 返回重試", key=f"ai-err-reset-{task_id}"):
-            clear_roster_ai_job(task_id)
-            st.session_state.pop(task_key, None)
-            st.rerun()
-        return
-
-    # Result preview & 1-click apply
-    if job and job["status"] == "done" and job.get("result"):
-        res = job["result"]
-        with st.container(border=True):
-            st.markdown(f"**🤖 AI 排班總結**　`{res.get('model', '')}`" + ("（已自動覆核修正）" if res.get("retried") else ""))
-            st.write(res.get("summary_zh") or "已完成全 5 店下星期更表編排。")
-
-        c1, c2 = st.columns(2)
-        with c1:
-            if res.get("cross_shop_summary"):
-                st.markdown("**🔄 跨店支援**")
-                for line in res["cross_shop_summary"]:
-                    st.markdown(f"- {line}")
-            if res.get("rest_balance_summary"):
-                st.markdown("**🌴 休假餘額分配**")
-                for line in res["rest_balance_summary"]:
-                    st.markdown(f"- {line}")
-        with c2:
-            if res.get("ot_adjustments_summary"):
-                st.markdown("**⏱️ 補鐘／加班安排**")
-                for line in res["ot_adjustments_summary"]:
-                    st.markdown(f"- {line}")
-
-        crit = res.get("critical_violations") or []
-        warns = [*(res.get("warnings") or []), *(res.get("ai_warnings") or [])]
-        if crit:
-            st.error("⚠️ 以下硬性規則仍需留意（套用後請直接點擊表格微調）：\n" + "\n".join(f"- {x}" for x in crit))
-        elif warns:
-            st.warning("💡 軟性提醒（套用後可按需要微調）：\n" + "\n".join(f"- {x}" for x in warns[:8]))
-        else:
-            st.success("✅ 所有硬性規則（零撞更、保留鎖定假期、早夜更連續不亂轉、每店開關舖人手）全部通過！")
-
-        st.markdown("**📋 預覽全 5 店新更表**")
-        _render_preview_table(res, week_dates, pool_people)
-
-        a1, a2 = st.columns([1.8, 1.0])
-        if a1.button("✅ 套用到下星期更表", type="primary", width="stretch", key=f"ai-apply-{task_id}"):
-            count = apply_ai_schedule(res)
-            clear_roster_ai_job(task_id)
-            st.session_state.pop(task_key, None)
-            st.toast(f"✅ 已套用 {count} 格 AI 更表！可直接點擊格子微調或下載圖片。")
-            st.rerun()
-        if a2.button("🔄 重新生成", width="stretch", key=f"ai-regen-{task_id}"):
-            clear_roster_ai_job(task_id)
-            st.session_state.pop(task_key, None)
-            st.rerun()
-        return
-
-    # Input step (before running AI)
-    st.caption("💡 如果同事下星期有指定放假（年假／休假），請先喺主表格填好，AI 會自動鎖定絕對唔會郁佢。")
-    notes = st.text_area(
-        "🗣️ 本週特別要求（選填，可直接打廣東話）",
-        placeholder="例如：兼職同事星期三唔得閒；星期五六假期分店 A 要多 1 個幫手；陳小明想星期二放假…",
-        height=95,
-        key=f"ai-notes-{week_start.isoformat()}",
-    )
-    keep_work = st.toggle(
-        "只補空白格（保留主表格已填好的班次及假期）",
-        value=True,
-        key=f"ai-keep-work-{week_start.isoformat()}",
-        help="關閉後會重新編排整週上班班次，但所有「休假／年假／病假」仍會強制保留。",
-    )
-
-    if st.button("✨ 開始 AI 智能排班", type="primary", width="stretch", key=f"ai-go-{week_start.isoformat()}"):
-        new_id = submit_roster_ai_job(
-            week_dates,
-            pool_people,
-            staff_df=staff_df,
-            user_instructions=notes,
-            keep_existing_work=keep_work,
+    with st.container(border=True):
+        hdr_l, hdr_r = st.columns([5, 1], vertical_alignment="center")
+        h_ctx = week_holiday_context(week_dates)
+        ph_labels = [
+            f"{d['date'][5:]} {d['label']}"
+            for d in h_ctx["days"]
+            if d["day_type"] == "PH" or "平安夜" in d["label"] or "除夕" in d["label"]
+        ]
+        span_txt = f"{week_start.month}月{week_start.day}日（一）– {week_end.month}月{week_end.day}日（日）"
+        hdr_l.markdown(
+            f"### ✨ AI 智能排班（零售全 5 店 · {span_txt}）"
+            + (f"　🎉 {'、'.join(ph_labels)}" if ph_labels else "")
         )
-        st.session_state[task_key] = new_id
-        st.rerun()
+        if hdr_r.button("✖️ 收起", key=f"ai-close-{week_start.isoformat()}", width="stretch"):
+            st.session_state[panel_key] = False
+            st.rerun()
+
+        balances = compute_retail_balances(pool_people, week_dates, staff_df=staff_df)
+        ot_highlights = []
+        rest_highlights = []
+        for p in pool_people:
+            if p["is_pt"]:
+                continue
+            b = balances.get(p["employee_no"]) or {}
+            if float(b.get("ot_balance") or 0) >= 1.0:
+                ot_highlights.append(f"{p['display_name']} {b['ot_balance']:+g}h")
+            if b.get("rest_remaining") is not None and float(b["rest_remaining"]) >= 3.0:
+                rest_highlights.append(f"{p['display_name']} 剩{b['rest_remaining']:g}日")
+
+        if ot_highlights or rest_highlights:
+            bits = []
+            if ot_highlights:
+                bits.append(f"⏱️ **待補鐘**：{'、'.join(ot_highlights[:6])}")
+            if rest_highlights:
+                bits.append(f"🌴 **餘假較多**：{'、'.join(rest_highlights[:6])}")
+            st.info("　｜　".join(bits) + "\n\n*（優先確保各店每日足夠人手，下星期補唔切嘅鐘或休假會自動順延結轉。）*")
+
+        task_id = st.session_state.get(task_key)
+        job = get_roster_ai_job(task_id) if task_id else None
+
+        # Live polling block when AI job is running
+        if job and job["status"] == "running":
+            @st.fragment(run_every=1.5)
+            def _poll_running():
+                cur = get_roster_ai_job(task_id)
+                if not cur:
+                    st.rerun()
+                    return
+                if cur["status"] == "running":
+                    elapsed = int(max(0, time.time() - cur["started_at"]))
+                    stage = cur.get("stage") or "正在呼叫 Google Vertex AI (gemini-helium) 編排全 5 店更表…"
+                    st.status(f"🤖 {stage}（已用 {elapsed} 秒）", state="running", expanded=False)
+                    if st.button("取消等待", key=f"ai-cancel-{task_id}"):
+                        clear_roster_ai_job(task_id)
+                        st.session_state.pop(task_key, None)
+                        st.rerun()
+                else:
+                    st.rerun()
+
+            _poll_running()
+            return
+
+        # Error display
+        if job and job["status"] == "error":
+            st.error(f"AI 排班未能完成：{job['error']}")
+            if st.button("🔄 返回重試", key=f"ai-err-reset-{task_id}"):
+                clear_roster_ai_job(task_id)
+                st.session_state.pop(task_key, None)
+                st.rerun()
+            return
+
+        # Result preview & 1-click apply
+        if job and job["status"] == "done" and job.get("result"):
+            res = job["result"]
+            st.success(
+                f"**🤖 AI 排班總結**（模型：`{res.get('model', '')}`"
+                + (" · 已自動覆核修正" if res.get("retried") else "")
+                + f"）\n\n{res.get('summary_zh') or '已完成全 5 店下星期更表編排。'}"
+            )
+
+            c1, c2 = st.columns(2)
+            with c1:
+                if res.get("cross_shop_summary"):
+                    st.markdown("**🔄 跨店支援**")
+                    for line in res["cross_shop_summary"]:
+                        st.markdown(f"- {line}")
+                if res.get("rest_balance_summary"):
+                    st.markdown("**🌴 休假餘額分配**")
+                    for line in res["rest_balance_summary"]:
+                        st.markdown(f"- {line}")
+            with c2:
+                if res.get("ot_adjustments_summary"):
+                    st.markdown("**⏱️ 補鐘／加班安排**")
+                    for line in res["ot_adjustments_summary"]:
+                        st.markdown(f"- {line}")
+
+            crit = res.get("critical_violations") or []
+            warns = [*(res.get("warnings") or []), *(res.get("ai_warnings") or [])]
+            if crit:
+                st.error("⚠️ 以下硬性規則仍需留意（套用後請直接點擊表格微調）：\n" + "\n".join(f"- {x}" for x in crit))
+            elif warns:
+                st.warning("💡 軟性提醒（套用後可按需要微調）：\n" + "\n".join(f"- {x}" for x in warns[:8]))
+            else:
+                st.caption("✅ 所有硬性規則（零撞更、保留鎖定假期、早夜更連續不亂轉、每店開關舖人手）全部通過！")
+
+            st.markdown("**📋 預覽全 5 店新更表**")
+            _render_preview_table(res, week_dates, pool_people)
+
+            a1, a2 = st.columns([1.8, 1.0])
+            if a1.button("✅ 套用到下星期更表", type="primary", width="stretch", key=f"ai-apply-{task_id}"):
+                count = apply_ai_schedule(res)
+                clear_roster_ai_job(task_id)
+                st.session_state.pop(task_key, None)
+                st.session_state[panel_key] = False
+                st.toast(f"✅ 已套用 {count} 格 AI 更表！可直接點擊格子微調或下載圖片。")
+                st.rerun()
+            if a2.button("🔄 重新生成", width="stretch", key=f"ai-regen-{task_id}"):
+                clear_roster_ai_job(task_id)
+                st.session_state.pop(task_key, None)
+                st.rerun()
+            return
+
+        # Input step (before running AI)
+        st.caption("💡 如果同事下星期有指定放假（年假／休假），請先喺主表格填好，AI 會自動鎖定絕對唔會郁佢。")
+        notes = st.text_area(
+            "🗣️ 本週特別要求（選填，可直接打廣東話）",
+            placeholder="例如：兼職同事星期三唔得閒；星期五六假期分店 A 要多 1 個幫手；陳小明想星期二放假…",
+            height=90,
+            key=f"ai-notes-{week_start.isoformat()}",
+        )
+        keep_work = st.toggle(
+            "只補空白格（保留主表格已填好的班次及假期）",
+            value=True,
+            key=f"ai-keep-work-{week_start.isoformat()}",
+            help="關閉後會重新編排整週上班班次，但所有「休假／年假／病假」仍會強制保留。",
+        )
+
+        if st.button("✨ 開始 AI 智能排班", type="primary", width="stretch", key=f"ai-go-{week_start.isoformat()}"):
+            new_id = submit_roster_ai_job(
+                week_dates,
+                pool_people,
+                staff_df=staff_df,
+                user_instructions=notes,
+                keep_existing_work=keep_work,
+            )
+            st.session_state[task_key] = new_id
+            st.rerun()
 
 
 @st.dialog("⚙️ 編輯分店排班規矩（Base Rules）", width="large")

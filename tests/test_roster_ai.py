@@ -385,12 +385,37 @@ class TestRetailAIRoster(unittest.TestCase):
             patch("app.views.roster.current_role", return_value="hr"),
             patch("app.context._context", return_value=(fake_info, False, {}, staff_df, pd.DataFrame())),
             patch("app.views.roster.active_staff_roster", return_value=people),
+            patch("app.views.roster_ai_ui.submit_roster_ai_job", return_value="fake-task-1"),
+            patch(
+                "app.views.roster_ai_ui.get_roster_ai_job",
+                return_value={
+                    "id": "fake-task-1",
+                    "status": "running",
+                    "stage": "正在呼叫 Google Vertex AI (gemini-helium) 編排全 5 店更表…",
+                    "started_at": 1.0,
+                },
+            ),
+            patch(
+                "app.views.roster.get_roster_ai_job",
+                return_value={
+                    "id": "fake-task-1",
+                    "status": "running",
+                    "stage": "正在呼叫 Google Vertex AI (gemini-helium) 編排全 5 店更表…",
+                    "started_at": 1.0,
+                },
+            ),
         ):
             at = AppTest.from_function(_app, default_timeout=15)
             at.run()
             self.assertEqual(len(at.exception), 0, f"Exceptions: {at.exception}")
-            btn_labels = [b.label for b in at.button]
-            self.assertTrue(any("AI 智能排下星期" in lbl for lbl in btn_labels), f"Buttons: {btn_labels}")
+            ai_btn = next(b for b in at.button if "AI 智能排下星期" in b.label)
+            ai_btn.click().run()
+            self.assertEqual(len(at.exception), 0, f"Exceptions after open: {at.exception}")
+            go_btn = next(b for b in at.button if "開始 AI 智能排班" in b.label)
+            go_btn.click().run()
+            self.assertEqual(len(at.exception), 0, f"Exceptions after start: {at.exception}")
+            # Panel must stay open and show live running status (never vanish!)
+            self.assertTrue(any("取消等待" in b.label for b in at.button), f"Buttons after start: {[b.label for b in at.button]}")
 
 
 if __name__ == "__main__":

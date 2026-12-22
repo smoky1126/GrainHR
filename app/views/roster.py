@@ -17,12 +17,13 @@ from app.access import current_role
 from app.components.cards import page_header
 from app.views.roster_ai_ui import (
     open_balances_dialog,
-    open_retail_ai_dialog,
     open_shop_rules_dialog,
+    render_retail_ai_panel,
 )
 from app.views.roster_board import render_headcount_strip_html, short_shop_name
 from payroll.core.config import parse_month
 from payroll.core.settings import shop_label
+from payroll.roster.ai_scheduler import get_roster_ai_job
 from payroll.roster.history import compute_retail_balances
 from payroll.roster.image import render_roster_week_jpeg
 from payroll.roster.io import (
@@ -423,10 +424,19 @@ def page_roster():
         shown_people = pool_people
 
     # Row 3: Mom's simple one-click action buttons (AI Smart Schedule for Retail + Copy + Visiting + JPEG + Preview)
+    ai_panel_key = "roster-ai-panel-open"
+    ai_task_id = st.session_state.get(f"roster-ai-task-{monday.isoformat()}")
+    ai_job = get_roster_ai_job(ai_task_id) if ai_task_id else None
     if pool == "retail":
         b_ai, b1, b2, b3, b4 = st.columns([1.25, 1.15, 1.25, 1.2, 0.95])
-        if b_ai.button("✨ AI 智能排下星期", type="primary", width="stretch", key=f"mom-ai-btn-{monday.isoformat()}"):
-            open_retail_ai_dialog(week_dates, pool_people, pool_shop_list, staff_df)
+        ai_btn_lbl = (
+            "🤖 AI 排班中…"
+            if (ai_job and ai_job["status"] == "running")
+            else ("✅ 查看 AI 更表" if (ai_job and ai_job["status"] == "done") else "✨ AI 智能排下星期")
+        )
+        if b_ai.button(ai_btn_lbl, type="primary", width="stretch", key=f"mom-ai-btn-{monday.isoformat()}"):
+            st.session_state[ai_panel_key] = not st.session_state.get(ai_panel_key, False)
+            st.rerun()
         copy_type = "secondary"
     else:
         b1, b2, b3, b4 = st.columns([1.2, 1.35, 1.25, 1.0])
@@ -482,6 +492,9 @@ def page_roster():
                 key=f"mom-wa-shop-{pool}",
             )
             st.code(format_whatsapp_shop_week(wa_shop, week_dates, week_shifts), language="text")
+
+    if pool == "retail" and st.session_state.get(ai_panel_key, False):
+        render_retail_ai_panel(week_dates, pool_people, pool_shop_list, staff_df, panel_key=ai_panel_key)
 
     # Live 7-day headcount strip directly above the editable chart!
     st.html(render_headcount_strip_html(week_dates, week_shifts, focus_shop=focus_shop))

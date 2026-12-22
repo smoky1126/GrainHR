@@ -457,8 +457,14 @@ def run_retail_ai_schedule(
     shop_rules=None,
     cfg=None,
     transport=None,
+    progress_cb=None,
 ):
     """Execute end-to-end hybrid AI scheduling for all retail shops for one 7-day week."""
+    def _stage(msg):
+        if callable(progress_cb):
+            progress_cb(msg)
+
+    _stage("讀取 5 間分店規矩、歷史班表與系統休假／補鐘結餘…")
     retail_shops = pool_shops("retail")
     shop_codes = [c for c, _ in retail_shops]
     if shop_rules is None:
@@ -488,6 +494,7 @@ def run_retail_ai_schedule(
         user_instructions=user_instructions,
     )
 
+    _stage("正在呼叫 Google Vertex AI (gemini-helium) 編排全 5 店下星期更表…")
     res = call_vertex_ai(
         system_instruction=SYSTEM_INSTRUCTION,
         user_prompt=prompt,
@@ -496,6 +503,7 @@ def run_retail_ai_schedule(
         cfg=cfg,
         transport=transport,
     )
+    _stage("AI 已回覆，正在進行硬性規則（連更／人手／假期鎖定）檢核…")
     parsed = res["parsed"] or {}
     val = validate_schedule(
         parsed.get("shifts") or [],
@@ -509,6 +517,7 @@ def run_retail_ai_schedule(
     retried = False
     if val["critical"]:
         retried = True
+        _stage(f"檢核發現 {len(val['critical'])} 項規則衝突，正在自動請 Google AI 修正（覆核第 2 次）…")
         repair_prompt = build_retail_schedule_prompt(
             week_dates=week_dates,
             shop_rules=shop_rules,
@@ -609,11 +618,18 @@ def submit_roster_ai_job(
             "id": task_id,
             "week_start": week_dates[0].isoformat(),
             "status": "running",
+            "stage": "啟動 AI 排班任務…",
             "result": None,
             "error": "",
             "started_at": now,
             "updated_at": now,
         }
+
+    def _on_progress(msg):
+        with _LOCK:
+            if task_id in _JOBS:
+                _JOBS[task_id]["stage"] = str(msg)
+                _JOBS[task_id]["updated_at"] = time.time()
 
     def _worker():
         try:
@@ -626,14 +642,15 @@ def submit_roster_ai_job(
                 shop_rules=shop_rules,
                 cfg=cfg,
                 transport=transport,
+                progress_cb=_on_progress,
             )
             with _LOCK:
                 if task_id in _JOBS:
-                    _JOBS[task_id].update(status="done", result=res, error="", updated_at=time.time())
+                    _JOBS[task_id].update(status="done", stage="完成", result=res, error="", updated_at=time.time())
         except Exception as exc:
             with _LOCK:
                 if task_id in _JOBS:
-                    _JOBS[task_id].update(status="error", error=str(exc), updated_at=time.time())
+                    _JOBS[task_id].update(status="error", stage="失敗", error=str(exc), updated_at=time.time())
 
     _EXECUTOR.submit(_worker)
     return task_id
