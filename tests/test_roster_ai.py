@@ -1,0 +1,397 @@
+"""Comprehensive tests for Retail AI Smart Roster Scheduling (balances, history, validator, repair loop, UI)."""
+
+from datetime import date
+import json
+import os
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+import pandas as pd
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from payroll.roster.ai_scheduler import (
+    apply_ai_schedule,
+    build_locked_cells,
+    run_retail_ai_schedule,
+    submit_roster_ai_job,
+    validate_schedule,
+    wait_for_roster_ai_job,
+)
+from payroll.roster.history import (
+    _XLSX_CACHE,
+    build_staff_profiles,
+    compute_retail_balances,
+    week_holiday_context,
+)
+from payroll.roster.io import full_week_dates
+from payroll.roster.store import (
+    bulk_save_ot_adjustments,
+    bulk_upsert_shifts,
+    load_ot_adjustments,
+    load_shifts,
+    load_shop_rules,
+    pool_shops,
+    save_shop_rule,
+    shift_ot_delta,
+    shift_polarity,
+)
+
+
+def _vertex_ok(payload_obj):
+    return (
+        200,
+        {
+            "candidates": [
+                {"content": {"parts": [{"text": json.dumps(payload_obj, ensure_ascii=False)}]}}
+            ]
+        },
+    )
+
+
+class TestRetailAIRoster(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self._old_db = os.environ.get("GRAINHR_ROSTER_DB")
+        self._old_home = os.environ.get("PAYROLL_HOME")
+        os.environ["GRAINHR_ROSTER_DB"] = str(Path(self.tmp.name) / "roster.db")
+        os.environ["PAYROLL_HOME"] = str(Path(self.tmp.name) / "payroll_home")
+        _XLSX_CACHE.clear()
+
+        self.shops = [c for c, _ in pool_shops("retail")]
+        self.s1 = self.shops[0]
+        self.s2 = self.shops[1] if len(self.shops) > 1 else self.shops[0]
+
+    def tearDown(self):
+        if self._old_db is None:
+            os.environ.pop("GRAINHR_ROSTER_DB", None)
+        else:
+            os.environ["GRAINHR_ROSTER_DB"] = self._old_db
+        if self._old_home is None:
+            os.environ.pop("PAYROLL_HOME", None)
+        else:
+            os.environ["PAYROLL_HOME"] = self._old_home
+        _XLSX_CACHE.clear()
+        self.tmp.cleanup()
+
+    def _seed_balances_and_pay_table(self):
+        root = Path(os.environ["PAYROLL_HOME"]) / "data"
+        (root / "balances").mkdir(parents=True, exist_ok=True)
+        # Pay table: R001 local (6 rest), R002 local with prior sick (-1 -> 5 rest), ESL001 mainland (4 rest, ignores sick)
+        pd.DataFrame([
+            {"employee_no": "R001", "staff_id": "1", "slip_name": "甲一", "scheme": "mpf", "rest_days_month": 8},
+            {"employee_no": "R002", "staff_id": "2", "slip_name": "乙二", "scheme": "mpf", "rest_days_month": 8},
+            {"employee_no": "ESL001", "staff_id": "3", "slip_name": "丙三", "scheme": "rent", "rest_days_month": 4},
+        ]).to_excel(root / "pay_table.xlsx", index=False)
+
+        # Nov 2026 closing file
+        pd.DataFrame([
+            {"employee_no": "R001", "opening_rest": 2, "had_sick": 0, "opening_ot_hours": 2.5},
+            {"employee_no": "R002", "opening_rest": 1, "had_sick": 1, "opening_ot_hours": 0.0},
+            {"employee_no": "ESL001", "opening_rest": -1, "had_sick": 1, "opening_ot_hours": 0.5},
+        ]).to_excel(root / "balances" / "2026_11_close.xlsx", index=False)
+
+    def _sample_people_and_staff(self):
+        people = [
+            {
+                "employee_no": "R001", "display_name": "甲一", "roster_name": "甲一",
+                "pool": "retail", "home_shop": self.s1, "is_pt": False,
+            },
+            {
+                "employee_no": "R002", "display_name": "乙二", "roster_name": "乙二",
+                "pool": "retail", "home_shop": self.s1, "is_pt": False,
+            },
+            {
+                "employee_no": "ESL001", "display_name": "丙三", "roster_name": "丙三",
+                "pool": "retail", "home_shop": self.s2, "is_pt": False,
+            },
+            {
+                "employee_no": "RPT001", "display_name": "兼職丁", "roster_name": "兼職丁 (PT)",
+                "pool": "retail", "home_shop": self.s2, "is_pt": True,
+            },
+        ]
+        staff_df = pd.DataFrame([
+            {"employee_no": "R001", "name_zh": "甲一", "join_date": "2024-01-01", "part_time": False},
+            {"employee_no": "R002", "name_zh": "乙二", "join_date": "2024-05-01", "part_time": False},
+            {"employee_no": "ESL001", "name_zh": "丙三", "join_date": "2025-02-01", "part_time": False},
+            {"employee_no": "RPT001", "name_zh": "兼職丁", "join_date": "2025-06-01", "part_time": True},
+        ])
+        return people, staff_df
+
+    def test_shift_polarity_and_ot_delta_override(self):
+        self.assertEqual(shift_polarity("07:45-17:15"), "AM")
+        self.assertEqual(shift_polarity("12:00-21:45"), "PM")
+        self.assertEqual(shift_polarity("08:30-21:15"), "LONG")
+        self.assertEqual(shift_polarity("09:15-20:45"), "LONG")
+        self.assertEqual(shift_polarity("休假"), "")
+
+        rules = {
+            self.s1: {
+                "ot_delta_overrides": {"12:00-21:45": 0.0},
+            }
+        }
+        # Extra 15m lunch override -> 0.0h OT (not +0.25h)
+        self.assertEqual(shift_ot_delta("12:00-21:45", shop_code=self.s1, rules_by_shop=rules), 0.0)
+        # Normal Sat overwork, Sun comp, WC full-day, TKS FT long
+        self.assertEqual(shift_ot_delta("08:15-20:00", shop_code=self.s1, rules_by_shop=rules), 2.25)
+        self.assertEqual(shift_ot_delta("09:45-17:00", shop_code=self.s1, rules_by_shop=rules), -2.25)
+        self.assertEqual(shift_ot_delta("09:15-20:45", shop_code=self.s1, rules_by_shop=rules), 2.0)
+        self.assertEqual(shift_ot_delta("08:30-21:15", shop_code=self.s1, rules_by_shop=rules), 3.25)
+        # Half-day shifts (< 6.0h, e.g. half-day leave) are 0.0h OT (not negative debt)
+        self.assertEqual(shift_ot_delta("07:45-12:00", shop_code=self.s1, rules_by_shop=rules), 0.0)
+
+    def test_pt_suffix_matching_and_split_shift_merging_from_daily_facts(self):
+        from payroll.roster.history import load_historical_shifts
+
+        people = [
+            {
+                "employee_no": "R001", "name_zh": "甲一", "name_en": "ALPHA", "roster_hint": "",
+                "display_name": "甲一", "roster_name": "甲一", "pool": "retail", "home_shop": self.s1, "is_pt": False,
+            },
+            {
+                "employee_no": "RPT099", "name_zh": "兼職戊", "name_en": "TAYLOR", "roster_hint": "Taylor",
+                "display_name": "兼職戊 (Taylor)", "roster_name": "兼職戊 (PT)", "pool": "retail", "home_shop": self.s2, "is_pt": True,
+            },
+        ]
+        mdir = Path(os.environ["PAYROLL_HOME"]) / "months" / "2026_12" / "_system"
+        mdir.mkdir(parents=True, exist_ok=True)
+        pd.DataFrame([
+            # Two rows on same day for R001 across two shops -> must merge into 12.5h split shift (+3.0h OT)
+            {"date": "2026-12-19", "name": "甲一", "shop": self.s1, "roster": "08:45-16:15"},
+            {"date": "2026-12-19", "name": "甲一", "shop": self.s2, "roster": "16:15-21:15"},
+            # PT row written as "Taylor (PT)" -> must match RPT099 via roster_hint
+            {"date": "2026-12-18", "name": "Taylor (PT)", "shop": self.s2, "roster": "08:30-21:15"},
+        ]).to_excel(mdir / "daily_facts.xlsx", index=False)
+
+        hist = load_historical_shifts(people, pool="retail", up_to_date=date(2026, 12, 27))
+        self.assertIn(("RPT099", "2026-12-18"), hist)
+        merged = hist[("R001", "2026-12-19")]
+        self.assertEqual(merged["shift_text"], "08:45-16:15")
+        self.assertEqual(merged["split_shop"], self.s2)
+        self.assertEqual(merged["split_end"], "21:15")
+        self.assertEqual(
+            shift_ot_delta(merged["shift_text"], shop_code=merged["shop_code"], split_end=merged["split_end"]),
+            3.0,
+        )
+
+    def test_rules_and_ot_adjustments_round_trip(self):
+        saved = save_shop_rule(
+            "retail",
+            self.s1,
+            {
+                "min_weekday": 3,
+                "min_sat": 3,
+                "min_sun": 3,
+                "min_ph": 3,
+                "weekday_slots": [{"role": "am", "time": "07:45-17:15"}, {"role": "pm", "time": "12:00-21:45"}],
+                "comp_shifts": [{"role": "am", "time": "09:45-17:00"}],
+                "ot_delta_overrides": {"12:00-21:45": 0.0},
+                "extra_notes": "夜更補15分鐘午膳",
+            },
+        )
+        self.assertEqual(saved["min_weekday"], 3)
+        loaded = load_shop_rules("retail", shop_codes=[self.s1])
+        self.assertEqual(loaded[self.s1]["source"], "db")
+        self.assertEqual(loaded[self.s1]["ot_delta_overrides"]["12:00-21:45"], 0.0)
+        self.assertEqual(loaded[self.s1]["extra_notes"], "夜更補15分鐘午膳")
+
+        bulk_save_ot_adjustments([{"employee_no": "R001", "offset_hours": -1.5, "note": "已手動結算"}])
+        adj = load_ot_adjustments()
+        self.assertEqual(adj["R001"]["offset_hours"], -1.5)
+        self.assertEqual(adj["R001"]["note"], "已手動結算")
+
+    def test_exact_system_rest_and_ot_balances_cross_month(self):
+        self._seed_balances_and_pay_table()
+        people, staff_df = self._sample_people_and_staff()
+        save_shop_rule("retail", self.s1, {"ot_delta_overrides": {"12:00-21:45": 0.0}})
+
+        # December shifts prior to week 2026-12-28..2027-01-03
+        bulk_upsert_shifts([
+            # R001: 3 rest days taken, 1x TW-style 12:00-21:45 (0h OT), 1x +2.0h OT, 1x -1.0h comp -> +1.0h Dec delta
+            {"employee_no": "R001", "work_date": "2026-12-02", "roster_name": "甲一", "pool": "retail", "home_shop": self.s1, "shop_code": self.s1, "shift_text": "休假"},
+            {"employee_no": "R001", "work_date": "2026-12-09", "roster_name": "甲一", "pool": "retail", "home_shop": self.s1, "shop_code": self.s1, "shift_text": "休假"},
+            {"employee_no": "R001", "work_date": "2026-12-16", "roster_name": "甲一", "pool": "retail", "home_shop": self.s1, "shop_code": self.s1, "shift_text": "休假"},
+            {"employee_no": "R001", "work_date": "2026-12-18", "roster_name": "甲一", "pool": "retail", "home_shop": self.s1, "shop_code": self.s1, "shift_text": "12:00-21:45"},
+            {"employee_no": "R001", "work_date": "2026-12-19", "roster_name": "甲一", "pool": "retail", "home_shop": self.s1, "shop_code": self.s1, "shift_text": "09:15-20:45"},
+            {"employee_no": "R001", "work_date": "2026-12-20", "roster_name": "甲一", "pool": "retail", "home_shop": self.s1, "shop_code": self.s1, "shift_text": "07:00-15:30"},
+            # R002: 2 rest days taken
+            {"employee_no": "R002", "work_date": "2026-12-03", "roster_name": "乙二", "pool": "retail", "home_shop": self.s1, "shop_code": self.s1, "shift_text": "休假"},
+            {"employee_no": "R002", "work_date": "2026-12-10", "roster_name": "乙二", "pool": "retail", "home_shop": self.s1, "shop_code": self.s1, "shift_text": "休假"},
+            # ESL001: 1 rest day taken
+            {"employee_no": "ESL001", "work_date": "2026-12-04", "roster_name": "丙三", "pool": "retail", "home_shop": self.s2, "shop_code": self.s2, "shift_text": "休假"},
+        ])
+
+        week = full_week_dates(date(2026, 12, 28))  # Crosses Dec 2026 -> Jan 2027 (Jan 1 PH)
+        balances = compute_retail_balances(people, week, staff_df=staff_df)
+
+        # R001: opening(2) + local(6) + Dec PH(2) - taken(3) = 7.0 rest remaining
+        self.assertEqual(balances["R001"]["rest_remaining"], 7.0)
+        # R001 OT: Nov close(2.5) + Dec(0.0 + 2.0 - 1.0 = +1.0) = 3.5h
+        self.assertEqual(balances["R001"]["ot_balance"], 3.5)
+        # Cross-month projection includes Jan 2027 (6 + 1 PH = 7)
+        self.assertEqual(balances["R001"]["rest_next_month_pool"]["month"], "2027-01")
+        self.assertEqual(balances["R001"]["rest_next_month_pool"]["statutory"], 1)
+
+        # R002: opening(1) + local(6 - 1 had_sick = 5) + Dec PH(2) - taken(2) = 6.0
+        self.assertEqual(balances["R002"]["rest_entitlement"], 5.0)
+        self.assertEqual(balances["R002"]["rest_remaining"], 6.0)
+
+        # ESL001: mainland rent keeps 4 even with had_sick=1! opening(-1) + 4 + Dec PH(2) - taken(1) = 4.0
+        self.assertEqual(balances["ESL001"]["rest_entitlement"], 4.0)
+        self.assertEqual(balances["ESL001"]["rest_remaining"], 4.0)
+        self.assertEqual(balances["ESL001"]["ot_balance"], 0.5)
+
+        # PT has no rest quota / OT bank
+        self.assertTrue(balances["RPT001"]["is_pt"])
+        self.assertIsNone(balances["RPT001"]["rest_remaining"])
+
+        # Holiday context detects 2027-01-01 as PH (元旦)
+        hctx = week_holiday_context(week)
+        jan1 = next(d for d in hctx["days"] if d["date"] == "2027-01-01")
+        self.assertEqual(jan1["day_type"], "PH")
+        self.assertIn("元旦", jan1["label"])
+
+    def test_validator_catches_continuity_locked_doublebook_and_coverage(self):
+        people, staff_df = self._sample_people_and_staff()
+        week = full_week_dates(date(2026, 12, 28))
+        # Seed Sunday 2026-12-27 PM shift for R001 to verify cross-week Sun PM -> Mon AM continuity flip!
+        bulk_upsert_shifts([
+            {"employee_no": "R001", "work_date": "2026-12-27", "roster_name": "甲一", "pool": "retail", "home_shop": self.s1, "shop_code": self.s1, "shift_text": "11:45-21:15"},
+        ])
+        rules = {self.s1: load_shop_rules("retail", shop_codes=[self.s1])[self.s1]}
+        profiles = build_staff_profiles(people[:2], week, staff_df=staff_df, rules_by_shop=rules)
+        locked = build_locked_cells(
+            [{"employee_no": "R002", "work_date": "2026-12-29", "shop_code": self.s1, "shift_text": "年假"}],
+            keep_existing_work=True,
+        )
+
+        bad_draft = [
+            # Cross-week Sun PM -> Mon AM flip (critical!)
+            {"employee_no": "R001", "work_date": "2026-12-28", "shop_code": self.s1, "shift_text": "07:45-17:15"},
+            # Mid-streak AM -> PM flip on Tue (critical!)
+            {"employee_no": "R001", "work_date": "2026-12-29", "shop_code": self.s1, "shift_text": "11:45-21:15"},
+            # Double booking R001 on 2026-12-29 (critical!)
+            {"employee_no": "R001", "work_date": "2026-12-29", "shop_code": self.s1, "shift_text": "08:00-17:30"},
+            # Overwriting R002's locked 年假 on 2026-12-29 (critical!)
+            {"employee_no": "R002", "work_date": "2026-12-29", "shop_code": self.s1, "shift_text": "07:45-17:15"},
+        ]
+        val = validate_schedule(bad_draft, week_dates=week, staff_profiles=profiles, locked_cells=locked, shop_rules=rules)
+        joined = "\n".join(val["critical"])
+        self.assertIn("重複排班", joined)
+        self.assertIn("改動了已鎖定班格", joined)
+        self.assertIn("早／夜連更", joined)
+        self.assertIn("空店警告", joined)
+
+    def test_end_to_end_ai_schedule_auto_repairs_and_applies(self):
+        self._seed_balances_and_pay_table()
+        people, staff_df = self._sample_people_and_staff()
+        week = full_week_dates(date(2026, 12, 28))
+
+        # Pre-enter a locked 年假 for R002 on 2026-12-29
+        bulk_upsert_shifts([
+            {"employee_no": "R002", "work_date": "2026-12-29", "roster_name": "乙二", "pool": "retail", "home_shop": self.s1, "shop_code": self.s1, "shift_text": "年假"},
+        ])
+
+        rules = {self.s1: load_shop_rules("retail", shop_codes=[self.s1])[self.s1]}
+        calls = []
+
+        def _make_clean_week():
+            out = []
+            for d in week:
+                iso = d.isoformat()
+                out.append({"employee_no": "R001", "work_date": iso, "shop_code": self.s1, "shift_text": "07:45-17:15"})
+                if iso == "2026-12-29":
+                    out.append({"employee_no": "R002", "work_date": iso, "shop_code": self.s1, "shift_text": "年假"})
+                    out.append({"employee_no": "ESL001", "work_date": iso, "shop_code": self.s1, "shift_text": "11:45-21:15"})
+                else:
+                    out.append({"employee_no": "R002", "work_date": iso, "shop_code": self.s1, "shift_text": "11:45-21:15"})
+                    out.append({"employee_no": "ESL001", "work_date": iso, "shop_code": self.s1, "shift_text": "休假"})
+            return out
+
+        def fake_transport(_url, _token, body):
+            calls.append(body)
+            if len(calls) == 1:
+                # Pass 1 intentionally tampers with locked cell to trigger automatic repair retry!
+                bad = _make_clean_week()
+                for item in bad:
+                    if item["employee_no"] == "R002" and item["work_date"] == "2026-12-29":
+                        item["shift_text"] = "11:45-21:15"
+                return _vertex_ok({"shifts": bad, "summary_zh": "初稿"})
+            # Pass 2 returns clean repaired schedule
+            return _vertex_ok({
+                "shifts": _make_clean_week(),
+                "ot_adjustments_summary": ["甲一維持正常工時"],
+                "rest_balance_summary": ["已保留乙二 12/29 年假"],
+                "cross_shop_summary": ["丙三 12/29 支援本店"],
+                "warnings": [],
+                "summary_zh": "已為你安排下星期更表並保留所有假期。",
+            })
+
+        cfg = {"project": "demo-proj", "location": "global", "model": "gemini-helium", "fallback_model": "gemini-4-hydrogen"}
+        res = run_retail_ai_schedule(
+            week,
+            people[:3],
+            staff_df=staff_df,
+            user_instructions="12/29 乙二年假",
+            keep_existing_work=True,
+            shop_rules=rules,
+            cfg=cfg,
+            transport=fake_transport,
+        )
+        self.assertTrue(res["retried"])
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(res["critical_violations"], [])
+        self.assertIn("已為你安排", res["summary_zh"])
+
+        # Apply to SQLite and verify persistence
+        written = apply_ai_schedule(res, who="tester")
+        self.assertGreater(written, 0)
+        stored = load_shifts(week[0].isoformat(), week[-1].isoformat(), pool="retail")
+        r002_dec29 = next(s for s in stored if s["employee_no"] == "R002" and s["work_date"] == "2026-12-29")
+        self.assertEqual(r002_dec29["shift_text"], "年假")
+
+        # Async background job queue works end-to-end
+        tid = submit_roster_ai_job(
+            week,
+            people[:3],
+            staff_df=staff_df,
+            shop_rules=rules,
+            cfg=cfg,
+            transport=lambda u, t, b: _vertex_ok({"shifts": _make_clean_week(), "summary_zh": "背景完成"}),
+        )
+        job = wait_for_roster_ai_job(tid, timeout=5.0)
+        self.assertEqual(job["status"], "done")
+        self.assertEqual(job["result"]["summary_zh"], "背景完成")
+
+    def test_roster_ui_renders_ai_button_for_hr_and_admin(self):
+        from streamlit.testing.v1 import AppTest
+
+        people, staff_df = self._sample_people_and_staff()
+        fake_info = {"year": 2026, "month": 12, "key": "2026-12", "month_token": "Dec"}
+
+        def _app():
+            import streamlit as st
+            from app.views.roster import page_roster
+
+            st.session_state["roster-pool"] = "retail"
+            page_roster()
+
+        with (
+            patch("app.views.roster.current_role", return_value="hr"),
+            patch("app.context._context", return_value=(fake_info, False, {}, staff_df, pd.DataFrame())),
+            patch("app.views.roster.active_staff_roster", return_value=people),
+        ):
+            at = AppTest.from_function(_app, default_timeout=15)
+            at.run()
+            self.assertEqual(len(at.exception), 0, f"Exceptions: {at.exception}")
+            btn_labels = [b.label for b in at.button]
+            self.assertTrue(any("AI 智能排下星期" in lbl for lbl in btn_labels), f"Buttons: {btn_labels}")
+
+
+if __name__ == "__main__":
+    unittest.main()

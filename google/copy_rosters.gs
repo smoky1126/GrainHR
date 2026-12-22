@@ -68,6 +68,62 @@ function copyRosters() {
   }
 }
 
+/**
+ * Optional 1-time historical export for AI holiday & pattern reference (manual run only;
+ * do NOT attach to the hourly trigger). Exports 2025 & 2026 retail rosters into
+ * `data/roster_history/<shop>/`.
+ */
+function copyRetailHistory(years) {
+  var targetYears = years && years.length ? years : [2025, 2026];
+  var config = copyConfig();
+  var root = rosterRoot(config);
+  var histRoot = hrHistoryRoot(config);
+  var retailSources = [];
+  (config.retail || []).forEach(function (shop) {
+    retailSources.push(["Retail/" + shop, shop + "_Retail_roaster_{year}_{mon}", shop + "_Retail"]);
+  });
+  var lines = ["歷史匯出 " + Utilities.formatDate(new Date(), Session.getScriptTimeZone(), "yyyy-MM-dd HH:mm")];
+  targetYears.forEach(function (year) {
+    for (var month = 1; month <= 12; month++) {
+      var token = MONTH_TOKEN[month];
+      retailSources.forEach(function (source) {
+        var folderPath = source[0];
+        var fileName = source[1].replace("{year}", String(year)).replace("{mon}", token);
+        var shop = source[2];
+        try {
+          lines.push(copyOne(root, histRoot, folderPath, fileName, shop));
+        } catch (error) {
+          lines.push("問題 " + shop + " " + fileName + "：" + error);
+        }
+      });
+    }
+  });
+  var stamp = histRoot.getFilesByName("_history_copied_at.txt");
+  var text = lines.join("\n") + "\n";
+  if (stamp.hasNext()) {
+    stamp.next().setContent(text);
+  } else {
+    histRoot.createFile("_history_copied_at.txt", text);
+  }
+}
+
+function hrHistoryRoot(config) {
+  var match = sharedDriveRoot(config.drive);
+  if (!match) {
+    throw new Error("找不到共用雲端硬碟。在 Apps Script 左側「服務」加 Drive API，然後再執行。");
+  }
+  var current = match;
+  (config.folders || []).forEach(function (name) {
+    var next = folderNamed(current, name, false);
+    if (!next) {
+      throw new Error("找不到資料夾 " + name);
+    }
+    current = next;
+  });
+  var data = folderNamed(current, "data", true);
+  return folderNamed(data, config.history || "roster_history", true);
+}
+
 function monthsToCopy() {
   var now = new Date();
   var previous = new Date(now.getFullYear(), now.getMonth() - 1, 1);

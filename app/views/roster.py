@@ -15,9 +15,15 @@ import streamlit as st
 
 from app.access import current_role
 from app.components.cards import page_header
+from app.views.roster_ai_ui import (
+    open_balances_dialog,
+    open_retail_ai_dialog,
+    open_shop_rules_dialog,
+)
 from app.views.roster_board import render_headcount_strip_html, short_shop_name
 from payroll.core.config import parse_month
 from payroll.core.settings import shop_label
+from payroll.roster.history import compute_retail_balances
 from payroll.roster.image import render_roster_week_jpeg
 from payroll.roster.io import (
     active_staff_roster,
@@ -416,9 +422,17 @@ def page_roster():
     else:
         shown_people = pool_people
 
-    # Row 3: Mom's 4 simple one-click action buttons (Copy last week, Add visiting, Download JPEG, Preview/WhatsApp)
-    b1, b2, b3, b4 = st.columns([1.2, 1.35, 1.25, 1.0])
-    if b1.button("📋 照抄上星期更表", type="primary", width="stretch", key=f"mom-copy-prev-{pool}-{monday.isoformat()}"):
+    # Row 3: Mom's simple one-click action buttons (AI Smart Schedule for Retail + Copy + Visiting + JPEG + Preview)
+    if pool == "retail":
+        b_ai, b1, b2, b3, b4 = st.columns([1.25, 1.15, 1.25, 1.2, 0.95])
+        if b_ai.button("✨ AI 智能排下星期", type="primary", width="stretch", key=f"mom-ai-btn-{monday.isoformat()}"):
+            open_retail_ai_dialog(week_dates, pool_people, pool_shop_list, staff_df)
+        copy_type = "secondary"
+    else:
+        b1, b2, b3, b4 = st.columns([1.2, 1.35, 1.25, 1.0])
+        copy_type = "primary"
+
+    if b1.button("📋 照抄上星期更表", type=copy_type, width="stretch", key=f"mom-copy-prev-{pool}-{monday.isoformat()}"):
         prev_mon = monday - timedelta(days=7)
         copied = copy_week(prev_mon, monday, pool=pool, month_filter=None, overwrite=False)
         if copied:
@@ -482,6 +496,8 @@ def page_roster():
         day_col_to_iso = {col: d.isoformat() for col, d in zip(day_cols, week_dates)}
         multi_shop = len(pool_shop_list) > 1
 
+        retail_balances = compute_retail_balances(pool_people, week_dates, staff_df=staff_df) if pool == "retail" else {}
+
         records = []
         existing_vals = []
         for person in shown_people:
@@ -497,6 +513,7 @@ def page_roster():
             name_cell = f"{person['display_name']}" + (f" [{'·'.join(tag_bits)}]" if tag_bits else "")
 
             wk_hrs = 0.0
+            wk_rest = 0
             row_dict = {"同事": name_cell}
             for col_name, d in zip(day_cols, week_dates):
                 srow = by_key.get((emp, d.isoformat()))
@@ -504,13 +521,25 @@ def page_roster():
                 row_dict[col_name] = cell
                 if cell:
                     existing_vals.append(cell)
-                if srow and srow.get("shift_text") and not is_leave_text(srow["shift_text"]):
-                    if (not focus_shop) or srow.get("shop_code") == focus_shop:
+                if srow and srow.get("shift_text"):
+                    if is_leave_text(srow["shift_text"]):
+                        if "休假" in srow["shift_text"]:
+                            wk_rest += 1
+                    elif (not focus_shop) or srow.get("shop_code") == focus_shop:
                         wk_hrs = round(wk_hrs + shift_hours(srow["shift_text"], srow.get("split_end") or ""), 1)
 
             st_info = month_stats.get(emp, {})
             rest_days = st_info.get("rest_days", 0)
-            row_dict["休假／工時"] = f"休{rest_days}日 · {wk_hrs:g}h" if person["is_pt"] else f"休{rest_days}/8 · {wk_hrs:g}h"
+            if person["is_pt"]:
+                row_dict["休假／工時"] = f"休{rest_days}日 · {wk_hrs:g}h"
+            elif pool == "retail" and emp in retail_balances and retail_balances[emp].get("rest_remaining") is not None:
+                b = retail_balances[emp]
+                rem = round(float(b["rest_remaining"]) - wk_rest, 1)
+                ot_b = float(b.get("ot_balance") or 0.0)
+                ot_part = f" · OT{ot_b:+g}h" if abs(ot_b) >= 0.25 else ""
+                row_dict["休假／工時"] = f"剩{rem:g}休{ot_part} · {wk_hrs:g}h"
+            else:
+                row_dict["休假／工時"] = f"休{rest_days}日 · {wk_hrs:g}h"
             records.append(row_dict)
 
         grid_df = pd.DataFrame(records)
@@ -544,9 +573,16 @@ def page_roster():
         )
 
     # Quiet Admin / Payroll Sync Drawer at the bottom
-    more = st.expander(f"⚙️ 更多工具（匯入現有 Google Sheets／下載 Excel／發佈 {primary_info['key']} 給出糧系統）", on_change="rerun")
+    more = st.expander(f"⚙️ 更多工具（AI 排班規矩／待補鐘結餘／匯入 Google Sheets／下載 Excel／發佈 {primary_info['key']}）", on_change="rerun")
     if more.open:
         with more:
+            if pool == "retail":
+                ai_t1, ai_t2 = st.columns(2)
+                if ai_t1.button("⚙️ 編輯 5 店排班規矩（Base Rules）", width="stretch", key="mom-edit-rules-retail"):
+                    open_shop_rules_dialog(pool, pool_shop_list)
+                if ai_t2.button("⏱️ 查看待補鐘結餘 & 剩餘休假", width="stretch", key="mom-view-balances-retail"):
+                    open_balances_dialog(week_dates, pool_people, staff_df)
+                st.divider()
             m1, m2 = st.columns(2)
             with m1:
                 st.markdown("**1. 從現有 Google Sheets 匯入**")

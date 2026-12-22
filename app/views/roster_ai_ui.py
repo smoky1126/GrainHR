@@ -1,0 +1,434 @@
+"""Mom-friendly dialogs for Retail AI Smart Roster Scheduling, Shop Base Rules, and Live OT/Rest Balances."""
+
+from datetime import timedelta
+import time
+
+import pandas as pd
+import streamlit as st
+
+from app.views.roster_board import short_shop_name
+from payroll.core.settings import shop_label
+from payroll.roster.ai_scheduler import (
+    apply_ai_schedule,
+    clear_roster_ai_job,
+    get_roster_ai_job,
+    submit_roster_ai_job,
+)
+from payroll.roster.history import compute_retail_balances, week_holiday_context
+from payroll.roster.store import (
+    bulk_save_ot_adjustments,
+    is_leave_text,
+    load_shop_rules,
+    normalize_shift_text,
+    save_shop_rule,
+    shift_polarity,
+)
+
+_WEEKDAYS_ZH = ("一", "二", "三", "四", "五", "六", "日")
+
+
+def _slots_to_text(slots):
+    lines = []
+    for s in slots or []:
+        if isinstance(s, dict):
+            t = str(s.get("time") or "").strip()
+            if not t:
+                continue
+            tags = []
+            if s.get("prefer_pt"):
+                tags.append("PT優先")
+            if s.get("ot_delta_override") is not None:
+                tags.append(f"OT={float(s['ot_delta_override']):g}h")
+            if s.get("note"):
+                tags.append(str(s["note"]))
+            lines.append(f"{t} | {' · '.join(tags)}" if tags else t)
+        elif str(s).strip():
+            lines.append(str(s).strip())
+    return "\n".join(lines)
+
+
+def _text_to_slots(raw_text):
+    out = []
+    for raw_line in str(raw_text or "").splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        parts = [p.strip() for p in line.split("|", 1)]
+        t = normalize_shift_text(parts[0])
+        if not t or "-" not in t:
+            continue
+        slot = {"role": (shift_polarity(t) or "am").lower(), "time": t}
+        if len(parts) > 1 and parts[1]:
+            meta = parts[1]
+            if "PT" in meta.upper():
+                slot["prefer_pt"] = True
+            slot["note"] = meta
+        out.append(slot)
+    return out
+
+
+def _overrides_to_text(overrides):
+    lines = []
+    for k, v in (overrides or {}).items():
+        lines.append(f"{k} = {float(v):g}")
+    return "\n".join(lines)
+
+
+def _text_to_overrides(raw_text):
+    out = {}
+    for raw_line in str(raw_text or "").splitlines():
+        line = raw_line.strip()
+        if not line or "=" not in line:
+            continue
+        left, right = line.split("=", 1)
+        key = normalize_shift_text(left.strip())
+        val_txt = right.strip().lower().replace("h", "").strip()
+        try:
+            out[key] = round(float(val_txt), 2)
+        except ValueError:
+            continue
+    return out
+
+
+def _render_preview_table(result, week_dates, pool_people):
+    shifts = result.get("shifts") or []
+    deltas = result.get("staff_deltas") or {}
+    by_key = {(s["employee_no"], s["work_date"]): s for s in shifts}
+    day_cols = [f"週{_WEEKDAYS_ZH[d.weekday()]} {d.month}/{d.day}" for d in week_dates]
+
+    rows = []
+    for p in pool_people:
+        emp = p["employee_no"]
+        d_info = deltas.get(emp) or {}
+        home = p["home_shop"]
+        tag = "兼職" if p["is_pt"] else short_shop_name(home)
+        rec = {"同事": f"{p['display_name']} [{tag}]"}
+        for col, d in zip(day_cols, week_dates):
+            s = by_key.get((emp, d.isoformat()))
+            if not s or not s.get("shift_text"):
+                rec[col] = ""
+            elif is_leave_text(s["shift_text"]):
+                rec[col] = s["shift_text"]
+            else:
+                sc = s.get("shop_code") or home
+                prefix = f"🔄{short_shop_name(sc)} " if (home and sc != home) else f"{short_shop_name(sc)} "
+                rec[col] = f"{prefix}{s['shift_text']}"
+        if p["is_pt"]:
+            rec["OT／休假變化"] = f"{d_info.get('week_hours', 0):g}h"
+        else:
+            ot_a = d_info.get("ot_after", 0.0)
+            ot_d = d_info.get("week_ot_delta", 0.0)
+            r_a = d_info.get("rest_after")
+            r_txt = f"剩{r_a:g}休" if r_a is not None else ""
+            ot_txt = f"OT {ot_a:+g}h" + (f" ({ot_d:+g}h)" if ot_d else "")
+            rec["OT／休假變化"] = " · ".join(x for x in (r_txt, ot_txt) if x)
+        rows.append(rec)
+
+    if rows:
+        st.dataframe(
+            pd.DataFrame(rows),
+            hide_index=True,
+            width="stretch",
+            height=min(420, 42 + len(rows) * 35),
+        )
+
+
+@st.dialog("✨ AI 智能排班（零售全 5 店）", width="large")
+def open_retail_ai_dialog(week_dates, pool_people, pool_shop_list, staff_df):
+    week_start = week_dates[0]
+    week_end = week_dates[-1]
+    task_key = f"roster-ai-task-{week_start.isoformat()}"
+
+    # Top context strip: dates + HK public holidays + key live OT/rest callouts
+    h_ctx = week_holiday_context(week_dates)
+    ph_labels = [f"{d['date'][5:]} {d['label']}" for d in h_ctx["days"] if d["day_type"] == "PH" or "平安夜" in d["label"] or "除夕" in d["label"]]
+    span_txt = f"{week_start.month}月{week_start.day}日（一）– {week_end.month}月{week_end.day}日（日）"
+    st.markdown(f"**排班週期：{span_txt}**" + (f"　·　🎉 {'、'.join(ph_labels)}" if ph_labels else ""))
+
+    balances = compute_retail_balances(pool_people, week_dates, staff_df=staff_df)
+    ot_highlights = []
+    rest_highlights = []
+    for p in pool_people:
+        if p["is_pt"]:
+            continue
+        b = balances.get(p["employee_no"]) or {}
+        if float(b.get("ot_balance") or 0) >= 1.0:
+            ot_highlights.append(f"{p['display_name']} {b['ot_balance']:+g}h")
+        if b.get("rest_remaining") is not None and float(b["rest_remaining"]) >= 3.0:
+            rest_highlights.append(f"{p['display_name']} 剩{b['rest_remaining']:g}日")
+
+    if ot_highlights or rest_highlights:
+        bits = []
+        if ot_highlights:
+            bits.append(f"⏱️ **待補鐘**：{'、'.join(ot_highlights[:6])}")
+        if rest_highlights:
+            bits.append(f"🌴 **餘假較多**：{'、'.join(rest_highlights[:6])}")
+        st.info("　｜　".join(bits))
+
+    task_id = st.session_state.get(task_key)
+    job = get_roster_ai_job(task_id) if task_id else None
+
+    # Live polling block when AI job is running
+    if job and job["status"] == "running":
+        @st.fragment(run_every=1.5)
+        def _poll_running():
+            cur = get_roster_ai_job(task_id)
+            if not cur:
+                st.rerun()
+                return
+            if cur["status"] == "running":
+                elapsed = int(max(0, time.time() - cur["started_at"]))
+                st.info(f"🤖 AI 正在編排全 5 間零售分店更表（早夜連更、週輪換、系統休假餘額、補鐘及跨店支援）… 已用 {elapsed} 秒")
+                if st.button("取消等待", key=f"ai-cancel-{task_id}"):
+                    clear_roster_ai_job(task_id)
+                    st.session_state.pop(task_key, None)
+                    st.rerun()
+            else:
+                st.rerun()
+
+        _poll_running()
+        return
+
+    # Error display
+    if job and job["status"] == "error":
+        st.error(f"AI 排班未能完成：{job['error']}")
+        if st.button("🔄 返回重試", key=f"ai-err-reset-{task_id}"):
+            clear_roster_ai_job(task_id)
+            st.session_state.pop(task_key, None)
+            st.rerun()
+        return
+
+    # Result preview & 1-click apply
+    if job and job["status"] == "done" and job.get("result"):
+        res = job["result"]
+        with st.container(border=True):
+            st.markdown(f"**🤖 AI 排班總結**　`{res.get('model', '')}`" + ("（已自動覆核修正）" if res.get("retried") else ""))
+            st.write(res.get("summary_zh") or "已完成全 5 店下星期更表編排。")
+
+        c1, c2 = st.columns(2)
+        with c1:
+            if res.get("cross_shop_summary"):
+                st.markdown("**🔄 跨店支援**")
+                for line in res["cross_shop_summary"]:
+                    st.markdown(f"- {line}")
+            if res.get("rest_balance_summary"):
+                st.markdown("**🌴 休假餘額分配**")
+                for line in res["rest_balance_summary"]:
+                    st.markdown(f"- {line}")
+        with c2:
+            if res.get("ot_adjustments_summary"):
+                st.markdown("**⏱️ 補鐘／加班安排**")
+                for line in res["ot_adjustments_summary"]:
+                    st.markdown(f"- {line}")
+
+        crit = res.get("critical_violations") or []
+        warns = [*(res.get("warnings") or []), *(res.get("ai_warnings") or [])]
+        if crit:
+            st.error("⚠️ 以下硬性規則仍需留意（套用後請直接點擊表格微調）：\n" + "\n".join(f"- {x}" for x in crit))
+        elif warns:
+            st.warning("💡 軟性提醒（套用後可按需要微調）：\n" + "\n".join(f"- {x}" for x in warns[:8]))
+        else:
+            st.success("✅ 所有硬性規則（零撞更、保留鎖定假期、早夜更連續不亂轉、每店開關舖人手）全部通過！")
+
+        st.markdown("**📋 預覽全 5 店新更表**")
+        _render_preview_table(res, week_dates, pool_people)
+
+        a1, a2 = st.columns([1.8, 1.0])
+        if a1.button("✅ 套用到下星期更表", type="primary", width="stretch", key=f"ai-apply-{task_id}"):
+            count = apply_ai_schedule(res)
+            clear_roster_ai_job(task_id)
+            st.session_state.pop(task_key, None)
+            st.toast(f"✅ 已套用 {count} 格 AI 更表！可直接點擊格子微調或下載圖片。")
+            st.rerun()
+        if a2.button("🔄 重新生成", width="stretch", key=f"ai-regen-{task_id}"):
+            clear_roster_ai_job(task_id)
+            st.session_state.pop(task_key, None)
+            st.rerun()
+        return
+
+    # Input step (before running AI)
+    st.caption("💡 如果同事下星期有指定放假（年假／休假），請先喺主表格填好，AI 會自動鎖定絕對唔會郁佢。")
+    notes = st.text_area(
+        "🗣️ 本週特別要求（選填，可直接打廣東話）",
+        placeholder="例如：兼職同事星期三唔得閒；星期五六假期分店 A 要多 1 個幫手；陳小明想星期二放假…",
+        height=95,
+        key=f"ai-notes-{week_start.isoformat()}",
+    )
+    keep_work = st.toggle(
+        "只補空白格（保留主表格已填好的班次及假期）",
+        value=True,
+        key=f"ai-keep-work-{week_start.isoformat()}",
+        help="關閉後會重新編排整週上班班次，但所有「休假／年假／病假」仍會強制保留。",
+    )
+
+    if st.button("✨ 開始 AI 智能排班", type="primary", width="stretch", key=f"ai-go-{week_start.isoformat()}"):
+        new_id = submit_roster_ai_job(
+            week_dates,
+            pool_people,
+            staff_df=staff_df,
+            user_instructions=notes,
+            keep_existing_work=keep_work,
+        )
+        st.session_state[task_key] = new_id
+        st.rerun()
+
+
+@st.dialog("⚙️ 編輯分店排班規矩（Base Rules）", width="large")
+def open_shop_rules_dialog(pool, pool_shop_list):
+    shop_codes = [c for c, _ in pool_shop_list]
+    rules = load_shop_rules(pool, shop_codes=shop_codes)
+
+    picked = st.segmented_control(
+        "選擇分店",
+        options=shop_codes,
+        default=shop_codes[0],
+        format_func=lambda c: short_shop_name(c),
+        label_visibility="collapsed",
+        key=f"rules-shop-{pool}",
+    ) or shop_codes[0]
+
+    rule = rules[picked]
+    st.caption(f"設定 **{shop_label(picked) or picked}** 的預設班次、每日最少人手、補鐘短更及特殊規矩（儲存後即生效於 AI 排班）。")
+
+    c1, c2, c3, c4 = st.columns(4)
+    min_wd = c1.number_input("平日最少人數", min_value=1, max_value=12, value=int(rule["min_weekday"]), key=f"r-mwd-{picked}")
+    min_sat = c2.number_input("週六最少人數", min_value=1, max_value=12, value=int(rule["min_sat"]), key=f"r-msat-{picked}")
+    min_sun = c3.number_input("週日最少人數", min_value=1, max_value=12, value=int(rule["min_sun"]), key=f"r-msun-{picked}")
+    min_ph = c4.number_input("公眾假最少人數", min_value=1, max_value=12, value=int(rule["min_ph"]), key=f"r-mph-{picked}")
+
+    s1, s2 = st.columns(2)
+    wd_txt = s1.text_area(
+        "平日班次（每行一更，可加 `| PT優先`）",
+        value=_slots_to_text(rule["weekday_slots"]),
+        height=115,
+        key=f"r-wd-{picked}",
+    )
+    sat_txt = s2.text_area(
+        "週六班次（每行一更）",
+        value=_slots_to_text(rule["sat_slots"]),
+        height=115,
+        key=f"r-sat-{picked}",
+    )
+
+    s3, s4 = st.columns(2)
+    sun_txt = s3.text_area(
+        "週日班次（每行一更）",
+        value=_slots_to_text(rule["sun_slots"]),
+        height=110,
+        key=f"r-sun-{picked}",
+    )
+    ph_txt = s4.text_area(
+        "公眾／勞工假班次（每行一更）",
+        value=_slots_to_text(rule["ph_slots"]),
+        height=110,
+        key=f"r-ph-{picked}",
+    )
+
+    o1, o2 = st.columns(2)
+    comp_txt = o1.text_area(
+        "可用補鐘短更（每行一更，例如 09:45-17:00）",
+        value=_slots_to_text(rule["comp_shifts"]),
+        height=90,
+        key=f"r-comp-{picked}",
+    )
+    ov_txt = o2.text_area(
+        "特殊不計 OT 班次（格式：`時間 = 0`，例如補 15 分鐘午膳）",
+        value=_overrides_to_text(rule.get("ot_delta_overrides")),
+        height=90,
+        key=f"r-ov-{picked}",
+    )
+
+    extra_notes = st.text_area(
+        "分店特別備註（給 AI 參考的廣東話／中文規矩）",
+        value=rule.get("extra_notes") or "",
+        height=85,
+        key=f"r-notes-{picked}",
+    )
+
+    if st.button(f"💾 儲存 {short_shop_name(picked)} 規矩", type="primary", width="stretch", key=f"r-save-{picked}"):
+        save_shop_rule(
+            pool,
+            picked,
+            {
+                "min_weekday": int(min_wd),
+                "min_sat": int(min_sat),
+                "min_sun": int(min_sun),
+                "min_ph": int(min_ph),
+                "weekday_slots": _text_to_slots(wd_txt),
+                "sat_slots": _text_to_slots(sat_txt),
+                "sun_slots": _text_to_slots(sun_txt),
+                "ph_slots": _text_to_slots(ph_txt),
+                "comp_shifts": _text_to_slots(comp_txt),
+                "ot_delta_overrides": _text_to_overrides(ov_txt),
+                "extra_notes": extra_notes.strip(),
+            },
+        )
+        st.toast(f"✅ 已儲存 {short_shop_name(picked)} 排班規矩。")
+        st.rerun()
+
+
+@st.dialog("⏱️ 零售待補鐘 & 剩餘休假一覽", width="large")
+def open_balances_dialog(week_dates, pool_people, staff_df):
+    balances = compute_retail_balances(pool_people, week_dates, staff_df=staff_df)
+    ft_people = [p for p in pool_people if not p["is_pt"]]
+    if not ft_people:
+        st.info("目前沒有全職零售同事。")
+        return
+
+    sample_close = next((balances[p["employee_no"]]["close_month"] for p in ft_people if p["employee_no"] in balances), "")
+    st.caption(
+        f"自動由系統結轉檔（**{sample_close}**）計起，加減截至 **{week_dates[0] - timedelta(days=1)}** 的已排／實際更表、"
+        "公眾假期及病假規則。如需額外調整補鐘結餘，可直接修改「手動調整 (h)」並儲存。"
+    )
+
+    rows = []
+    emp_order = []
+    for p in ft_people:
+        emp = p["employee_no"]
+        b = balances.get(emp) or {}
+        emp_order.append(emp)
+        rows.append(
+            {
+                "同事": f"{p['display_name']} ({emp})",
+                "常駐店": short_shop_name(p["home_shop"]),
+                "剩餘休假": b.get("rest_remaining", 0.0),
+                "休假計算明細": b.get("rest_breakdown", ""),
+                "上月結轉OT": b.get("ot_opening", 0.0),
+                "本月累計OT": b.get("ot_month_delta", 0.0),
+                "手動調整(h)": b.get("ot_manual_offset", 0.0),
+                "調整備註": b.get("ot_manual_note", ""),
+                "最新待補鐘": b.get("ot_balance", 0.0),
+            }
+        )
+
+    df = pd.DataFrame(rows)
+    edited = st.data_editor(
+        df,
+        hide_index=True,
+        num_rows="fixed",
+        disabled=["同事", "常駐店", "剩餘休假", "休假計算明細", "上月結轉OT", "本月累計OT", "最新待補鐘"],
+        column_config={
+            "剩餘休假": st.column_config.NumberColumn("剩餘休假(日)", format="%.1f"),
+            "上月結轉OT": st.column_config.NumberColumn("上月OT(h)", format="%+.2f"),
+            "本月累計OT": st.column_config.NumberColumn("本月累計(h)", format="%+.2f"),
+            "手動調整(h)": st.column_config.NumberColumn("手動調整(h)", step=0.25, format="%+.2f"),
+            "最新待補鐘": st.column_config.NumberColumn("最新待補鐘(h)", format="%+.2f"),
+        },
+        width="stretch",
+        height=min(460, 44 + len(rows) * 36),
+        key=f"bal-editor-{week_dates[0].isoformat()}",
+    )
+
+    if st.button("💾 儲存手動補鐘調整", type="primary", width="stretch", key=f"bal-save-{week_dates[0].isoformat()}"):
+        updates = []
+        for idx, emp in enumerate(emp_order):
+            updates.append(
+                {
+                    "employee_no": emp,
+                    "offset_hours": float(edited.iloc[idx]["手動調整(h)"] or 0.0),
+                    "note": str(edited.iloc[idx]["調整備註"] or "").strip(),
+                }
+            )
+        bulk_save_ot_adjustments(updates)
+        st.toast("✅ 已更新待補鐘手動調整。")
+        st.rerun()

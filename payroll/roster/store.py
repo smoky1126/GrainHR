@@ -9,13 +9,14 @@ Single source of truth per employee per calendar date:
 import calendar
 from contextlib import closing
 from datetime import date, datetime, timedelta
+import json
 import os
 from pathlib import Path
 import re
 import sqlite3
 
-from payroll.core.config import home
-from payroll.core.settings import actor, locations
+from payroll.core.config import HOUR_STANDARD, home
+from payroll.core.settings import actor, locations, roster_rules_config
 
 LEAVE_CODES = ("休假", "年假", "病假", "勞工假", "生日假", "無薪假", "病假 (AM)", "病假 (PM)")
 
@@ -73,6 +74,23 @@ CREATE TABLE IF NOT EXISTS shifts (
 CREATE INDEX IF NOT EXISTS idx_shifts_date ON shifts(work_date);
 CREATE INDEX IF NOT EXISTS idx_shifts_shop_date ON shifts(shop_code, work_date);
 CREATE INDEX IF NOT EXISTS idx_shifts_pool_date ON shifts(pool, work_date);
+
+CREATE TABLE IF NOT EXISTS roster_rules (
+    pool TEXT NOT NULL,
+    shop_code TEXT NOT NULL,
+    rules_json TEXT NOT NULL DEFAULT '{}',
+    updated_at TEXT NOT NULL DEFAULT '',
+    updated_by TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (pool, shop_code)
+);
+
+CREATE TABLE IF NOT EXISTS ot_bank_adjustments (
+    employee_no TEXT PRIMARY KEY,
+    offset_hours REAL NOT NULL DEFAULT 0.0,
+    note TEXT NOT NULL DEFAULT '',
+    updated_at TEXT NOT NULL DEFAULT '',
+    updated_by TEXT NOT NULL DEFAULT ''
+);
 """
 
 
@@ -230,6 +248,76 @@ def shift_hours(shift_text, split_end=""):
     if end <= start:
         end += 24 * 60
     return round((end - start) / 60.0, 2)
+
+
+def normalize_shift_text(shift_text):
+    """Canonicalize '7:45 - 17:15' -> '07:45-17:15' for consistent matching and storage."""
+    text = str(shift_text or "").strip()
+    if not text or is_leave_text(text):
+        return text
+    m = _SHIFT_RE.search(text)
+    if not m:
+        return text
+    return f"{int(m.group(1)):02d}:{int(m.group(2)):02d}-{int(m.group(3)):02d}:{int(m.group(4)):02d}"
+
+
+def shift_polarity(shift_text, split_end=""):
+    """Classify a working shift into 'AM', 'PM', or 'LONG' (full-day >= 11h).
+
+    Returns '' for blank or leave cells.
+    - Start >= 10:30 -> 'PM' (night/closing shift)
+    - Start < 10:30 and duration >= 11.0h -> 'LONG' (full-day shift; compatible with either side)
+    - Start < 10:30 -> 'AM' (morning/opening shift)
+    """
+    text = str(shift_text or "").strip()
+    if not text or is_leave_text(text):
+        return ""
+    m = _SHIFT_RE.search(text)
+    if not m:
+        return ""
+    start_mins = _to_mins(m.group(1), m.group(2))
+    hrs = shift_hours(text, split_end)
+    if start_mins >= 10 * 60 + 30:
+        return "PM"
+    if hrs >= 11.0:
+        return "LONG"
+    return "AM"
+
+
+def shift_ot_delta(shift_text, *, shop_code="", split_end="", rules_by_shop=None, standard_hours=HOUR_STANDARD):
+    """Signed OT delta (hours) for one full-time shift.
+
+    Honors per-shop `ot_delta_overrides` (e.g. a 9.75h shift compensated by +15m extra lunch -> 0.0h)
+    and returns positive hours for overtime or negative hours for early-off / late-start compensation.
+    """
+    text = str(shift_text or "").strip()
+    if not text or is_leave_text(text):
+        return 0.0
+    canon = normalize_shift_text(text)
+    if rules_by_shop and shop_code:
+        rule = rules_by_shop.get(shop_code) or {}
+        overrides = rule.get("ot_delta_overrides") or {}
+        if isinstance(overrides, dict):
+            for key, val in overrides.items():
+                if normalize_shift_text(key) == canon and not split_end:
+                    try:
+                        return round(float(val), 2)
+                    except (TypeError, ValueError):
+                        break
+        # Also check slot-level ot_delta_override definitions
+        for slot_key in ("weekday_slots", "sat_slots", "sun_slots", "ph_slots", "comp_shifts"):
+            for slot in rule.get(slot_key) or []:
+                if isinstance(slot, dict) and slot.get("ot_delta_override") is not None and not split_end:
+                    if normalize_shift_text(slot.get("time") or "") == canon:
+                        try:
+                            return round(float(slot["ot_delta_override"]), 2)
+                        except (TypeError, ValueError):
+                            break
+    hrs = shift_hours(text, split_end)
+    # Half-day shifts (< 6.0h, e.g. half-day leave) are not OT compensation debt
+    if hrs < 6.0:
+        return 0.0
+    return round(hrs - float(standard_hours or HOUR_STANDARD), 2)
 
 
 def month_weeks(year, month):
@@ -438,3 +526,203 @@ def summarize_month_by_employee(shifts):
             if (row.get("home_shop") and row.get("shop_code") and row["shop_code"] != row["home_shop"]) or row.get("split_shop"):
                 bucket["loan_days"] += 1
     return out
+
+
+def default_shop_rule(shop_code="", pool="retail"):
+    """Generic default scheduling rule for any shop (no company-specific text)."""
+    return {
+        "shop_code": str(shop_code or "").strip(),
+        "min_weekday": 2,
+        "min_sat": 2,
+        "min_sun": 2,
+        "min_ph": 2,
+        "weekday_slots": [
+            {"role": "am", "time": "08:00-17:30"},
+            {"role": "pm", "time": "11:45-21:15"},
+        ],
+        "sat_slots": [
+            {"role": "am", "time": "08:30-18:00"},
+            {"role": "pm", "time": "11:45-21:15"},
+        ],
+        "sun_slots": [
+            {"role": "am", "time": "08:30-18:00"},
+            {"role": "pm", "time": "11:45-21:15"},
+        ],
+        "ph_slots": [
+            {"role": "am", "time": "08:30-18:00"},
+            {"role": "pm", "time": "11:45-21:15"},
+        ],
+        "comp_shifts": [],
+        "ot_delta_overrides": {},
+        "extra_notes": "",
+    }
+
+
+def _normalize_slots(raw_slots):
+    out = []
+    for item in raw_slots or []:
+        if isinstance(item, str) and item.strip():
+            t = normalize_shift_text(item.strip())
+            role = (shift_polarity(t) or "am").lower()
+            out.append({"role": role, "time": t})
+        elif isinstance(item, dict) and str(item.get("time") or "").strip():
+            t = normalize_shift_text(item["time"])
+            slot = {
+                "role": str(item.get("role") or (shift_polarity(t) or "am")).strip().lower(),
+                "time": t,
+            }
+            if item.get("ot_delta_override") is not None and str(item.get("ot_delta_override")).strip() != "":
+                try:
+                    slot["ot_delta_override"] = round(float(item["ot_delta_override"]), 2)
+                except (TypeError, ValueError):
+                    pass
+            if item.get("prefer_pt"):
+                slot["prefer_pt"] = True
+            if str(item.get("note") or "").strip():
+                slot["note"] = str(item["note"]).strip()
+            out.append(slot)
+    return out
+
+
+def normalize_shop_rule(shop_code, raw_rule, pool="retail"):
+    """Merge a partial rule dict onto default_shop_rule with safe types."""
+    base = default_shop_rule(shop_code, pool=pool)
+    if not isinstance(raw_rule, dict):
+        return base
+    for key in ("min_weekday", "min_sat", "min_sun", "min_ph"):
+        if key in raw_rule and raw_rule[key] is not None:
+            try:
+                base[key] = max(1, int(raw_rule[key]))
+            except (TypeError, ValueError):
+                pass
+    for key in ("weekday_slots", "sat_slots", "sun_slots", "ph_slots", "comp_shifts"):
+        if key in raw_rule and raw_rule[key] is not None:
+            base[key] = _normalize_slots(raw_rule[key])
+    if isinstance(raw_rule.get("ot_delta_overrides"), dict):
+        clean_ov = {}
+        for k, v in raw_rule["ot_delta_overrides"].items():
+            try:
+                clean_ov[normalize_shift_text(k)] = round(float(v), 2)
+            except (TypeError, ValueError):
+                continue
+        base["ot_delta_overrides"] = clean_ov
+    if "extra_notes" in raw_rule and raw_rule["extra_notes"] is not None:
+        base["extra_notes"] = str(raw_rule["extra_notes"]).strip()
+    return base
+
+
+def load_shop_rules(pool="retail", shop_codes=None):
+    """Load effective per-shop rules: SQLite roster_rules > company.toml [roster_rules] > default."""
+    codes = list(shop_codes) if shop_codes is not None else [c for c, _ in pool_shops(pool)]
+    toml_rules = roster_rules_config()
+    db_rules = {}
+    db = _connect()
+    try:
+        rows = db.execute(
+            "SELECT shop_code, rules_json FROM roster_rules WHERE pool = ?",
+            (str(pool),),
+        ).fetchall()
+        for r in rows:
+            try:
+                db_rules[r["shop_code"]] = json.loads(r["rules_json"] or "{}")
+            except json.JSONDecodeError:
+                continue
+    finally:
+        db.close()
+
+    out = {}
+    for code in codes:
+        if code in db_rules:
+            out[code] = normalize_shop_rule(code, db_rules[code], pool=pool)
+            out[code]["source"] = "db"
+        elif code in toml_rules:
+            out[code] = normalize_shop_rule(code, toml_rules[code], pool=pool)
+            out[code]["source"] = "config"
+        else:
+            out[code] = default_shop_rule(code, pool=pool)
+            out[code]["source"] = "default"
+    return out
+
+
+def save_shop_rule(pool, shop_code, rule_dict, *, who=""):
+    """Persist one shop's normalized scheduling rule into local SQLite roster.db."""
+    clean = normalize_shop_rule(shop_code, rule_dict, pool=pool)
+    clean.pop("source", None)
+    now = _now()
+    user = who or actor() or "user"
+    db = _connect()
+    try:
+        db.execute(
+            """
+            INSERT INTO roster_rules(pool, shop_code, rules_json, updated_at, updated_by)
+            VALUES(?, ?, ?, ?, ?)
+            ON CONFLICT(pool, shop_code) DO UPDATE SET
+                rules_json = excluded.rules_json,
+                updated_at = excluded.updated_at,
+                updated_by = excluded.updated_by
+            """,
+            (str(pool), str(shop_code), json.dumps(clean, ensure_ascii=False), now, user),
+        )
+        db.commit()
+    finally:
+        db.close()
+    snapshot_if_due()
+    return clean
+
+
+def load_ot_adjustments():
+    """Return {employee_no: {offset_hours, note, updated_at, updated_by}} from roster.db."""
+    db = _connect()
+    try:
+        rows = db.execute("SELECT * FROM ot_bank_adjustments").fetchall()
+        return {
+            r["employee_no"]: {
+                "offset_hours": round(float(r["offset_hours"] or 0.0), 2),
+                "note": str(r["note"] or ""),
+                "updated_at": str(r["updated_at"] or ""),
+                "updated_by": str(r["updated_by"] or ""),
+            }
+            for r in rows
+        }
+    finally:
+        db.close()
+
+
+def bulk_save_ot_adjustments(items, *, who=""):
+    """Upsert manual OT bank adjustments (`employee_no`, `offset_hours`, `note`)."""
+    if not items:
+        return 0
+    now = _now()
+    user = who or actor() or "user"
+    rows = []
+    for item in items:
+        emp = str(item.get("employee_no") or "").strip()
+        if not emp:
+            continue
+        try:
+            offset = round(float(item.get("offset_hours") or 0.0), 2)
+        except (TypeError, ValueError):
+            offset = 0.0
+        note = str(item.get("note") or "").strip()
+        rows.append((emp, offset, note, now, user))
+    if not rows:
+        return 0
+    db = _connect()
+    try:
+        db.executemany(
+            """
+            INSERT INTO ot_bank_adjustments(employee_no, offset_hours, note, updated_at, updated_by)
+            VALUES(?, ?, ?, ?, ?)
+            ON CONFLICT(employee_no) DO UPDATE SET
+                offset_hours = excluded.offset_hours,
+                note = excluded.note,
+                updated_at = excluded.updated_at,
+                updated_by = excluded.updated_by
+            """,
+            rows,
+        )
+        db.commit()
+    finally:
+        db.close()
+    snapshot_if_due()
+    return len(rows)

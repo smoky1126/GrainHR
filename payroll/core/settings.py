@@ -176,6 +176,18 @@ def ai_config():
     }
 
 
+def roster_rules_config():
+    """Optional per-shop scheduling base rules from company.toml [roster_rules.<shop>]."""
+    raw = load().get("roster_rules") or {}
+    out = {}
+    if not isinstance(raw, dict):
+        return out
+    for shop_code, section in raw.items():
+        if isinstance(section, dict):
+            out[str(shop_code).strip()] = dict(section)
+    return out
+
+
 def match_tokens():
     return [str(token) for token in (load().get("match") or {}).get("second_company") or [] if str(token)]
 

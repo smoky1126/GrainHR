@@ -294,8 +294,9 @@ def _match_person(raw_name, people, aliases):
         for p in people:
             if p["employee_no"] == target or p["name_zh"] == target:
                 return p
-    # Direct exact match on name_zh, roster_name, name_en, or hint
+    # Direct exact match on name_zh, roster_name, name_en, or hint (also strip trailing "(PT)")
     low = raw.lower()
+    stripped = re.sub(r"\s*[\(（]\s*pt\s*[\)）]\s*$", "", low, flags=re.I).strip()
     for p in people:
         candidates = {
             p["name_zh"].lower(),
@@ -304,7 +305,7 @@ def _match_person(raw_name, people, aliases):
             p["roster_hint"].lower(),
         }
         candidates.discard("")
-        if low in candidates:
+        if low in candidates or (stripped and stripped in candidates):
             return p
         if p["name_zh"] and p["name_zh"] in raw:
             return p
