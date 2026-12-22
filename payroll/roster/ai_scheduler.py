@@ -484,7 +484,8 @@ HARD RULES FOR ANY `recommended_tweaks`:
 - NEVER move an employee to a shop outside their `home` or recent `cross_shop_history` (staff who didn't travel to that shop in recent months stay in their own shop!).
 - NEVER schedule inactive PT staff who have `recent_work_days == 0`.
 - NEVER create an AM<->PM mid-streak flip or leave a shop below its minimum headcount.
-- Only include a tweak if it genuinely makes the schedule noticeably better (e.g. smarter cross-shop swap among eligible travelers, grouping 2 rest days together, or a cleaner OT comp). If already optimal, return `"recommended_tweaks": []`.
+- If `remaining_issues` is non-empty (e.g. a 7-day work streak warning or coverage gap), PRIORITIZE outputting `recommended_tweaks` that cleanly resolve those issues BEFORE the schedule is shown to the user!
+- Otherwise only include a tweak if it genuinely makes the schedule noticeably better (e.g. smarter cross-shop swap among eligible travelers, grouping 2 rest days together, or a cleaner OT comp). If already optimal, return `"recommended_tweaks": []`.
 
 OUTPUT STRICT JSON ONLY (concise Traditional Chinese / Hong Kong Cantonese):
 {
@@ -597,6 +598,7 @@ def review_schedule_with_ai(
         "dates": [{"date": d["date"], "label": d["label"]} for d in holiday_ctx["days"]],
         "shop_coverage": cov_compact,
         "locked_cells": [f"{emp}@{iso}:{c['shift_text']}" for (emp, iso), c in (locked_cells or {}).items()],
+        "remaining_issues": [*(validation.get("critical") or []), *(validation.get("warnings") or [])],
         "user_instructions": str(user_instructions or "").strip(),
         "schedule": staff_rows,
     }
