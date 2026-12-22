@@ -611,14 +611,17 @@ def build_staff_profiles(people, week_dates, *, staff_df=None, rules_by_shop=Non
             by_emp[emp][iso] = row
 
     prev_week_isos = [(week_start - timedelta(days=7 - i)).isoformat() for i in range(7)]
+    recent_cutoff = (week_start - timedelta(days=62)).isoformat()
+    travel_cutoff = (week_start - timedelta(days=185)).isoformat()
     profiles = []
 
     for person in people:
         emp = person["employee_no"]
         emp_hist = by_emp.get(emp, {})
 
-        # 1. Cross-shop history, stable rest weekdays, PT habits
-        shop_counts = Counter()
+        # 1. Cross-shop history (past ~6 months), recent activity (~2 months), stable rest weekdays, PT habits
+        travel_shop_counts = Counter()
+        recent_work_days = 0
         rest_wd = Counter()
         pt_wd = Counter()
         pt_shifts = Counter()
@@ -632,20 +635,28 @@ def build_staff_profiles(people, week_dates, *, staff_df=None, rules_by_shop=Non
             txt = str(row.get("shift_text") or "").strip()
             if not txt:
                 continue
+            is_recent = iso >= recent_cutoff
+            is_half_year = iso >= travel_cutoff
             if is_leave_text(txt):
                 if "休假" in txt:
                     rest_wd[d.weekday()] += 1
             else:
                 sc = str(row.get("shop_code") or "").strip()
-                if sc:
-                    shop_counts[sc] += 1
-                if person.get("is_pt"):
-                    pt_wd[d.weekday()] += 1
-                    pt_shifts[txt] += 1
-                    pt_weeks_seen.add(d.isocalendar()[:2])
+                sp = str(row.get("split_shop") or "").strip()
+                if is_half_year:
+                    if sc:
+                        travel_shop_counts[sc] += 1
+                    if sp:
+                        travel_shop_counts[sp] += 1
+                if is_recent:
+                    recent_work_days += 1
+                    if person.get("is_pt"):
+                        pt_wd[d.weekday()] += 1
+                        pt_shifts[txt] += 1
+                        pt_weeks_seen.add(d.isocalendar()[:2])
 
         home = person.get("home_shop") or ""
-        cross_shops = [s for s, _ in shop_counts.most_common(5) if s != home]
+        cross_shops = [s for s, _ in travel_shop_counts.most_common(5) if s != home]
         stable_rest = [_WEEKDAY_EN[wd] for wd, _ in rest_wd.most_common(2)]
         pt_weekdays = [_WEEKDAY_EN[wd] for wd, _ in pt_wd.most_common(5)]
         pt_top_shifts = [s for s, _ in pt_shifts.most_common(3)]
@@ -695,6 +706,7 @@ def build_staff_profiles(people, week_dates, *, staff_df=None, rules_by_shop=Non
                 "is_pt": bool(person.get("is_pt")),
                 "home_shop": home,
                 "cross_shop_history": cross_shops,
+                "recent_work_days": recent_work_days,
                 "stable_rest_weekdays": stable_rest,
                 "pt_typical_weekdays": pt_weekdays,
                 "pt_typical_shifts": pt_top_shifts,

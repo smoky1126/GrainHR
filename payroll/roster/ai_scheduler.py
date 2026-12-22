@@ -470,8 +470,10 @@ PRIORITY HIERARCHY TO JUDGE BY:
 
 HARD RULES FOR ANY `recommended_tweaks`:
 - NEVER modify any cell listed in `locked_cells`.
+- NEVER move an employee to a shop outside their `home` or recent `cross_shop_history` (staff who didn't travel to that shop in recent months stay in their own shop!).
+- NEVER schedule inactive PT staff who have `recent_work_days == 0`.
 - NEVER create an AM<->PM mid-streak flip or leave a shop below its minimum headcount.
-- Only include a tweak if it genuinely makes the schedule noticeably better (e.g. smarter cross-shop swap, grouping 2 rest days together, or a cleaner OT comp). If already optimal, return `"recommended_tweaks": []`.
+- Only include a tweak if it genuinely makes the schedule noticeably better (e.g. smarter cross-shop swap among eligible travelers, grouping 2 rest days together, or a cleaner OT comp). If already optimal, return `"recommended_tweaks": []`.
 
 OUTPUT STRICT JSON ONLY (concise Traditional Chinese / Hong Kong Cantonese):
 {
@@ -567,6 +569,8 @@ def review_schedule_with_ai(
                 "name": p["display_name"],
                 "pt": p["is_pt"],
                 "home": p["home_shop"],
+                "cross_shop_history": p.get("cross_shop_history") or [],
+                "recent_work_days": p.get("recent_work_days", 0),
                 "last_pol": p["last_week_polarity"],
                 "ot_before_after": [delta.get("ot_before", 0), delta.get("ot_after", 0)],
                 "rest_before_after": [bal.get("rest_remaining"), delta.get("rest_after")],
@@ -634,9 +638,17 @@ def _apply_safe_ai_tweaks(
             continue
         if not is_leave_text(stxt) and (sc not in shop_rules or shift_hours(stxt) <= 0):
             continue
+        p = by_emp[emp]
+        if not is_leave_text(stxt):
+            allowed_shops = {p["home_shop"], *(p.get("cross_shop_history") or [])}
+            if sc not in allowed_shops:
+                rejected_notes.append(f"{p['display_name']} {iso[5:]} → {shop_label(sc) or sc}（近兩月未曾調去該店，已保留原方案）")
+                continue
+            if p["is_pt"] and p.get("recent_work_days", 1) == 0:
+                rejected_notes.append(f"{p['display_name']}（近期無排班紀錄，已跳過）")
+                continue
 
         trial = [dict(s) for s in current if not (s["employee_no"] == emp and s["work_date"] == iso)]
-        p = by_emp[emp]
         trial.append(
             {
                 "employee_no": emp,

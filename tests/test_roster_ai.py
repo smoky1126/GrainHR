@@ -292,9 +292,10 @@ class TestRetailAIRoster(unittest.TestCase):
         people, staff_df = self._sample_people_and_staff()
         week = full_week_dates(date(2026, 12, 28))
 
-        # Pre-enter a locked 年假 for R002 on 2026-12-29
+        # Pre-enter a locked 年假 for R002 on 2026-12-29 + 1 recent shift showing ESL001 has traveled to s1 before
         bulk_upsert_shifts([
             {"employee_no": "R002", "work_date": "2026-12-29", "roster_name": "乙二", "pool": "retail", "home_shop": self.s1, "shop_code": self.s1, "shift_text": "年假"},
+            {"employee_no": "ESL001", "work_date": "2026-12-10", "roster_name": "丙三", "pool": "retail", "home_shop": self.s2, "shop_code": self.s1, "shift_text": "08:00-17:30"},
         ])
 
         rules = {self.s1: load_shop_rules("retail", shop_codes=[self.s1])[self.s1]}
@@ -378,6 +379,74 @@ class TestRetailAIRoster(unittest.TestCase):
         job = wait_for_roster_ai_job(tid, timeout=5.0)
         self.assertEqual(job["status"], "done")
         self.assertEqual(job["result"]["critical_violations"], [])
+
+    def test_strict_half_year_travel_eligibility_and_skip_inactive_pt(self):
+        from payroll.roster.solver import solve_retail_schedule
+
+        week = full_week_dates(date(2026, 12, 28))
+        rules = {
+            self.s1: {
+                "min_weekday": 1, "min_sat": 1, "min_sun": 1, "min_ph": 1,
+                "weekday_slots": [{"role": "am", "time": "08:00-17:30"}],
+                "sat_slots": [{"role": "am", "time": "08:00-17:30"}],
+                "sun_slots": [{"role": "am", "time": "08:00-17:30"}],
+                "ph_slots": [{"role": "am", "time": "08:00-17:30"}],
+                "comp_shifts": [], "ot_delta_overrides": {}, "extra_notes": "",
+            },
+            self.s2: {
+                "min_weekday": 2, "min_sat": 2, "min_sun": 2, "min_ph": 2,
+                "weekday_slots": [{"role": "am", "time": "08:00-17:30"}, {"role": "pm", "time": "11:45-21:15"}],
+                "sat_slots": [{"role": "am", "time": "08:00-17:30"}, {"role": "pm", "time": "11:45-21:15"}],
+                "sun_slots": [{"role": "am", "time": "08:00-17:30"}, {"role": "pm", "time": "11:45-21:15"}],
+                "ph_slots": [{"role": "am", "time": "08:00-17:30"}, {"role": "pm", "time": "11:45-21:15"}],
+                "comp_shifts": [], "ot_delta_overrides": {}, "extra_notes": "",
+            },
+        }
+        # R001 (s1) NEVER travels (cross_shop_history=[]); R002 (s1) DOES travel to s2; RPT999 has 0 recent_work_days (inactive/left)
+        profiles = [
+            {
+                "employee_no": "R001", "display_name": "不調店甲", "roster_name": "不調店甲",
+                "is_pt": False, "home_shop": self.s1, "cross_shop_history": [], "recent_work_days": 40,
+                "stable_rest_weekdays": ["Tue"], "last_week_polarity": "PM",
+                "prev_streak_end": {"last_work_date": "", "last_polarity": "", "consecutive_days": 0},
+                "balance": {"rest_remaining": 2.0, "ot_balance": 0.0},
+            },
+            {
+                "employee_no": "R002", "display_name": "可支援乙", "roster_name": "可支援乙",
+                "is_pt": False, "home_shop": self.s1, "cross_shop_history": [self.s2], "recent_work_days": 40,
+                "stable_rest_weekdays": ["Wed"], "last_week_polarity": "AM",
+                "prev_streak_end": {"last_work_date": "", "last_polarity": "", "consecutive_days": 0},
+                "balance": {"rest_remaining": 2.0, "ot_balance": 0.0},
+            },
+            {
+                "employee_no": "R003", "display_name": "二店丙", "roster_name": "二店丙",
+                "is_pt": False, "home_shop": self.s2, "cross_shop_history": [], "recent_work_days": 40,
+                "stable_rest_weekdays": ["Thu"], "last_week_polarity": "PM",
+                "prev_streak_end": {"last_work_date": "", "last_polarity": "", "consecutive_days": 0},
+                "balance": {"rest_remaining": 2.0, "ot_balance": 0.0},
+            },
+            {
+                "employee_no": "RPT999", "display_name": "已走兼職", "roster_name": "已走兼職 (PT)",
+                "is_pt": True, "home_shop": self.s2, "cross_shop_history": [], "recent_work_days": 0,
+                "pt_typical_weekdays": ["Mon", "Tue"], "pt_typical_shifts": ["11:45-21:15"], "pt_avg_days_per_week": 0.0,
+                "last_week_polarity": "", "prev_streak_end": {"last_work_date": "", "last_polarity": "", "consecutive_days": 0},
+                "balance": {"is_pt": True, "rest_remaining": None, "ot_balance": 0.0},
+            },
+        ]
+        res = solve_retail_schedule(
+            week_dates=week,
+            staff_profiles=profiles,
+            locked_cells={},
+            shop_rules=rules,
+            holiday_ctx=week_holiday_context(week),
+        )
+        # R001 must NEVER be moved to s2; RPT999 (0 recent shifts) must NEVER be scheduled; R002 covers s2!
+        r001_shops = {s["shop_code"] for s in res["shifts"] if s["employee_no"] == "R001"}
+        rpt999_shifts = [s for s in res["shifts"] if s["employee_no"] == "RPT999"]
+        r002_s2 = [s for s in res["shifts"] if s["employee_no"] == "R002" and s["shop_code"] == self.s2]
+        self.assertEqual(r001_shops, {self.s1})
+        self.assertEqual(rpt999_shifts, [])
+        self.assertGreater(len(r002_s2), 0)
 
     def test_roster_ui_renders_ai_button_for_hr_and_admin(self):
         from streamlit.testing.v1 import AppTest
