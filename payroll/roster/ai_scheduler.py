@@ -646,6 +646,11 @@ def review_schedule_with_ai(
                 "prev_week_off_days": p.get("prev_week_off_days", 0),
                 "prev_week_had_double_or_al": bool(p.get("prev_week_had_double_or_al", False)),
                 "is_recent_newcomer": bool(p.get("is_recent_newcomer", False)),
+                "trained_polarities": p.get("trained_polarities") or ["AM", "PM"],
+                "cross_shop_polarities": {
+                    k: (v.get("allowed_polarities") or [])
+                    for k, v in (p.get("cross_shop_patterns") or {}).items()
+                },
                 "ot_before_after": [delta.get("ot_before", 0), delta.get("ot_after", 0)],
                 "rest_before_after": [bal.get("rest_remaining"), delta.get("rest_after")],
                 "week": days_compact,
@@ -719,6 +724,18 @@ def _apply_safe_ai_tweaks(
             if sc not in allowed_shops:
                 rejected_notes.append(f"{p['display_name']} {iso[5:]} → {shop_label(sc) or sc}（近兩月未曾調去該店，已保留原方案）")
                 continue
+            tw_pol = shift_polarity(stxt, str(tw.get("split_end") or "").strip())
+            if p.get("is_recent_newcomer"):
+                trained = set(p.get("trained_polarities") or [])
+                if trained and (tw_pol == "LONG" or tw_pol not in trained):
+                    rejected_notes.append(f"{p['display_name']} {iso[5:]}（入職未滿一個月，暫未學習該更份，已保留原方案）")
+                    continue
+            if sc != p["home_shop"]:
+                pat_tw = (p.get("cross_shop_patterns") or {}).get(sc) or {}
+                allowed_p = set(pat_tw.get("allowed_polarities") or [])
+                if allowed_p and tw_pol in {"AM", "PM"} and tw_pol not in allowed_p and "LONG" not in allowed_p:
+                    rejected_notes.append(f"{p['display_name']} {iso[5:]} → {shop_label(sc) or sc}（過往未於該店負責此更份，已保留原方案）")
+                    continue
             if p["is_pt"] and p.get("recent_work_days", 1) == 0:
                 rejected_notes.append(f"{p['display_name']}（近期無排班紀錄，已跳過）")
                 continue
@@ -769,6 +786,7 @@ def run_retail_ai_schedule(
     keep_existing_work=True,
     keep_regular_rest=True,
     selected_shops=None,
+    exclude_employees=None,
     auto_fill_pt=False,
     flexible_pt=False,
     shop_rules=None,
@@ -803,14 +821,23 @@ def run_retail_ai_schedule(
         shop_rules = {k: v for k, v in shop_rules.items() if k in set(shop_codes)}
 
     selected_set = set(shop_rules.keys())
+    excluded_set = {str(e).strip() for e in (exclude_employees or []) if str(e).strip()}
+    excluded_names = [
+        p["display_name"] for p in people
+        if p.get("pool") == "retail" and p.get("employee_no") in excluded_set
+    ]
     retail_people = [
         p for p in people
-        if p.get("pool") == "retail" and (selected_shops is None or p.get("home_shop") in selected_set)
+        if p.get("pool") == "retail"
+        and p.get("employee_no") not in excluded_set
+        and (selected_shops is None or p.get("home_shop") in selected_set)
     ]
     if not retail_people:
         raise ValueError("所選分店目前沒有在職的零售部同事，無法進行排班。")
 
     selected_emps = {p["employee_no"] for p in retail_people}
+    # Include excluded employees in apply_selected_emps so applying a Plan B cleanly clears their shifts for that week
+    apply_selected_emps = sorted(selected_emps | excluded_set)
     pt_emps = {p["employee_no"] for p in retail_people if p.get("is_pt")}
     existing_week = [
         r for r in load_shifts(week_dates[0].isoformat(), week_dates[-1].isoformat(), pool="retail")
@@ -945,16 +972,24 @@ def run_retail_ai_schedule(
 
     model_label = f"Python Solver + {ai_model_used}" if ai_model_used else "Python Solver"
 
+    plan_b_prefix = (
+        f"【Plan B 預演：暫時不計 {'、'.join(excluded_names)}】"
+        if excluded_names
+        else ""
+    )
+
     return {
         "week_start": week_dates[0].isoformat(),
         "week_end": week_dates[-1].isoformat(),
         "selected_shops": list(shop_rules.keys()),
-        "selected_employees": sorted(selected_emps),
+        "selected_employees": apply_selected_emps,
+        "excluded_employees": sorted(excluded_set),
+        "excluded_names": excluded_names,
         "shifts": final_shifts,
         "locked_count": len(locked_cells),
         "model": model_label,
         "retried": bool(applied_tweaks),
-        "summary_zh": solved.get("summary_zh") or "",
+        "summary_zh": plan_b_prefix + (solved.get("summary_zh") or ""),
         "ot_adjustments_summary": solved.get("ot_adjustments_summary") or [],
         "rest_balance_summary": solved.get("rest_balance_summary") or [],
         "cross_shop_summary": solved.get("cross_shop_summary") or [],
@@ -1020,6 +1055,7 @@ def submit_roster_ai_job(
     keep_existing_work=True,
     keep_regular_rest=True,
     selected_shops=None,
+    exclude_employees=None,
     auto_fill_pt=False,
     flexible_pt=True,
     shop_rules=None,
@@ -1058,6 +1094,7 @@ def submit_roster_ai_job(
                 keep_existing_work=keep_existing_work,
                 keep_regular_rest=keep_regular_rest,
                 selected_shops=selected_shops,
+                exclude_employees=exclude_employees,
                 auto_fill_pt=auto_fill_pt,
                 flexible_pt=flexible_pt,
                 shop_rules=shop_rules,

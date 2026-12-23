@@ -650,6 +650,7 @@ def build_staff_profiles(people, week_dates, *, staff_df=None, rules_by_shop=Non
         travel_shop_counts = Counter()
         full_shifts_by_shop = defaultdict(Counter)
         split_patterns_by_shop = defaultdict(Counter)
+        hist_pol_counts = Counter()
         recent_work_days = 0
         rest_wd = Counter()
         pt_wd = Counter()
@@ -674,6 +675,9 @@ def build_staff_profiles(people, week_dates, *, staff_df=None, rules_by_shop=Non
                 sc = str(row.get("shop_code") or "").strip()
                 sp = str(row.get("split_shop") or "").strip()
                 se = str(row.get("split_end") or "").strip()
+                h_pol = shift_polarity(txt, se)
+                if h_pol in {"AM", "PM", "LONG"}:
+                    hist_pol_counts[h_pol] += 1
                 if is_travel_window:
                     if sc:
                         travel_shop_counts[sc] += 1
@@ -713,10 +717,31 @@ def build_staff_profiles(people, week_dates, *, staff_df=None, rules_by_shop=Non
         for target_sc in cross_shops:
             f_cnts = full_shifts_by_shop.get(target_sc) or Counter()
             s_cnts = split_patterns_by_shop.get(target_sc) or Counter()
+            allowed_pols = set()
+            regular_full_cnt = 0
+            short_full_cnt = 0
+            for sh_txt, cnt in f_cnts.items():
+                spol = shift_polarity(sh_txt, "")
+                if spol in {"AM", "PM", "LONG"}:
+                    allowed_pols.add(spol)
+                if shift_hours(sh_txt) > 7.0:
+                    regular_full_cnt += int(cnt)
+                else:
+                    short_full_cnt += int(cnt)
+            for (_src_sc, first_leg, s_end), _c in s_cnts.items():
+                parts_leg = normalize_shift_text(first_leg).split("-")
+                arr_start = parts_leg[1] if len(parts_leg) > 1 else ""
+                arr_pol = shift_polarity(f"{arr_start}-{s_end}", "") if (arr_start and s_end) else "PM"
+                if arr_pol in {"AM", "PM", "LONG"}:
+                    allowed_pols.add(arr_pol)
+            split_total = int(sum(s_cnts.values()))
+            partial_total = split_total + short_full_cnt
             cross_shop_patterns[target_sc] = {
                 "recent_count": int(travel_shop_counts.get(target_sc, 0)),
                 "full_count": int(sum(f_cnts.values())),
-                "split_count": int(sum(s_cnts.values())),
+                "split_count": split_total,
+                "allowed_polarities": sorted(allowed_pols),
+                "prefer_partial": bool(partial_total > 0 and partial_total >= regular_full_cnt),
                 "typical_full_shifts": [sh for sh, _ in f_cnts.most_common(3)],
                 "typical_splits": [
                     {"from_shop": src_sc, "first_leg": first_leg, "split_end": s_end, "count": int(c)}
@@ -787,6 +812,20 @@ def build_staff_profiles(people, week_dates, *, staff_df=None, rules_by_shop=Non
         bal = balances.get(emp, {})
         join_dt = staff_join_by_emp.get(emp)
         is_recent_newcomer = bool(join_dt is not None and (week_start - join_dt).days < 30)
+        am_days = int(hist_pol_counts.get("AM", 0)) + int(hist_pol_counts.get("LONG", 0))
+        pm_days = int(hist_pol_counts.get("PM", 0)) + int(hist_pol_counts.get("LONG", 0))
+        if is_recent_newcomer:
+            if am_days == 0 and pm_days > 0:
+                trained_polarities = ["PM"]
+            elif pm_days == 0 and am_days > 0:
+                trained_polarities = ["AM"]
+            elif am_days == 0 and pm_days == 0:
+                # Brand-new retail joiners default to night shift (paired with a closer), never solo morning opening
+                trained_polarities = ["PM"]
+            else:
+                trained_polarities = ["AM", "PM"]
+        else:
+            trained_polarities = ["AM", "PM"]
         profiles.append(
             {
                 "employee_no": emp,
@@ -795,6 +834,7 @@ def build_staff_profiles(people, week_dates, *, staff_df=None, rules_by_shop=Non
                 "is_pt": bool(person.get("is_pt")),
                 "join_date": join_dt.isoformat() if join_dt else "",
                 "is_recent_newcomer": is_recent_newcomer,
+                "trained_polarities": trained_polarities,
                 "leave_date": str(person.get("leave_date") or "").strip(),
                 "home_shop": home,
                 "cross_shop_history": cross_shops,

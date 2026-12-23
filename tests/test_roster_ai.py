@@ -557,6 +557,121 @@ class TestRetailAIRoster(unittest.TestCase):
         self.assertEqual(n01_rests, 1)
         self.assertEqual(s2_rests, 4)
 
+    def test_newcomer_pm_only_and_travel_polarity_and_plan_b(self):
+        from payroll.roster.solver import solve_retail_schedule
+        from payroll.roster.store import is_leave_text, shift_polarity
+
+        week = full_week_dates(date(2026, 12, 28))
+        slots_3 = [
+            {"role": "am", "time": "08:15-17:45"},
+            {"role": "pm", "time": "11:45-21:15"},
+            {"role": "pm", "time": "11:45-21:15"},
+        ]
+        rules = {
+            self.s1: {
+                "min_weekday": 3, "min_sat": 3, "min_sun": 3, "min_ph": 3,
+                "weekday_slots": slots_3, "sat_slots": slots_3, "sun_slots": slots_3, "ph_slots": slots_3,
+                "comp_shifts": [], "ot_delta_overrides": {}, "extra_notes": "",
+            },
+            self.s2: {
+                "min_weekday": 3, "min_sat": 3, "min_sun": 3, "min_ph": 3,
+                "weekday_slots": slots_3, "sat_slots": slots_3, "sun_slots": slots_3, "ph_slots": slots_3,
+                "comp_shifts": [], "ot_delta_overrides": {}, "extra_notes": "",
+            },
+        }
+        # TR1 (s1) only ever did partial PM visits to s2 (NEVER AM at s2!);
+        # NEW1 (s1) is a <1mo newcomer trained ONLY on PM (worked PM last week -> must NOT rotate to AM!).
+        profiles = [
+            {
+                "employee_no": "TR1", "display_name": "半日支援甲", "roster_name": "半日支援甲",
+                "is_pt": False, "home_shop": self.s1, "cross_shop_history": [self.s2],
+                "cross_shop_patterns": {
+                    self.s2: {"recent_count": 3, "full_count": 1, "split_count": 2, "allowed_polarities": ["PM"], "prefer_partial": True, "typical_splits": []},
+                },
+                "recent_work_days": 40, "stable_rest_weekdays": ["Mon"], "last_week_polarity": "PM",
+                "prev_streak_end": {"last_work_date": "", "last_polarity": "", "consecutive_days": 0},
+                "balance": {"rest_remaining": 4.0, "ot_balance": 0.0, "scheme": "mpf"},
+            },
+            {
+                "employee_no": "VET1", "display_name": "舊人乙", "roster_name": "舊人乙",
+                "is_pt": False, "home_shop": self.s1, "cross_shop_history": [],
+                "recent_work_days": 40, "stable_rest_weekdays": ["Tue"], "last_week_polarity": "AM",
+                "prev_streak_end": {"last_work_date": "", "last_polarity": "", "consecutive_days": 0},
+                "balance": {"rest_remaining": 4.0, "ot_balance": 0.0, "scheme": "mpf"},
+            },
+            {
+                "employee_no": "VET2", "display_name": "舊人丙", "roster_name": "舊人丙",
+                "is_pt": False, "home_shop": self.s1, "cross_shop_history": [],
+                "recent_work_days": 40, "stable_rest_weekdays": ["Wed"], "last_week_polarity": "AM",
+                "prev_streak_end": {"last_work_date": "", "last_polarity": "", "consecutive_days": 0},
+                "balance": {"rest_remaining": 4.0, "ot_balance": 0.0, "scheme": "mpf"},
+            },
+            {
+                "employee_no": "NEW1", "display_name": "夜更新人丁", "roster_name": "夜更新人丁",
+                "is_pt": False, "home_shop": self.s1, "cross_shop_history": [],
+                "is_recent_newcomer": True, "trained_polarities": ["PM"],
+                "recent_work_days": 8, "stable_rest_weekdays": ["Thu"], "last_week_polarity": "PM",
+                "prev_streak_end": {"last_work_date": "", "last_polarity": "", "consecutive_days": 0},
+                "balance": {"rest_remaining": 2.0, "ot_balance": 0.0, "scheme": "mpf"},
+            },
+            {
+                "employee_no": "S2V1", "display_name": "二店甲", "roster_name": "二店甲",
+                "is_pt": False, "home_shop": self.s2, "cross_shop_history": [],
+                "recent_work_days": 40, "stable_rest_weekdays": ["Mon"], "last_week_polarity": "PM",
+                "prev_streak_end": {"last_work_date": "", "last_polarity": "", "consecutive_days": 0},
+                "balance": {"rest_remaining": 5.0, "ot_balance": 0.0, "scheme": "mpf"},
+            },
+            {
+                "employee_no": "S2V2", "display_name": "二店乙", "roster_name": "二店乙",
+                "is_pt": False, "home_shop": self.s2, "cross_shop_history": [],
+                "recent_work_days": 40, "stable_rest_weekdays": ["Tue"], "last_week_polarity": "AM",
+                "prev_streak_end": {"last_work_date": "", "last_polarity": "", "consecutive_days": 0},
+                "balance": {"rest_remaining": 5.0, "ot_balance": 0.0, "scheme": "mpf"},
+            },
+            {
+                "employee_no": "S2V3", "display_name": "二店丙", "roster_name": "二店丙",
+                "is_pt": False, "home_shop": self.s2, "cross_shop_history": [],
+                "recent_work_days": 40, "stable_rest_weekdays": ["Wed"], "last_week_polarity": "AM",
+                "prev_streak_end": {"last_work_date": "", "last_polarity": "", "consecutive_days": 0},
+                "balance": {"rest_remaining": 5.0, "ot_balance": 0.0, "scheme": "mpf"},
+            },
+        ]
+        res = solve_retail_schedule(
+            week_dates=week,
+            staff_profiles=profiles,
+            locked_cells={},
+            shop_rules=rules,
+            holiday_ctx=week_holiday_context(week),
+        )
+        # NEW1 must ONLY ever work PM shifts (never solo AM!)
+        new1_pols = {
+            shift_polarity(s["shift_text"], s.get("split_end") or "")
+            for s in res["shifts"]
+            if s["employee_no"] == "NEW1" and not is_leave_text(s["shift_text"])
+        }
+        self.assertEqual(new1_pols, {"PM"}, f"PM-only newcomer must never get AM shifts, got {new1_pols}")
+        # TR1 must NEVER get an AM shift at s2!
+        tr1_s2_am = [
+            s for s in res["shifts"]
+            if s["employee_no"] == "TR1" and s["shop_code"] == self.s2
+            and not is_leave_text(s["shift_text"]) and shift_polarity(s["shift_text"]) == "AM"
+        ]
+        self.assertEqual(tr1_s2_am, [], f"PM-only visitor must never open AM at s2, got {tr1_s2_am}")
+
+        # Plan B: excluding R002 removes them cleanly without touching staff_df
+        people, staff_df = self._sample_people_and_staff()
+        plan_b = run_retail_ai_schedule(
+            week,
+            people[:3],
+            staff_df=staff_df,
+            exclude_employees=["R002"],
+            shop_rules={self.s1: rules[self.s1], self.s2: rules[self.s2]},
+            enable_ai_review=False,
+        )
+        self.assertEqual(plan_b["excluded_employees"], ["R002"])
+        self.assertIn("Plan B", plan_b["summary_zh"])
+        self.assertFalse(any(s["employee_no"] == "R002" for s in plan_b["shifts"]))
+
     def test_roster_ui_renders_ai_button_for_hr_and_admin(self):
         from streamlit.testing.v1 import AppTest
 

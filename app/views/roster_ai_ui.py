@@ -344,53 +344,58 @@ def render_retail_ai_panel(week_dates, pool_people, pool_shop_list, staff_df, pa
                 st.caption("✅ 所有硬性規則（零撞更、保留鎖定假期、早夜更連續不亂轉、每店開關舖人手）全部通過！")
 
             sel_shops = res.get("selected_shops")
+            excl_set = set(res.get("excluded_employees") or [])
+            excl_names = res.get("excluded_names") or []
             preview_shops = (
                 [(c, lbl) for c, lbl in pool_shop_list if c in set(sel_shops)]
                 if sel_shops
                 else pool_shop_list
             )
-            preview_people = (
-                [p for p in pool_people if p["home_shop"] in set(sel_shops)]
-                if sel_shops
-                else pool_people
-            )
-            st.markdown(f"**📋 預覽已選 {len(preview_shops)} 店新更表**")
+            preview_people = [
+                p for p in pool_people
+                if p["employee_no"] not in excl_set and (not sel_shops or p["home_shop"] in set(sel_shops))
+            ]
+            plan_tag = f" · Plan B（不計 {'、'.join(excl_names)}）" if excl_names else ""
+            fname_plan = "_PlanB" if excl_names else ""
+            st.markdown(f"**📋 預覽已選 {len(preview_shops)} 店新更表{plan_tag}**")
             _render_preview_table(res, week_dates, preview_people, preview_shops)
 
             # One-click Manager/Mom Review Exports (BEFORE applying!)
             pv_codes = [c for c, _ in preview_shops]
             pv_notes = list(res.get("cross_shop_summary") or [])[:6]
+            if excl_names:
+                pv_notes.insert(0, f"Plan B 備案：假設 {'、'.join(excl_names)} 本週未返工（不影響員工檔案）")
             if res.get("pt_usage_summary"):
                 pv_notes.insert(0, res["pt_usage_summary"])
             span_tag = f"{week_dates[0].month}月{week_dates[0].day}日-{week_dates[-1].month}月{week_dates[-1].day}日"
             e1, e2 = st.columns(2)
             e1.download_button(
-                f"🖼️ 下載全 {len(pv_codes)} 店審閱總圖 (JPEG · 俾媽媽 WhatsApp 睇)",
+                f"🖼️ 下載全 {len(pv_codes)} 店審閱總圖{(' (Plan B JPEG)' if excl_names else ' (JPEG · 俾媽媽 WhatsApp 睇)')}",
                 data=lambda: render_all_shops_overview_jpeg(
-                    pool_people,
+                    preview_people,
                     week_dates,
                     res.get("shifts") or [],
                     pv_codes,
-                    title_override=f"零售全 {len(pv_codes)} 店 · AI 更表草稿（待審閱）",
+                    title_override=f"零售全 {len(pv_codes)} 店 · {'Plan B 備案更表（不計 ' + '、'.join(excl_names) + '）' if excl_names else 'AI 更表草稿（待審閱）'}",
                     summary_notes=pv_notes,
                 ),
-                file_name=f"零售全{len(pv_codes)}店_審閱總圖_{span_tag}.jpg",
+                file_name=f"零售全{len(pv_codes)}店{fname_plan}_審閱總圖_{span_tag}.jpg",
                 mime="image/jpeg",
                 width="stretch",
                 on_click="ignore",
                 key=f"ai-dl-jpg-{task_id}",
             )
             e2.download_button(
-                f"📄 下載全 {len(pv_codes)} 店一頁總表 (PDF · 單頁審閱／列印)",
+                f"📄 下載全 {len(pv_codes)} 店一頁總表{(' (Plan B PDF)' if excl_names else ' (PDF · 單頁審閱／列印)')}",
                 data=lambda: render_all_shops_overview_pdf(
-                    pool_people,
+                    preview_people,
                     week_dates,
                     res.get("shifts") or [],
                     pv_codes,
-                    title_override=f"零售全 {len(pv_codes)} 店 · AI 更表草稿（待審閱）",
+                    title_override=f"零售全 {len(pv_codes)} 店 · {'Plan B 備案更表（不計 ' + '、'.join(excl_names) + '）' if excl_names else 'AI 更表草稿（待審閱）'}",
                     summary_notes=pv_notes,
                 ),
-                file_name=f"零售全{len(pv_codes)}店_一頁總表_{span_tag}.pdf",
+                file_name=f"零售全{len(pv_codes)}店{fname_plan}_一頁總表_{span_tag}.pdf",
                 mime="application/pdf",
                 width="stretch",
                 on_click="ignore",
@@ -421,6 +426,20 @@ def render_retail_ai_panel(week_dates, pool_people, pool_shop_list, staff_df, pa
             selection_mode="multi",
             key=f"ai-shops-{week_start.isoformat()}",
         ) or []
+
+        by_emp_all = {p["employee_no"]: p for p in pool_people}
+        ft_in_picked = [
+            p for p in pool_people
+            if not p.get("is_pt") and p["home_shop"] in set(picked_shops)
+        ]
+        exclude_emps = st.multiselect(
+            "🔀 暫時排除個別同事（試排 Plan B／未確定是否繼續返工，不會改動員工資料）",
+            options=[p["employee_no"] for p in ft_in_picked],
+            default=[],
+            format_func=lambda e: f"{by_emp_all[e]['display_name']}（{short_shop_name(by_emp_all[e]['home_shop'])}）",
+            key=f"ai-exclude-{week_start.isoformat()}",
+            help="例如未確定新同事下星期會否繼續返工，可在此先剔除佢嚟試排 Plan B 並匯出 Plan B PDF；留空即正常排 Plan A。",
+        )
 
         st.caption("💡 主表格手動填入的兼職更與特別假期，以及下方特別要求都會自動記住，重新生成唔使重打。")
         notes_key = f"ai-notes-{week_start.isoformat()}"
@@ -533,6 +552,7 @@ def render_retail_ai_panel(week_dates, pool_people, pool_shop_list, staff_df, pa
                 keep_existing_work=(mode == "fill_blanks"),
                 keep_regular_rest=(mode != "fresh_all"),
                 selected_shops=list(picked_shops),
+                exclude_employees=list(exclude_emps),
                 auto_fill_pt=False,
                 flexible_pt=flexible_pt,
             )

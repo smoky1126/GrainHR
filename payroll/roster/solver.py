@@ -158,6 +158,34 @@ def _can_work_polarity(emp, day_idx, wanted_pol, ordered_isos, assign, prev_stre
     return True
 
 
+def _newcomer_polarity_allowed(profile, slot_pol):
+    """Recent newcomers (< 1 month) stay on shifts they have been trained on (e.g. PM-only until paired AM training)."""
+    if not profile or not profile.get("is_recent_newcomer"):
+        return True
+    trained = set(profile.get("trained_polarities") or [])
+    if not trained:
+        return True
+    if slot_pol == "LONG":
+        return "AM" in trained and "PM" in trained
+    return slot_pol in trained
+
+
+def _travel_polarity_allowed(profile, target_sc, slot_pol):
+    """When visiting another shop, only assign polarities (AM/PM) the staff has actually worked there historically
+    (e.g. PM-only visitors are never sent to open a solo morning shift at an unfamiliar store)."""
+    if not profile or not target_sc or target_sc == profile.get("home_shop"):
+        return True
+    pat = (profile.get("cross_shop_patterns") or {}).get(target_sc) or {}
+    allowed = set(pat.get("allowed_polarities") or [])
+    if not allowed:
+        return True
+    if slot_pol == "AM":
+        return "AM" in allowed or "LONG" in allowed
+    if slot_pol == "PM":
+        return "PM" in allowed or "LONG" in allowed
+    return True
+
+
 def _pick_weekly_polarities(ft_profiles, shop_rules):
     """Choose target weekly AM/PM polarity per FT staff balancing weekly rotation and shop AM/PM mix."""
     by_shop = defaultdict(list)
@@ -176,9 +204,20 @@ def _pick_weekly_polarities(ft_profiles, shop_rules):
         desired_am = max(1, int((len(members) * want_am) // total_slots)) if len(members) >= 2 else 1
         desired_am = min(desired_am, want_am, max(1, len(members) - 1)) if len(members) >= 2 else 1
 
-        # Score each member: higher = stronger preference to be AM this week (worked PM last week!)
-        scored = []
+        # Newcomers restricted to a single trained polarity (e.g. PM-only) stay locked to that polarity!
+        am_eligible = []
+        locked_am_cnt = 0
         for p in members:
+            emp = p["employee_no"]
+            can_am = _newcomer_polarity_allowed(p, "AM")
+            can_pm = _newcomer_polarity_allowed(p, "PM")
+            if can_pm and not can_am:
+                target_pol[emp] = "PM"
+                continue
+            if can_am and not can_pm:
+                target_pol[emp] = "AM"
+                locked_am_cnt += 1
+                continue
             last = p.get("last_week_polarity") or ""
             prev_pol = (p.get("prev_streak_end") or {}).get("last_polarity") or ""
             # Rotate: PM last week -> +2 for AM; AM last week -> -2 for AM (prefers PM)
@@ -187,11 +226,12 @@ def _pick_weekly_polarities(ft_profiles, shop_rules):
                 score += 0.3
             elif prev_pol == "PM":
                 score -= 0.3
-            scored.append((score, p["employee_no"]))
-        scored.sort(key=lambda x: (-x[0], x[1]))
+            am_eligible.append((score, emp))
+        am_eligible.sort(key=lambda x: (-x[0], x[1]))
 
-        for idx, (_sc, emp) in enumerate(scored):
-            target_pol[emp] = "AM" if idx < desired_am else "PM"
+        rem_am = max(0, desired_am - locked_am_cnt)
+        for idx, (_sc, emp) in enumerate(am_eligible):
+            target_pol[emp] = "AM" if idx < rem_am else "PM"
 
     return target_pol
 
@@ -698,6 +738,10 @@ def solve_retail_schedule(
                     continue
                 if allow_cross and require_travel_history and sc not in (p.get("cross_shop_history") or []):
                     continue
+                if not _newcomer_polarity_allowed(p, slot_pol):
+                    continue
+                if allow_cross and require_travel_history and not _travel_polarity_allowed(p, sc, slot_pol):
+                    continue
                 # Never borrow a staff member out of a home shop that is itself below min_target today!
                 if allow_cross:
                     h_sc = p["home_shop"]
@@ -870,6 +914,8 @@ def solve_retail_schedule(
                 for p in ft_profiles:
                     emp = p["employee_no"]
                     if p["home_shop"] == sc or sc not in (p.get("cross_shop_history") or []):
+                        continue
+                    if not _newcomer_polarity_allowed(p, spol) or not _travel_polarity_allowed(p, sc, spol):
                         continue
                     cur_e = assign.get((emp, iso))
                     if not cur_e or (emp, iso) in hard_locked or is_leave_text(cur_e["shift_text"]):
@@ -1158,6 +1204,8 @@ def solve_retail_schedule(
                         tr_emp = p_tr["employee_no"]
                         if p_tr["home_shop"] == sc or sc not in (p_tr.get("cross_shop_history") or []):
                             continue
+                        if not _newcomer_polarity_allowed(p_tr, spol) or not _travel_polarity_allowed(p_tr, sc, spol):
+                            continue
                         tr_e = assign.get((tr_emp, iso))
                         if not tr_e or (tr_emp, iso) in hard_locked or is_leave_text(tr_e["shift_text"]) or tr_e.get("split_shop"):
                             continue
@@ -1350,6 +1398,8 @@ def solve_retail_schedule(
                 if not can_rest_target:
                     continue
                 t_pol = shift_polarity(t_entry["shift_text"], t_entry.get("split_end") or "")
+                if not _newcomer_polarity_allowed(p, t_pol):
+                    continue
                 if not _can_work_polarity(emp, idx, t_pol, ordered_isos, assign, p.get("prev_streak_end"), max_streak=6):
                     continue
                 swap_score = (
@@ -1401,8 +1451,17 @@ def solve_retail_schedule(
                     return None
                 t_pol = shift_polarity(t_entry["shift_text"], t_entry.get("split_end") or "")
                 tr_id = traveler_p["employee_no"]
+                pat = (traveler_p.get("cross_shop_patterns") or {}).get(target_sc) or {}
+                # If this traveler predominantly does partial/mid-shift splits at target_sc (e.g. half-day split),
+                # do NOT pull them for full-day discretionary holiday swaps at target_sc!
+                if pat.get("prefer_partial") and t_rest_cnt >= 1:
+                    return None
                 target_bridge = None
-                if not _can_work_polarity(tr_id, idx, t_pol, ordered_isos, assign, traveler_p.get("prev_streak_end"), max_streak=6):
+                if (
+                    not _newcomer_polarity_allowed(traveler_p, t_pol)
+                    or not _travel_polarity_allowed(traveler_p, target_sc, t_pol)
+                    or not _can_work_polarity(tr_id, idx, t_pol, ordered_isos, assign, traveler_p.get("prev_streak_end"), max_streak=6)
+                ):
                     # Target-shop polarity bridge: if another non-locked teammate at `target_sc` (e.g. just off rest!)
                     # can cover `t_emp`'s polarity while `traveler_p` covers that teammate's polarity, do both cleanly!
                     for (tb_emp, tb_iso), tb_entry in list(assign.items()):
@@ -1414,7 +1473,12 @@ def solve_retail_schedule(
                         if not tbp or tbp["is_pt"]:
                             continue
                         tb_pol = shift_polarity(tb_entry["shift_text"], tb_entry.get("split_end") or "")
-                        if not _can_work_polarity(tr_id, idx, tb_pol, ordered_isos, assign, traveler_p.get("prev_streak_end"), max_streak=6):
+                        if (
+                            not _newcomer_polarity_allowed(traveler_p, tb_pol)
+                            or not _travel_polarity_allowed(traveler_p, target_sc, tb_pol)
+                            or not _newcomer_polarity_allowed(tbp, t_pol)
+                            or not _can_work_polarity(tr_id, idx, tb_pol, ordered_isos, assign, traveler_p.get("prev_streak_end"), max_streak=6)
+                        ):
                             continue
                         saved_tb = assign.pop((tb_emp, iso))
                         ok_tb = _can_work_polarity(tb_emp, idx, t_pol, ordered_isos, assign, tbp.get("prev_streak_end"), max_streak=6)
@@ -1424,7 +1488,6 @@ def solve_retail_schedule(
                             break
                     if target_bridge is None:
                         return None
-                pat = (traveler_p.get("cross_shop_patterns") or {}).get(target_sc) or {}
                 freq = int(pat.get("recent_count") or 0)
                 t_targets = traveler_p.get("cross_shop_history") or []
                 score = (
@@ -1494,7 +1557,7 @@ def solve_retail_schedule(
                     # Either `emp` directly covers `tr_emp`'s shift at home, OR a home teammate `mid_emp`
                     # (e.g. just came off rest!) covers `tr_emp`'s shift while `emp` covers `mid_emp`'s shift.
                     bridge_mid = None
-                    if not _can_work_polarity(emp, idx, tr_pol, ordered_isos, assign, p.get("prev_streak_end"), max_streak=6):
+                    if not _newcomer_polarity_allowed(p, tr_pol) or not _can_work_polarity(emp, idx, tr_pol, ordered_isos, assign, p.get("prev_streak_end"), max_streak=6):
                         for (m_emp, m_iso), m_entry in list(assign.items()):
                             if m_iso != iso or m_emp == tr_emp or m_entry["shop_code"] != home or m_entry.get("split_shop"):
                                 continue
@@ -1504,7 +1567,11 @@ def solve_retail_schedule(
                             if not mp or mp["is_pt"]:
                                 continue
                             m_pol = shift_polarity(m_entry["shift_text"], m_entry.get("split_end") or "")
-                            if not _can_work_polarity(emp, idx, m_pol, ordered_isos, assign, p.get("prev_streak_end"), max_streak=6):
+                            if (
+                                not _newcomer_polarity_allowed(p, m_pol)
+                                or not _newcomer_polarity_allowed(mp, tr_pol)
+                                or not _can_work_polarity(emp, idx, m_pol, ordered_isos, assign, p.get("prev_streak_end"), max_streak=6)
+                            ):
                                 continue
                             saved_m = assign.pop((m_emp, iso))
                             ok_m = _can_work_polarity(m_emp, idx, tr_pol, ordered_isos, assign, mp.get("prev_streak_end"), max_streak=6)
@@ -1553,6 +1620,9 @@ def solve_retail_schedule(
                 home_excess = home_cur_today - home_min_today
 
                 def _pick_reinforce_slot(traveler_p, target_sc):
+                    pat_r = (traveler_p.get("cross_shop_patterns") or {}).get(target_sc) or {}
+                    if pat_r.get("prefer_partial"):
+                        return ""
                     t_rule = shop_rules.get(target_sc) or {}
                     t_slots = _slots_for_day(t_rule, dtype)
                     t_max_am = max(1, sum(1 for sl in t_slots if _slot_polarity(sl) == "AM"))
@@ -1566,6 +1636,8 @@ def solve_retail_schedule(
                     w_pol = target_pol.get(tr_id, "PM")
                     for sl in sorted(cand_sl, key=lambda s: 0 if _slot_polarity(s) == w_pol else 1):
                         spol = _slot_polarity(sl)
+                        if not _newcomer_polarity_allowed(traveler_p, spol) or not _travel_polarity_allowed(traveler_p, target_sc, spol):
+                            continue
                         ft_t = _ft_time_for_slot(t_rule, dtype, sl)
                         if _can_work_polarity(tr_id, idx, spol, ordered_isos, assign, traveler_p.get("prev_streak_end"), max_streak=6):
                             return ft_t
@@ -1657,6 +1729,8 @@ def solve_retail_schedule(
             picked_time = ""
             for sl in ordered_home:
                 spol = _slot_polarity(sl)
+                if not _newcomer_polarity_allowed(p, spol):
+                    continue
                 ft_t = _ft_time_for_slot(shop_rules.get(home, {}), dtype, sl)
                 if _can_work_polarity(emp, idx, spol, ordered_isos, assign, p.get("prev_streak_end"), max_streak=6):
                     picked_time = ft_t
@@ -1719,7 +1793,9 @@ def solve_retail_schedule(
                                 continue
                             dp = by_emp[d_emp]
                             c_hist = dp.get("cross_shop_history") or []
-                            if tier == 0 and sc not in c_hist:
+                            if tier == 0 and (sc not in c_hist or not _travel_polarity_allowed(dp, sc, mpol)):
+                                continue
+                            if not _newcomer_polarity_allowed(dp, mpol):
                                 continue
                             if tier == 1 and not c_hist:
                                 continue
@@ -1749,6 +1825,8 @@ def solve_retail_schedule(
                             break
                         tr_emp = p_tr["employee_no"]
                         if p_tr["home_shop"] == sc or sc not in (p_tr.get("cross_shop_history") or []):
+                            continue
+                        if not _newcomer_polarity_allowed(p_tr, mpol) or not _travel_polarity_allowed(p_tr, sc, mpol):
                             continue
                         tr_e = assign.get((tr_emp, iso))
                         if not tr_e or (tr_emp, iso) in hard_locked or is_leave_text(tr_e["shift_text"]) or tr_e.get("split_shop"):
@@ -1933,6 +2011,14 @@ def solve_retail_schedule(
                         # Tentatively swap BOTH d1 and d2 between emp_a and emp_b (preserves exact rest counts & shop coverage!)
                         saved_a1, saved_b1 = dict(ea1), dict(eb1)
                         saved_a2, saved_b2 = dict(ea2), dict(eb2)
+                        # Never swap an untrained shift polarity onto a recent newcomer in Step 6b!
+                        if (
+                            (not is_leave_text(saved_b1["shift_text"]) and not _newcomer_polarity_allowed(by_emp[emp_a], shift_polarity(saved_b1["shift_text"])))
+                            or (not is_leave_text(saved_a1["shift_text"]) and not _newcomer_polarity_allowed(by_emp[emp_b], shift_polarity(saved_a1["shift_text"])))
+                            or (not is_leave_text(saved_b2["shift_text"]) and not _newcomer_polarity_allowed(by_emp[emp_a], shift_polarity(saved_b2["shift_text"])))
+                            or (not is_leave_text(saved_a2["shift_text"]) and not _newcomer_polarity_allowed(by_emp[emp_b], shift_polarity(saved_a2["shift_text"])))
+                        ):
+                            continue
                         _put(emp_a, iso1, saved_b1["shop_code"], saved_b1["shift_text"], split_shop=saved_b1["split_shop"], split_end=saved_b1["split_end"])
                         _put(emp_b, iso1, saved_a1["shop_code"], saved_a1["shift_text"], split_shop=saved_a1["split_shop"], split_end=saved_a1["split_end"])
                         _put(emp_a, iso2, saved_b2["shop_code"], saved_b2["shift_text"], split_shop=saved_b2["split_shop"], split_end=saved_b2["split_end"])
@@ -2004,6 +2090,8 @@ def solve_retail_schedule(
                             if abs(da - db) < 0.5:
                                 continue
                             emp_a, emp_b = ea["employee_no"], eb["employee_no"]
+                            if not _newcomer_polarity_allowed(by_emp[emp_a], shift_polarity(tb)) or not _newcomer_polarity_allowed(by_emp[emp_b], shift_polarity(ta)):
+                                continue
                             # Objective: minimize squared OT imbalance (smooths out big outliers like +8h vs 0h)
                             before_obj = (ot_now[emp_a] ** 2) + (ot_now[emp_b] ** 2)
                             new_a = round(ot_now[emp_a] - da + db, 2)
