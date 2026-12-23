@@ -555,6 +555,37 @@ def summarize_month_by_employee(shifts):
 
 def default_shop_rule(shop_code="", pool="retail"):
     """Generic default scheduling rule for any shop (no company-specific text)."""
+    if str(pool or "").strip().lower() == "production":
+        return {
+            "shop_code": str(shop_code or "").strip(),
+            "min_weekday": 2,
+            "min_sat": 2,
+            "min_sun": 2,
+            "min_ph": 2,
+            "target_weekday": 2,
+            "target_sat": 2,
+            "target_sun": 2,
+            "target_ph": 2,
+            "weekday_slots": [
+                {"role": "am", "time": "07:00-16:30"},
+                {"role": "am", "time": "07:00-16:30"},
+            ],
+            "sat_slots": [
+                {"role": "am", "time": "07:00-16:30"},
+                {"role": "am", "time": "07:00-16:30"},
+            ],
+            "sun_slots": [
+                {"role": "am", "time": "07:00-16:30"},
+                {"role": "am", "time": "07:00-16:30"},
+            ],
+            "ph_slots": [
+                {"role": "am", "time": "07:00-16:30"},
+                {"role": "am", "time": "07:00-16:30"},
+            ],
+            "comp_shifts": [],
+            "ot_delta_overrides": {},
+            "extra_notes": "",
+        }
     return {
         "shop_code": str(shop_code or "").strip(),
         "min_weekday": 2,
@@ -620,6 +651,19 @@ def normalize_shop_rule(shop_code, raw_rule, pool="retail"):
                 base[key] = max(1, int(raw_rule[key]))
             except (TypeError, ValueError):
                 pass
+    for t_key, m_key in (
+        ("target_weekday", "min_weekday"),
+        ("target_sat", "min_sat"),
+        ("target_sun", "min_sun"),
+        ("target_ph", "min_ph"),
+    ):
+        if t_key in raw_rule and raw_rule[t_key] is not None:
+            try:
+                base[t_key] = max(base[m_key], int(raw_rule[t_key]))
+            except (TypeError, ValueError):
+                pass
+        elif str(pool or "").strip().lower() == "production":
+            base[t_key] = max(base[m_key], int(base.get(t_key) or base[m_key]))
     for key in ("weekday_slots", "sat_slots", "sun_slots", "ph_slots", "comp_shifts"):
         if key in raw_rule and raw_rule[key] is not None:
             base[key] = _normalize_slots(raw_rule[key])

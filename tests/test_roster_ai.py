@@ -752,6 +752,173 @@ class TestRetailAIRoster(unittest.TestCase):
             # Panel must stay open and show live running status (never vanish!)
             self.assertTrue(any("取消等待" in b.label for b in at.button), f"Buttons after start: {[b.label for b in at.button]}")
 
+    def test_production_solver_4_shop_floors_wc_early_and_seniority(self):
+        from datetime import timedelta
+        from payroll.roster.ai_scheduler import validate_production_schedule
+        from payroll.roster.history import week_holiday_context
+        from payroll.roster.solver_production import solve_production_schedule
+
+        week = [date(2026, 12, 28) + timedelta(days=i) for i in range(7)]
+        rules = {
+            "P1_Bread": {
+                "shop_code": "P1_Bread",
+                "min_weekday": 3, "min_sat": 3, "min_sun": 3, "min_ph": 3,
+                "target_weekday": 3, "target_sat": 3, "target_sun": 3, "target_ph": 3,
+                "weekday_slots": [
+                    {"role": "early", "time": "06:00-15:30"},
+                    {"role": "early", "time": "06:00-15:30"},
+                    {"role": "am", "time": "07:00-16:30"},
+                ],
+                "sat_slots": [{"role": "am", "time": "07:00-16:30"}] * 3,
+                "sun_slots": [{"role": "am", "time": "07:00-16:30"}] * 3,
+                "ph_slots": [{"role": "am", "time": "07:00-16:30"}] * 3,
+                "comp_shifts": [{"role": "am", "time": "07:00-11:30"}],
+                "ot_delta_overrides": {},
+            },
+            "P2_Bread": {
+                "shop_code": "P2_Bread",
+                "min_weekday": 2, "min_sat": 2, "min_sun": 2, "min_ph": 2,
+                "target_weekday": 3, "target_sat": 3, "target_sun": 2, "target_ph": 2,
+                "weekday_slots": [{"role": "am", "time": "07:00-16:30"}] * 3,
+                "sat_slots": [{"role": "am", "time": "07:00-16:30"}] * 3,
+                "sun_slots": [{"role": "am", "time": "07:00-16:30"}] * 2,
+                "ph_slots": [{"role": "am", "time": "07:00-16:30"}] * 2,
+                "comp_shifts": [],
+                "ot_delta_overrides": {},
+            },
+            "P3_Bread": {
+                "shop_code": "P3_Bread",
+                "min_weekday": 2, "min_sat": 2, "min_sun": 2, "min_ph": 2,
+                "target_weekday": 3, "target_sat": 3, "target_sun": 3, "target_ph": 2,
+                "weekday_slots": [{"role": "am", "time": "07:00-16:30"}] * 3,
+                "sat_slots": [{"role": "am", "time": "07:00-16:30"}] * 3,
+                "sun_slots": [{"role": "am", "time": "07:00-16:30"}] * 3,
+                "ph_slots": [{"role": "am", "time": "07:00-16:30"}] * 2,
+                "comp_shifts": [],
+                "ot_delta_overrides": {},
+            },
+            "P4_Bread": {
+                "shop_code": "P4_Bread",
+                "min_weekday": 2, "min_sat": 2, "min_sun": 2, "min_ph": 2,
+                "target_weekday": 3, "target_sat": 2, "target_sun": 2, "target_ph": 2,
+                "weekday_slots": [{"role": "am", "time": "07:00-16:30"}] * 3,
+                "sat_slots": [{"role": "am", "time": "07:00-16:30"}] * 2,
+                "sun_slots": [{"role": "am", "time": "07:00-16:30"}] * 2,
+                "ph_slots": [{"role": "am", "time": "07:00-16:30"}] * 2,
+                "comp_shifts": [],
+                "ot_delta_overrides": {},
+            },
+        }
+
+        def _mk(emp, name, home, *, senior=True, early=False, xshops=None, scheme="mpf", rem=4.0, inactive=""):
+            return {
+                "employee_no": emp, "display_name": name, "roster_name": name, "is_pt": False,
+                "home_shop": home, "cross_shop_history": list(xshops or []), "cross_shop_patterns": {},
+                "stable_rest_weekdays": [], "is_senior_baker": senior, "early_0600_capable": early,
+                "inactive_reason": inactive, "is_recent_newcomer": False, "leave_date": "",
+                "prev_week_fairness_tier": 0, "prev_streak_end": {"consecutive_days": 2, "last_polarity": "AM"},
+                "balance": {"scheme": scheme, "rest_remaining": rem, "ot_balance": 0.0},
+            }
+
+        profiles = [
+            # P1 (anchor 3/day, 3 early-capable)
+            _mk("BP01", "EarlyA", "P1_Bread", senior=True, early=True, scheme="rent", rem=4.0),
+            _mk("BP02", "EarlyB", "P1_Bread", senior=True, early=True, xshops=["P4_Bread"], scheme="rent", rem=5.0),
+            _mk("BP03", "EarlyC", "P1_Bread", senior=True, early=True, xshops=["P4_Bread"], scheme="mpf", rem=4.0),
+            _mk("BP04", "SkilledD", "P1_Bread", senior=True, early=False, scheme="mpf", rem=3.0),
+            # P2 (3 FT: 2 senior + 1 jr)
+            _mk("BP05", "SeniorE", "P2_Bread", senior=True, scheme="mpf", rem=4.0),
+            _mk("BP06", "MasterF", "P2_Bread", senior=True, scheme="rent", rem=2.0),
+            _mk("BP07", "JuniorG", "P2_Bread", senior=False, scheme="mpf", rem=1.0),
+            # P3 (2 Jr FT -> needs floaters when either rests!)
+            _mk("BP08", "JuniorH", "P3_Bread", senior=False, scheme="mpf", rem=6.0),
+            _mk("BP09", "JuniorI", "P3_Bread", senior=False, scheme="mpf", rem=5.0),
+            # P4 (1 anchor + 2 floaters)
+            _mk("BP10", "SkilledJ", "P4_Bread", senior=True, scheme="mpf", rem=3.0),
+            _mk("BP11", "FloatK", "P4_Bread", senior=True, xshops=["P2_Bread", "P3_Bread", "P1_Bread"], scheme="rent", rem=5.0),
+            _mk("BP12", "FloatL", "P4_Bread", senior=True, xshops=["P3_Bread", "P2_Bread"], scheme="rent", rem=4.0),
+            # Inactive expired-contract baker -> MUST be auto-skipped!
+            _mk("BP99", "ExpiredM", "P1_Bread", senior=True, early=True, scheme="rent", rem=2.0, inactive="約滿待續（合約至 2026-11-28）"),
+        ]
+        h_ctx = week_holiday_context(week, pool="production")
+        solved = solve_production_schedule(
+            week_dates=week,
+            staff_profiles=profiles,
+            locked_cells={},
+            shop_rules=rules,
+            holiday_ctx=h_ctx,
+        )
+        # Auto-excluded expired-contract baker must not appear in shifts and must appear in skipped_inactive
+        self.assertEqual([x["employee_no"] for x in solved["skipped_inactive"]], ["BP99"])
+        self.assertFalse(any(s["employee_no"] == "BP99" for s in solved["shifts"]))
+
+        active_profs = [p for p in profiles if p["employee_no"] != "BP99"]
+        val = validate_production_schedule(
+            solved["shifts"],
+            week_dates=week,
+            staff_profiles=active_profs,
+            locked_cells={},
+            shop_rules=rules,
+            holiday_ctx=h_ctx,
+        )
+        self.assertEqual(val["critical"], [], f"Unexpected critical violations: {val['critical']}")
+
+        # Verify P1 has 3/day all 7 days and 2x 06:00-15:30 on Mon-Thu (non-PH weekdays), 0x 06:00 on Fri(PH)/Sat/Sun
+        for d in week:
+            iso = d.isoformat()
+            cov_p1 = val["daily_coverage"][("P1_Bread", iso)]
+            self.assertEqual(cov_p1["count"], 3, f"P1 {iso} count != 3")
+            if d.weekday() < 4:  # Mon-Thu non-PH
+                self.assertEqual(cov_p1["early"], 2, f"P1 {iso} should have 2x 06:00-15:30")
+            else:  # Fri Jan 1 PH, Sat, Sun
+                self.assertEqual(cov_p1["early"], 0, f"P1 {iso} should have 0x 06:00 on PH/Sat/Sun")
+            for sc in ("P2_Bread", "P3_Bread", "P4_Bread"):
+                self.assertGreaterEqual(val["daily_coverage"][(sc, iso)]["count"], 2, f"{sc} {iso} dropped below 2")
+            # P2 junior must always be paired with >= 1 senior/skilled baker
+            self.assertGreaterEqual(val["daily_coverage"][("P2_Bread", iso)]["senior"], 1)
+
+    def test_production_apply_never_touches_3f_shifts(self):
+        from payroll.roster.ai_scheduler import apply_ai_schedule
+        from payroll.roster.store import bulk_upsert_shifts, load_shifts
+
+        # Seed existing 3F_Bread manual shift that must stay 100% untouched!
+        bulk_upsert_shifts([{
+            "employee_no": "SPK01",
+            "roster_name": "CentralChef",
+            "pool": "production",
+            "home_shop": "3F_Bread",
+            "work_date": "2026-12-28",
+            "shop_code": "3F_Bread",
+            "shift_text": "05:30-15:00",
+            "note": "",
+        }])
+        res = {
+            "pool": "production",
+            "week_start": "2026-12-28",
+            "week_end": "2027-01-03",
+            "selected_employees": ["BP01"],
+            "shifts": [{
+                "employee_no": "BP01",
+                "roster_name": "ShopBaker",
+                "pool": "production",
+                "home_shop": "P1_Bread",
+                "work_date": "2026-12-28",
+                "shop_code": "P1_Bread",
+                "shift_text": "06:00-15:30",
+                "split_shop": "",
+                "split_end": "",
+                "note": "",
+            }],
+        }
+        applied = apply_ai_schedule(res)
+        self.assertEqual(applied, 1)
+        rows = load_shifts("2026-12-28", "2027-01-03", pool="production")
+        by_emp = {(r["employee_no"], r["work_date"]): r for r in rows}
+        self.assertIn(("SPK01", "2026-12-28"), by_emp)
+        self.assertEqual(by_emp[("SPK01", "2026-12-28")]["shift_text"], "05:30-15:00")
+        self.assertIn(("BP01", "2026-12-28"), by_emp)
+        self.assertEqual(by_emp[("BP01", "2026-12-28")]["shift_text"], "06:00-15:30")
+
 
 if __name__ == "__main__":
     unittest.main()

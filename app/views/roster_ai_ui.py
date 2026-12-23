@@ -12,11 +12,12 @@ from payroll.roster.ai_scheduler import (
     apply_ai_schedule,
     build_locked_cells,
     clear_roster_ai_job,
+    default_ai_shops,
     extract_pt_offers,
     get_roster_ai_job,
     submit_roster_ai_job,
 )
-from payroll.roster.history import compute_retail_balances, week_holiday_context
+from payroll.roster.history import build_staff_profiles, compute_retail_balances, week_holiday_context
 from payroll.roster.image import render_all_shops_overview_jpeg, render_all_shops_overview_pdf
 from payroll.roster.store import (
     bulk_save_ot_adjustments,
@@ -99,14 +100,15 @@ def _text_to_overrides(raw_text):
     return out
 
 
-def _render_preview_table(result, week_dates, pool_people, pool_shop_list):
+def _render_preview_table(result, week_dates, pool_people, pool_shop_list, *, pool="retail"):
     shifts = result.get("shifts") or []
     deltas = result.get("staff_deltas") or {}
     daily_cov = result.get("daily_coverage") or {}
     by_key = {(s["employee_no"], s["work_date"]): s for s in shifts}
     day_cols = [f"週{_WEEKDAYS_ZH[d.weekday()]} {d.month}/{d.day}" for d in week_dates]
+    is_prod = str(pool or "").strip().lower() == "production"
 
-    # 1. Compact 5-shop daily opening/closing coverage strip so every shop's AM/PM is crystal clear at a glance
+    # 1. Compact daily coverage strip
     cov_rows = []
     for sc, _lbl in pool_shop_list:
         rec = {"分店": short_shop_name(sc)}
@@ -114,16 +116,28 @@ def _render_preview_table(result, week_dates, pool_people, pool_shop_list):
             c = daily_cov.get(f"{sc}|{d.isoformat()}") or {}
             cnt = int(c.get("count") or 0)
             target = int(c.get("min_target") or 0)
-            am = int(c.get("am") or 0)
-            pm = int(c.get("pm") or 0)
-            lng = int(c.get("long") or 0)
-            ok = cnt >= target and (am + lng) >= 1 and (pm + lng) >= 1
-            icon = "✅" if ok else "⚠️"
-            detail = f"{am}早{pm}夜" + (f"{lng}長" if lng else "")
-            rec[col] = f"{icon} {cnt}人（{detail}）"
+            if is_prod:
+                early = int(c.get("early") or 0)
+                sen = int(c.get("senior") or 0)
+                ok = cnt >= target
+                icon = "✅" if ok else "⚠️"
+                extra_bits = []
+                if early:
+                    extra_bits.append(f"{early}早06:00")
+                if sen:
+                    extra_bits.append(f"{sen}師傅")
+                rec[col] = f"{icon} {cnt}人" + (f"（{'·'.join(extra_bits)}）" if extra_bits else "")
+            else:
+                am = int(c.get("am") or 0)
+                pm = int(c.get("pm") or 0)
+                lng = int(c.get("long") or 0)
+                ok = cnt >= target and (am + lng) >= 1 and (pm + lng) >= 1
+                icon = "✅" if ok else "⚠️"
+                detail = f"{am}早{pm}夜" + (f"{lng}長" if lng else "")
+                rec[col] = f"{icon} {cnt}人（{detail}）"
         cov_rows.append(rec)
     if cov_rows:
-        st.markdown("**🏪 5 店每日開關舖人手一覽**")
+        st.markdown(f"**🏪 {len(cov_rows)} 店每日{'餅房' if is_prod else '開關舖'}人手一覽**")
         st.dataframe(
             pd.DataFrame(cov_rows),
             hide_index=True,
@@ -137,8 +151,8 @@ def _render_preview_table(result, week_dates, pool_people, pool_shop_list):
         "按分店預覽（含跨店支援同事）",
         options=["ALL", *shop_codes],
         default="ALL",
-        format_func=lambda c: "全部 5 店" if c == "ALL" else short_shop_name(c),
-        key=f"ai-prev-shop-{week_dates[0].isoformat()}",
+        format_func=lambda c: f"全部 {len(shop_codes)} 店" if c == "ALL" else short_shop_name(c),
+        key=f"ai-prev-shop-{pool}-{week_dates[0].isoformat()}",
     ) or "ALL"
     focus_sc = None if picked_shop == "ALL" else picked_shop
 
@@ -209,33 +223,53 @@ def _render_preview_table(result, week_dates, pool_people, pool_shop_list):
         )
 
 
-def render_retail_ai_panel(week_dates, pool_people, pool_shop_list, staff_df, panel_key="roster-ai-panel-open"):
-    """Inline full-width AI scheduling panel (never disappears on rerun or fragment polling)."""
+def render_roster_ai_panel(week_dates, pool_people, pool_shop_list, staff_df, *, pool="retail", panel_key="roster-ai-panel-open"):
+    """Inline full-width AI scheduling panel for Retail (5 shops) or Production (4 shop bakeries; 3F untouched)."""
+    pool_norm = str(pool or "retail").strip().lower()
+    is_prod = pool_norm == "production"
     week_start = week_dates[0]
     week_end = week_dates[-1]
-    task_key = f"roster-ai-task-{week_start.isoformat()}"
+    task_key = f"roster-ai-task-{pool_norm}-{week_start.isoformat()}" if is_prod else f"roster-ai-task-{week_start.isoformat()}"
+    note_storage_key = f"production:{week_start.isoformat()}" if is_prod else week_start.isoformat()
+
+    # For production, strictly scope AI scheduling to the 4 shop bakeries (3F central kitchen & pastry untouched!)
+    if is_prod:
+        allowed_prod = set(default_ai_shops("production"))
+        ai_shop_list = [(c, lbl) for c, lbl in pool_shop_list if c in allowed_prod] or list(pool_shop_list)
+        ai_shop_set = {c for c, _ in ai_shop_list}
+        ai_people = [p for p in pool_people if p.get("home_shop") in ai_shop_set]
+    else:
+        ai_shop_list = list(pool_shop_list)
+        ai_people = list(pool_people)
+
+    dept_short = "生產門市餅房" if is_prod else "零售"
 
     with st.container(border=True):
         hdr_l, hdr_r = st.columns([5, 1], vertical_alignment="center")
-        h_ctx = week_holiday_context(week_dates)
+        h_ctx = week_holiday_context(week_dates, pool=pool_norm)
         ph_labels = [
             f"{d['date'][5:]} {d['label']}"
             for d in h_ctx["days"]
             if d["day_type"] == "PH" or "平安夜" in d["label"] or "除夕" in d["label"]
         ]
         span_txt = f"{week_start.month}月{week_start.day}日（一）– {week_end.month}月{week_end.day}日（日）"
+        title_scope = (
+            f"生產 {len(ai_shop_list)} 間門市餅房 · {span_txt} · 3/F 維持手動"
+            if is_prod
+            else f"零售全 {len(ai_shop_list)} 店 · {span_txt}"
+        )
         hdr_l.markdown(
-            f"### ✨ AI 智能排班（零售全 5 店 · {span_txt}）"
+            f"### ✨ AI 智能排班（{title_scope}）"
             + (f"　🎉 {'、'.join(ph_labels)}" if ph_labels else "")
         )
-        if hdr_r.button("✖️ 收起", key=f"ai-close-{week_start.isoformat()}", width="stretch"):
+        if hdr_r.button("✖️ 收起", key=f"ai-close-{pool_norm}-{week_start.isoformat()}", width="stretch"):
             st.session_state[panel_key] = False
             st.rerun()
 
-        balances = compute_retail_balances(pool_people, week_dates, staff_df=staff_df)
+        balances = compute_retail_balances(ai_people, week_dates, pool=pool_norm, staff_df=staff_df)
         ot_highlights = []
         rest_highlights = []
-        for p in pool_people:
+        for p in ai_people:
             if p["is_pt"]:
                 continue
             b = balances.get(p["employee_no"]) or {}
@@ -265,7 +299,7 @@ def render_retail_ai_panel(week_dates, pool_people, pool_shop_list, staff_df, pa
                     return
                 if cur["status"] == "running":
                     elapsed = int(max(0, time.time() - cur["started_at"]))
-                    stage = cur.get("stage") or "正在呼叫 Google Vertex AI (gemini-helium) 編排全 5 店更表…"
+                    stage = cur.get("stage") or f"正在呼叫 Google Vertex AI (gemini-helium) 編排{dept_short}更表…"
                     st.status(f"🤖 {stage}（已用 {elapsed} 秒）", state="running", expanded=False)
                     if st.button("取消等待", key=f"ai-cancel-{task_id}"):
                         clear_roster_ai_job(task_id)
@@ -299,8 +333,13 @@ def render_retail_ai_panel(week_dates, pool_people, pool_shop_list, staff_df, pa
             st.success(
                 f"**{hdr_badge}**（引擎：`{res.get('model', '')}`"
                 + (" · 已自動套用 AI 微調優化" if res.get("retried") else "")
-                + f"）\n\n{res.get('summary_zh') or '已完成全 5 店下星期更表編排。'}"
+                + f"）\n\n{res.get('summary_zh') or f'已完成{dept_short}下星期更表編排。'}"
             )
+
+            skipped_inactive = res.get("skipped_inactive") or []
+            if skipped_inactive:
+                sk_lines = "、".join(f"**{x['display_name']}**（{x['reason']}）" for x in skipped_inactive)
+                st.info(f"⏸️ **已自動跳過暫停排班同事**：{sk_lines}（如需提前返工，直接於主表格填入該日班次即可）")
 
             review = res.get("ai_review")
             if isinstance(review, dict) and (review.get("verdict_zh") or review.get("score") is not None):
@@ -353,22 +392,22 @@ def render_retail_ai_panel(week_dates, pool_people, pool_shop_list, staff_df, pa
                 st.caption("✅ 所有硬性規則（零撞更、保留鎖定假期、早夜更連續不亂轉、每店開關舖人手）全部通過！")
 
             sel_shops = res.get("selected_shops")
-            excl_set = set(res.get("excluded_employees") or [])
+            excl_set = set(res.get("excluded_employees") or []) | {x["employee_no"] for x in skipped_inactive}
             excl_names = res.get("excluded_names") or []
             preview_shops = (
-                [(c, lbl) for c, lbl in pool_shop_list if c in set(sel_shops)]
+                [(c, lbl) for c, lbl in ai_shop_list if c in set(sel_shops)]
                 if sel_shops
-                else pool_shop_list
+                else ai_shop_list
             )
             preview_people = [
-                p for p in pool_people
+                p for p in ai_people
                 if p["employee_no"] not in excl_set and (not sel_shops or p["home_shop"] in set(sel_shops))
             ]
             plan_tag = f" · Plan B（不計 {'、'.join(excl_names)}）" if excl_names else ""
             fname_plan = "_PlanB" if excl_names else ""
             if not auto_applied:
                 st.markdown(f"**📋 預覽已選 {len(preview_shops)} 店新更表{plan_tag}**")
-                _render_preview_table(res, week_dates, preview_people, preview_shops)
+                _render_preview_table(res, week_dates, preview_people, preview_shops, pool=pool_norm)
             else:
                 st.caption("👇 新更表已自動更新到下方主表格，可直接點擊任何一格微調，或按以下按鈕匯出單頁 PDF／圖片。")
 
@@ -382,16 +421,16 @@ def render_retail_ai_panel(week_dates, pool_people, pool_shop_list, staff_df, pa
             span_tag = f"{week_dates[0].month}月{week_dates[0].day}日-{week_dates[-1].month}月{week_dates[-1].day}日"
             e1, e2 = st.columns(2)
             e1.download_button(
-                f"🖼️ 下載全 {len(pv_codes)} 店審閱總圖{(' (Plan B JPEG)' if excl_names else ' (JPEG · 俾媽媽 WhatsApp 睇)')}",
+                f"🖼️ 下載全 {len(pv_codes)} 店審閱總圖{(' (Plan B JPEG)' if excl_names else ' (JPEG · WhatsApp 審閱)')}",
                 data=lambda: render_all_shops_overview_jpeg(
                     preview_people,
                     week_dates,
                     res.get("shifts") or [],
                     pv_codes,
-                    title_override=f"零售全 {len(pv_codes)} 店 · {'Plan B 備案更表（不計 ' + '、'.join(excl_names) + '）' if excl_names else '每週更表總覽（審閱版）'}",
+                    title_override=f"{dept_short} {len(pv_codes)} 店 · {'Plan B 備案更表（不計 ' + '、'.join(excl_names) + '）' if excl_names else '每週更表總覽（審閱版）'}",
                     summary_notes=pv_notes,
                 ),
-                file_name=f"零售全{len(pv_codes)}店{fname_plan}_審閱總圖_{span_tag}.jpg",
+                file_name=f"{dept_short}{len(pv_codes)}店{fname_plan}_審閱總圖_{span_tag}.jpg",
                 mime="image/jpeg",
                 width="stretch",
                 on_click="ignore",
@@ -404,10 +443,10 @@ def render_retail_ai_panel(week_dates, pool_people, pool_shop_list, staff_df, pa
                     week_dates,
                     res.get("shifts") or [],
                     pv_codes,
-                    title_override=f"零售全 {len(pv_codes)} 店 · {'Plan B 備案更表（不計 ' + '、'.join(excl_names) + '）' if excl_names else '每週更表總覽（審閱版）'}",
+                    title_override=f"{dept_short} {len(pv_codes)} 店 · {'Plan B 備案更表（不計 ' + '、'.join(excl_names) + '）' if excl_names else '每週更表總覽（審閱版）'}",
                     summary_notes=pv_notes,
                 ),
-                file_name=f"零售全{len(pv_codes)}店{fname_plan}_一頁總表_{span_tag}.pdf",
+                file_name=f"{dept_short}{len(pv_codes)}店{fname_plan}_一頁總表_{span_tag}.pdf",
                 mime="application/pdf",
                 width="stretch",
                 on_click="ignore",
@@ -437,10 +476,10 @@ def render_retail_ai_panel(week_dates, pool_people, pool_shop_list, staff_df, pa
             # Auto-generated Plan B card whenever < 1 month newcomers are detected by join_date
             plan_b = res.get("plan_b")
             if isinstance(plan_b, dict) and plan_b.get("shifts"):
-                pb_excl_set = set(plan_b.get("excluded_employees") or [])
+                pb_excl_set = set(plan_b.get("excluded_employees") or []) | {x["employee_no"] for x in skipped_inactive}
                 pb_excl_names = plan_b.get("excluded_names") or []
                 pb_people = [
-                    p for p in pool_people
+                    p for p in ai_people
                     if p["employee_no"] not in pb_excl_set and (not sel_shops or p["home_shop"] in set(sel_shops))
                 ]
                 pb_notes = [f"Plan B 備案：假設未滿一個月新人 {'、'.join(pb_excl_names)} 未返工"] + list(plan_b.get("cross_shop_summary") or [])[:5]
@@ -455,10 +494,10 @@ def render_retail_ai_panel(week_dates, pool_people, pool_shop_list, staff_df, pa
                             week_dates,
                             plan_b["shifts"],
                             pv_codes,
-                            title_override=f"零售全 {len(pv_codes)} 店 · Plan B 備案（不計 {'、'.join(pb_excl_names)}）",
+                            title_override=f"{dept_short} {len(pv_codes)} 店 · Plan B 備案（不計 {'、'.join(pb_excl_names)}）",
                             summary_notes=pb_notes,
                         ),
-                        file_name=f"零售全{len(pv_codes)}店_PlanB_一頁總表_{span_tag}.pdf",
+                        file_name=f"{dept_short}{len(pv_codes)}店_PlanB_一頁總表_{span_tag}.pdf",
                         mime="application/pdf",
                         width="stretch",
                         on_click="ignore",
@@ -471,10 +510,10 @@ def render_retail_ai_panel(week_dates, pool_people, pool_shop_list, staff_df, pa
                             week_dates,
                             plan_b["shifts"],
                             pv_codes,
-                            title_override=f"零售全 {len(pv_codes)} 店 · Plan B 備案（不計 {'、'.join(pb_excl_names)}）",
+                            title_override=f"{dept_short} {len(pv_codes)} 店 · Plan B 備案（不計 {'、'.join(pb_excl_names)}）",
                             summary_notes=pb_notes,
                         ),
-                        file_name=f"零售全{len(pv_codes)}店_PlanB_審閱總圖_{span_tag}.jpg",
+                        file_name=f"{dept_short}{len(pv_codes)}店_PlanB_審閱總圖_{span_tag}.jpg",
                         mime="image/jpeg",
                         width="stretch",
                         on_click="ignore",
@@ -490,30 +529,42 @@ def render_retail_ai_panel(week_dates, pool_people, pool_shop_list, staff_df, pa
             return
 
         # Input step (before running AI)
-        shop_codes = [c for c, _ in pool_shop_list]
+        shop_codes = [c for c, _ in ai_shop_list]
         picked_shops = st.pills(
             "🏪 選擇今次要排班的分店（未交更的分店可先取消勾選，系統唔會郁佢）",
             options=shop_codes,
             default=shop_codes,
             format_func=lambda c: short_shop_name(c),
             selection_mode="multi",
-            key=f"ai-shops-{week_start.isoformat()}",
+            key=f"ai-shops-{pool_norm}-{week_start.isoformat()}",
         ) or []
 
-        st.caption("💡 主表格手動填入的兼職更與特別假期，以及下方特別要求都會自動記住，重新生成唔使重打。")
-        notes_key = f"ai-notes-{week_start.isoformat()}"
+        if is_prod:
+            # Show auto-detected long-leave / expired-contract staff right up front for transparency
+            prod_profs = build_staff_profiles(ai_people, week_dates, pool="production", staff_df=staff_df)
+            inactive_prev = [p for p in prod_profs if p.get("inactive_reason")]
+            if inactive_prev:
+                inact_txt = "、".join(f"**{p['display_name']}**（{p['inactive_reason']}）" for p in inactive_prev)
+                st.caption(f"⏸️ 暫不自動排班：{inact_txt}（續約／復工後會自動恢復，或可直接在主表格手動排班）。")
+
+        st.caption("💡 主表格手動填入的特別假期，以及下方特別要求都會自動記住，重新生成唔使重打。")
+        notes_key = f"ai-notes-{pool_norm}-{week_start.isoformat()}"
         if notes_key not in st.session_state:
-            st.session_state[notes_key] = load_week_note(week_start.isoformat())
+            st.session_state[notes_key] = load_week_note(note_storage_key)
         notes = st.text_area(
-            "🗣️ 本週特別要求／兼職已報更（自動儲存，重新生成唔使重打）",
-            placeholder="例如：兼職同事只返星期一二四 08:30-21:15；星期五六假期分店 A 要多 1 個幫手；陳小明想星期二放假…",
+            "🗣️ 本週特別要求（自動儲存，重新生成唔使重打）",
+            placeholder=(
+                "例如：星期三張師傅想放假；星期五灣仔餅房加多 1 個幫手；星期六楊師傅返半日 07:00-11:30…"
+                if is_prod
+                else "例如：兼職同事只返星期一二四 08:30-21:15；星期五六假期分店 A 要多 1 個幫手；陳小明想星期二放假…"
+            ),
             height=90,
             key=notes_key,
         )
 
-        selected_emps = {p["employee_no"] for p in pool_people if p["home_shop"] in set(picked_shops)}
+        selected_emps = {p["employee_no"] for p in ai_people if p["home_shop"] in set(picked_shops)}
         existing_week = [
-            r for r in load_shifts(week_start.isoformat(), week_end.isoformat(), pool="retail")
+            r for r in load_shifts(week_start.isoformat(), week_end.isoformat(), pool=pool_norm)
             if r.get("employee_no") in selected_emps
         ]
         existing_work_cnt = sum(1 for r in existing_week if r.get("shift_text") and not is_leave_text(r["shift_text"]))
@@ -529,63 +580,71 @@ def render_retail_ai_panel(week_dates, pool_people, pool_shop_list, staff_df, pa
             options=mode_opts,
             default=default_mode,
             format_func=lambda k: mode_labels[k],
-            key=f"ai-mode-{week_start.isoformat()}",
+            key=f"ai-mode-{pool_norm}-{week_start.isoformat()}",
         ) or default_mode
         if existing_work_cnt > 0 and mode == "fresh_all":
             st.caption(f"🔄 偵測到所選分店下星期已有 {existing_work_cnt} 格舊班次，已切換為「整週重新排班」（自動重排例假休假，仍強制保留年假／病假／勞工假）。")
         elif existing_work_cnt > 0 and mode == "fill_blanks":
             st.warning(f"⚠️ 所選分店下星期已有 {existing_work_cnt} 格上班班次——「只補空白格」不會覆蓋舊班次。")
 
-        flexible_pt = st.toggle(
-            "彈性選用已報更兼職（優先全用幫全職放假，重疊過剩才省回；未報更兼職不會自動排班）",
-            value=True,
-            key=f"ai-flex-pt-{week_start.isoformat()}",
-            help="系統只會使用你已在表格或備註填寫的已報更兼職，絕不會幫未報更的兼職自動排班。開啟彈性選用時，已報更兼職會優先全數採用，只在同日多餘重疊時才省回；關閉則強制鎖定每格已填兼職更。",
-        )
+        has_pt_in_scope = any(p.get("is_pt") for p in ai_people)
+        if not is_prod or has_pt_in_scope:
+            flexible_pt = st.toggle(
+                "彈性選用已報更兼職（優先全用幫全職放假，重疊過剩才省回；未報更兼職不會自動排班）",
+                value=True,
+                key=f"ai-flex-pt-{pool_norm}-{week_start.isoformat()}",
+                help="系統只會使用你已在表格或備註填寫的已報更兼職，絕不會幫未報更的兼職自動排班。開啟彈性選用時，已報更兼職會優先全數採用，只在同日多餘重疊時才省回；關閉則強制鎖定每格已填兼職更。",
+            )
+        else:
+            flexible_pt = False
 
         # Persistent Avoid-Pairing soft rules (saved locally in roster.db; never affects store staffing minimums)
-        cur_avoid = load_avoid_pairs("retail")
-        by_emp_all = {p["employee_no"]: p for p in pool_people}
+        cur_avoid = load_avoid_pairs(pool_norm)
+        by_emp_all = {p["employee_no"]: p for p in ai_people}
         avoid_label = (
-            f"🤝 避免同更配對（已設定 {len(cur_avoid)} 組 · 可同店一早一夜，非必要盡量唔排同更）"
+            f"🤝 避免同{'店' if is_prod else '更'}配對（已設定 {len(cur_avoid)} 組 · 非必要盡量唔排一齊）"
             if cur_avoid
-            else "🤝 避免同更配對（可選 · 設定盡量唔好排同更一齊返嘅同事）"
+            else f"🤝 避免同{'店' if is_prod else '更'}配對（可選 · 設定盡量唔好排一齊返嘅同事）"
         )
         with st.expander(avoid_label, expanded=False):
-            st.caption("屬於軟性規矩：兩位同事可以返同一間店（例如一早一夜），系統只會盡量避免將兩人排喺同店同更（如一齊返早更或一齊返夜更）；若人手真係緊缺仍會優先確保夠人開舖。")
+            st.caption(
+                "屬於軟性規矩：系統會盡量避免將兩人排喺同日同一餅房；若人手緊缺仍會優先確保夠人開工。"
+                if is_prod
+                else "屬於軟性規矩：兩位同事可以返同一間店（例如一早一夜），系統只會盡量避免將兩人排喺同店同更（如一齊返早更或一齊返夜更）；若人手真係緊缺仍會優先確保夠人開舖。"
+            )
             if cur_avoid:
                 for p_idx, (ea, eb) in enumerate(cur_avoid):
                     na = by_emp_all[ea]["display_name"] if ea in by_emp_all else ea
                     nb = by_emp_all[eb]["display_name"] if eb in by_emp_all else eb
                     ac1, ac2 = st.columns([4, 1], vertical_alignment="center")
                     ac1.markdown(f"- **{na}** × **{nb}**")
-                    if ac2.button("移除", key=f"avoid-rm-{p_idx}-{ea}-{eb}"):
+                    if ac2.button("移除", key=f"avoid-rm-{pool_norm}-{p_idx}-{ea}-{eb}"):
                         next_pairs = [pair for i_p, pair in enumerate(cur_avoid) if i_p != p_idx]
-                        save_avoid_pairs("retail", next_pairs)
+                        save_avoid_pairs(pool_norm, next_pairs)
                         st.rerun()
-            ft_opts = [p["employee_no"] for p in pool_people if not p.get("is_pt")]
+            ft_opts = [p["employee_no"] for p in ai_people if not p.get("is_pt")]
             if len(ft_opts) >= 2:
                 ap1, ap2, ap3 = st.columns([2, 2, 1], vertical_alignment="bottom")
                 pick_a = ap1.selectbox(
                     "同事 A",
                     options=ft_opts,
                     format_func=lambda e: f"{by_emp_all[e]['display_name']}（{short_shop_name(by_emp_all[e]['home_shop'])}）",
-                    key=f"avoid-a-{week_start.isoformat()}",
+                    key=f"avoid-a-{pool_norm}-{week_start.isoformat()}",
                 )
                 pick_b = ap2.selectbox(
                     "同事 B",
                     options=[e for e in ft_opts if e != pick_a],
                     format_func=lambda e: f"{by_emp_all[e]['display_name']}（{short_shop_name(by_emp_all[e]['home_shop'])}）",
-                    key=f"avoid-b-{week_start.isoformat()}",
+                    key=f"avoid-b-{pool_norm}-{week_start.isoformat()}",
                 )
-                if ap3.button("➕ 加入", width="stretch", key=f"avoid-add-{week_start.isoformat()}"):
-                    save_avoid_pairs("retail", [*cur_avoid, (pick_a, pick_b)])
+                if ap3.button("➕ 加入", width="stretch", key=f"avoid-add-{pool_norm}-{week_start.isoformat()}"):
+                    save_avoid_pairs(pool_norm, [*cur_avoid, (pick_a, pick_b)])
                     st.toast("已儲存避免同場配對規則！")
                     st.rerun()
 
         # Show exact reported manual PT shifts & locked leaves right inside the generation box so there is zero confusion!
-        by_emp_map = {p["employee_no"]: p for p in pool_people}
-        pt_emp_set = {p["employee_no"] for p in pool_people if p.get("is_pt") and p["home_shop"] in set(picked_shops)}
+        by_emp_map = {p["employee_no"]: p for p in ai_people}
+        pt_emp_set = {p["employee_no"] for p in ai_people if p.get("is_pt") and p["home_shop"] in set(picked_shops)}
         preview_locked = build_locked_cells(
             existing_week,
             keep_existing_work=(mode == "fill_blanks"),
@@ -640,12 +699,13 @@ def render_retail_ai_panel(week_dates, pool_people, pool_shop_list, staff_df, pa
             type="primary",
             width="stretch",
             disabled=not picked_shops,
-            key=f"ai-go-{week_start.isoformat()}",
+            key=f"ai-go-{pool_norm}-{week_start.isoformat()}",
         ):
-            save_week_note(week_start.isoformat(), notes)
+            save_week_note(note_storage_key, notes)
             new_id = submit_roster_ai_job(
                 week_dates,
-                pool_people,
+                ai_people,
+                pool=pool_norm,
                 staff_df=staff_df,
                 user_instructions=notes,
                 keep_existing_work=(mode == "fill_blanks"),
@@ -657,6 +717,11 @@ def render_retail_ai_panel(week_dates, pool_people, pool_shop_list, staff_df, pa
             )
             st.session_state[task_key] = new_id
             st.rerun()
+
+
+def render_retail_ai_panel(week_dates, pool_people, pool_shop_list, staff_df, panel_key="roster-ai-panel-open"):
+    """Backwards-compatible wrapper for retail AI panel."""
+    return render_roster_ai_panel(week_dates, pool_people, pool_shop_list, staff_df, pool="retail", panel_key=panel_key)
 
 
 @st.dialog("⚙️ 編輯分店排班規矩（Base Rules）", width="large")
@@ -681,6 +746,14 @@ def open_shop_rules_dialog(pool, pool_shop_list):
     min_sat = c2.number_input("週六最少人數", min_value=1, max_value=12, value=int(rule["min_sat"]), key=f"r-msat-{picked}")
     min_sun = c3.number_input("週日最少人數", min_value=1, max_value=12, value=int(rule["min_sun"]), key=f"r-msun-{picked}")
     min_ph = c4.number_input("公眾假最少人數", min_value=1, max_value=12, value=int(rule["min_ph"]), key=f"r-mph-{picked}")
+
+    is_prod_rules = str(pool or "").strip().lower() == "production"
+    if is_prod_rules:
+        t1, t2, t3, t4 = st.columns(4)
+        tgt_wd = t1.number_input("平日目標人數", min_value=int(min_wd), max_value=12, value=max(int(min_wd), int(rule.get("target_weekday") or min_wd)), key=f"r-twd-{picked}")
+        tgt_sat = t2.number_input("週六目標人數", min_value=int(min_sat), max_value=12, value=max(int(min_sat), int(rule.get("target_sat") or min_sat)), key=f"r-tsat-{picked}")
+        tgt_sun = t3.number_input("週日目標人數", min_value=int(min_sun), max_value=12, value=max(int(min_sun), int(rule.get("target_sun") or min_sun)), key=f"r-tsun-{picked}")
+        tgt_ph = t4.number_input("公眾假目標人數", min_value=int(min_ph), max_value=12, value=max(int(min_ph), int(rule.get("target_ph") or min_ph)), key=f"r-tph-{picked}")
 
     s1, s2 = st.columns(2)
     wd_txt = s1.text_area(
@@ -732,33 +805,37 @@ def open_shop_rules_dialog(pool, pool_shop_list):
     )
 
     if st.button(f"💾 儲存 {short_shop_name(picked)} 規矩", type="primary", width="stretch", key=f"r-save-{picked}"):
-        save_shop_rule(
-            pool,
-            picked,
-            {
-                "min_weekday": int(min_wd),
-                "min_sat": int(min_sat),
-                "min_sun": int(min_sun),
-                "min_ph": int(min_ph),
-                "weekday_slots": _text_to_slots(wd_txt),
-                "sat_slots": _text_to_slots(sat_txt),
-                "sun_slots": _text_to_slots(sun_txt),
-                "ph_slots": _text_to_slots(ph_txt),
-                "comp_shifts": _text_to_slots(comp_txt),
-                "ot_delta_overrides": _text_to_overrides(ov_txt),
-                "extra_notes": extra_notes.strip(),
-            },
-        )
+        payload_rule = {
+            "min_weekday": int(min_wd),
+            "min_sat": int(min_sat),
+            "min_sun": int(min_sun),
+            "min_ph": int(min_ph),
+            "weekday_slots": _text_to_slots(wd_txt),
+            "sat_slots": _text_to_slots(sat_txt),
+            "sun_slots": _text_to_slots(sun_txt),
+            "ph_slots": _text_to_slots(ph_txt),
+            "comp_shifts": _text_to_slots(comp_txt),
+            "ot_delta_overrides": _text_to_overrides(ov_txt),
+            "extra_notes": extra_notes.strip(),
+        }
+        if is_prod_rules:
+            payload_rule.update({
+                "target_weekday": int(tgt_wd),
+                "target_sat": int(tgt_sat),
+                "target_sun": int(tgt_sun),
+                "target_ph": int(tgt_ph),
+            })
+        save_shop_rule(pool, picked, payload_rule)
         st.toast(f"✅ 已儲存 {short_shop_name(picked)} 排班規矩。")
         st.rerun()
 
 
-@st.dialog("⏱️ 零售待補鐘 & 剩餘休假一覽", width="large")
-def open_balances_dialog(week_dates, pool_people, staff_df):
-    balances = compute_retail_balances(pool_people, week_dates, staff_df=staff_df)
+@st.dialog("⏱️ 待補鐘 & 剩餘休假一覽", width="large")
+def open_balances_dialog(week_dates, pool_people, staff_df, *, pool="retail"):
+    balances = compute_retail_balances(pool_people, week_dates, pool=pool, staff_df=staff_df)
     ft_people = [p for p in pool_people if not p["is_pt"]]
     if not ft_people:
-        st.info("目前沒有全職零售同事。")
+        st.info("目前沒有全職同事。")
         return
 
     sample_close = next((balances[p["employee_no"]]["close_month"] for p in ft_people if p["employee_no"] in balances), "")

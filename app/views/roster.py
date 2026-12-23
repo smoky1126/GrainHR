@@ -18,12 +18,12 @@ from app.components.cards import page_header
 from app.views.roster_ai_ui import (
     open_balances_dialog,
     open_shop_rules_dialog,
-    render_retail_ai_panel,
+    render_roster_ai_panel,
 )
 from app.views.roster_board import render_headcount_strip_html, short_shop_name
 from payroll.core.config import parse_month
 from payroll.core.settings import shop_label
-from payroll.roster.ai_scheduler import get_roster_ai_job
+from payroll.roster.ai_scheduler import default_ai_shops, get_roster_ai_job
 from payroll.roster.history import compute_retail_balances
 from payroll.roster.image import (
     render_all_shops_overview_jpeg,
@@ -433,18 +433,20 @@ def page_roster():
     else:
         shown_people = pool_people
 
-    # Row 3: Mom's simple one-click action buttons (AI Smart Schedule for Retail + Copy + Visiting + JPEG + Preview)
-    ai_panel_key = "roster-ai-panel-open"
-    ai_task_id = st.session_state.get(f"roster-ai-task-{monday.isoformat()}")
+    # Row 3: Mom's simple one-click action buttons (AI Smart Schedule for Retail & Production + Copy + Visiting + JPEG + Preview)
+    ai_enabled = pool in {"retail", "production"}
+    ai_panel_key = f"roster-ai-panel-open-{pool}" if pool != "retail" else "roster-ai-panel-open"
+    ai_task_key = f"roster-ai-task-{pool}-{monday.isoformat()}" if pool != "retail" else f"roster-ai-task-{monday.isoformat()}"
+    ai_task_id = st.session_state.get(ai_task_key)
     ai_job = get_roster_ai_job(ai_task_id) if ai_task_id else None
-    if pool == "retail":
+    if ai_enabled:
         b_ai, b1, b2, b3, b4 = st.columns([1.25, 1.15, 1.25, 1.2, 0.95])
         ai_btn_lbl = (
             "🤖 AI 排班中…"
             if (ai_job and ai_job["status"] == "running")
             else ("✅ 查看 AI 更表" if (ai_job and ai_job["status"] == "done") else "✨ AI 智能排下星期")
         )
-        if b_ai.button(ai_btn_lbl, type="primary", width="stretch", key=f"mom-ai-btn-{monday.isoformat()}"):
+        if b_ai.button(ai_btn_lbl, type="primary", width="stretch", key=f"mom-ai-btn-{pool}-{monday.isoformat()}"):
             st.session_state[ai_panel_key] = not st.session_state.get(ai_panel_key, False)
             st.rerun()
         copy_type = "secondary"
@@ -555,8 +557,8 @@ def page_roster():
             )
             st.code(format_whatsapp_shop_week(wa_shop, week_dates, week_shifts), language="text")
 
-    if pool == "retail" and st.session_state.get(ai_panel_key, False):
-        render_retail_ai_panel(week_dates, pool_people, pool_shop_list, staff_df, panel_key=ai_panel_key)
+    if ai_enabled and st.session_state.get(ai_panel_key, False):
+        render_roster_ai_panel(week_dates, pool_people, pool_shop_list, staff_df, pool=pool, panel_key=ai_panel_key)
 
     # Live 7-day headcount strip directly above the editable chart!
     st.html(render_headcount_strip_html(week_dates, week_shifts, focus_shop=focus_shop))
@@ -571,7 +573,11 @@ def page_roster():
         day_col_to_iso = {col: d.isoformat() for col, d in zip(day_cols, week_dates)}
         multi_shop = len(pool_shop_list) > 1
 
-        retail_balances = compute_retail_balances(pool_people, week_dates, staff_df=staff_df) if pool == "retail" else {}
+        retail_balances = (
+            compute_retail_balances(pool_people, week_dates, pool=pool, staff_df=staff_df)
+            if pool in {"retail", "production"}
+            else {}
+        )
 
         records = []
         existing_vals = []
@@ -613,7 +619,7 @@ def page_roster():
             rest_days = st_info.get("rest_days", 0)
             if person["is_pt"]:
                 row_dict["休假／工時"] = f"休{rest_days}日 · {wk_hrs:g}h"
-            elif pool == "retail" and emp in retail_balances and retail_balances[emp].get("rest_remaining") is not None:
+            elif pool in {"retail", "production"} and emp in retail_balances and retail_balances[emp].get("rest_remaining") is not None:
                 b = retail_balances[emp]
                 rem = round(float(b["rest_remaining"]) - wk_rest, 1)
                 ot_b = float(b.get("ot_balance") or 0.0)
@@ -657,12 +663,30 @@ def page_roster():
     more = st.expander(f"⚙️ 更多工具（AI 排班規矩／待補鐘結餘／匯入 Google Sheets／下載 Excel／發佈 {primary_info['key']}）", on_change="rerun")
     if more.open:
         with more:
-            if pool == "retail":
+            if pool in {"retail", "production"}:
+                ai_shop_subset = (
+                    [(c, lbl) for c, lbl in pool_shop_list if c in set(default_ai_shops("production"))]
+                    if pool == "production"
+                    else pool_shop_list
+                )
+                ai_ppl_subset = (
+                    [p for p in pool_people if p["home_shop"] in {c for c, _ in ai_shop_subset}]
+                    if pool == "production"
+                    else pool_people
+                )
                 ai_t1, ai_t2 = st.columns(2)
-                if ai_t1.button("⚙️ 編輯 5 店排班規矩（Base Rules）", width="stretch", key="mom-edit-rules-retail"):
-                    open_shop_rules_dialog(pool, pool_shop_list)
-                if ai_t2.button("⏱️ 查看待補鐘結餘 & 剩餘休假", width="stretch", key="mom-view-balances-retail"):
-                    open_balances_dialog(week_dates, pool_people, staff_df)
+                if ai_t1.button(
+                    f"⚙️ 編輯 {len(ai_shop_subset)} 店排班規矩（Base Rules）",
+                    width="stretch",
+                    key=f"mom-edit-rules-{pool}",
+                ):
+                    open_shop_rules_dialog(pool, ai_shop_subset)
+                if ai_t2.button(
+                    "⏱️ 查看待補鐘結餘 & 剩餘休假",
+                    width="stretch",
+                    key=f"mom-view-balances-{pool}",
+                ):
+                    open_balances_dialog(week_dates, ai_ppl_subset, staff_df, pool=pool)
                 st.divider()
             m1, m2 = st.columns(2)
             with m1:

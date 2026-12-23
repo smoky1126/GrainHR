@@ -92,7 +92,7 @@ def _next_ym(year, month):
 
 def _parse_roster_xlsx(path, shop_code, pool="retail"):
     """Parse one weekly-block shop Excel workbook into [(raw_name, iso_date, shop_code, shift_text, split_shop, split_end)]."""
-    stamp = _file_stamp(path)
+    stamp = ("roster", str(shop_code or ""), str(pool or ""), *_file_stamp(path))
     cached = _XLSX_CACHE.get(stamp)
     if cached is not None:
         return cached
@@ -160,7 +160,7 @@ def _parse_roster_xlsx(path, shop_code, pool="retail"):
 
 def _parse_daily_facts_xlsx(path, pool="retail"):
     """Read raw shift rows from one months/YYYY_MM/_system/daily_facts.xlsx."""
-    stamp = _file_stamp(path)
+    stamp = ("daily_facts", str(pool or ""), *_file_stamp(path))
     cached = _XLSX_CACHE.get(stamp)
     if cached is not None:
         return cached
@@ -364,7 +364,7 @@ def _paid_out_ot_in_month(year, month):
     return out
 
 
-def compute_retail_balances(people, week_dates, *, staff_df=None, historical_shifts=None, rules_by_shop=None):
+def compute_retail_balances(people, week_dates, *, pool="retail", staff_df=None, historical_shifts=None, rules_by_shop=None):
     """Compute exact GrainHR rest-day remaining & live rolling OT bank for each active retail staff.
 
     Follows GrainHR's exact payroll formulas (`payroll/core/money.py` + `payroll/pay/pricing.py`):
@@ -429,9 +429,9 @@ def compute_retail_balances(people, week_dates, *, staff_df=None, historical_shi
             pass
 
     if rules_by_shop is None:
-        rules_by_shop = load_shop_rules("retail")
+        rules_by_shop = load_shop_rules(pool)
     if historical_shifts is None:
-        historical_shifts = load_historical_shifts(people, pool="retail", up_to_date=week_start - timedelta(days=1))
+        historical_shifts = load_historical_shifts(people, pool=pool, up_to_date=week_start - timedelta(days=1))
 
     manual_ot = load_ot_adjustments()
 
@@ -600,18 +600,41 @@ def compute_retail_balances(people, week_dates, *, staff_df=None, historical_shi
     return out
 
 
-def build_staff_profiles(people, week_dates, *, staff_df=None, rules_by_shop=None, historical_shifts=None):
+def _is_senior_baker_position(pos_text):
+    """Parse seniority tier from staff position text (purely generic keywords, zero hardcoded names)."""
+    low = str(pos_text or "").strip().lower()
+    if not low:
+        return False
+    if any(tok in low for tok in ("jr.", "jr ", "junior", "初級", "helper", "助理", "學徒", "trainee")):
+        return False
+    return any(tok in low for tok in ("師傅", "senior", "skilled", "中級", "資深", "主管", "head", "lead", "master", "chef"))
+
+
+def _starts_early_0600(shift_text):
+    """True if shift starts at or before 06:15 (e.g. 05:30-15:00, 06:00-15:30)."""
+    norm = normalize_shift_text(shift_text)
+    m = re.match(r"^(\d{2}):(\d{2})-", norm)
+    if not m:
+        return False
+    return (int(m.group(1)) * 60 + int(m.group(2))) <= (6 * 60 + 15)
+
+
+compute_pool_balances = compute_retail_balances
+
+
+def build_staff_profiles(people, week_dates, *, pool="retail", staff_df=None, rules_by_shop=None, historical_shifts=None):
     """Build rich per-staff profiles for the AI scheduler & hard-rule validator."""
     week_start = week_dates[0]
     prev_day = week_start - timedelta(days=1)
     if rules_by_shop is None:
-        rules_by_shop = load_shop_rules("retail")
+        rules_by_shop = load_shop_rules(pool)
     if historical_shifts is None:
-        historical_shifts = load_historical_shifts(people, pool="retail", up_to_date=prev_day)
+        historical_shifts = load_historical_shifts(people, pool=pool, up_to_date=prev_day)
 
     balances = compute_retail_balances(
         people,
         week_dates,
+        pool=pool,
         staff_df=staff_df,
         historical_shifts=historical_shifts,
         rules_by_shop=rules_by_shop,
@@ -620,6 +643,8 @@ def build_staff_profiles(people, week_dates, *, staff_df=None, rules_by_shop=Non
     if staff_df is None:
         staff_df = load_staff()
     staff_join_by_emp = {}
+    staff_pos_by_emp = {}
+    staff_contract_end_by_emp = {}
     if staff_df is not None and not getattr(staff_df, "empty", True):
         for _, rec in staff_df.iterrows():
             eno = _text(rec.get("employee_no"))
@@ -628,6 +653,12 @@ def build_staff_profiles(people, week_dates, *, staff_df=None, rules_by_shop=Non
             jd = _as_date(rec.get("join_date"))
             if jd is not None:
                 staff_join_by_emp[eno] = jd
+            pos = _text(rec.get("position"))
+            if pos:
+                staff_pos_by_emp[eno] = pos
+            ce = _as_date(rec.get("contract_end"))
+            if ce is not None:
+                staff_contract_end_by_emp[eno] = ce
 
     by_emp = defaultdict(dict)
     for (emp, iso), row in historical_shifts.items():
@@ -636,6 +667,7 @@ def build_staff_profiles(people, week_dates, *, staff_df=None, rules_by_shop=Non
 
     prev_week_isos = [(week_start - timedelta(days=7 - i)).isoformat() for i in range(7)]
     recent_cutoff = (week_start - timedelta(days=62)).isoformat()
+    recent_21d_cutoff = (week_start - timedelta(days=21)).isoformat()
     pattern_cutoff = (week_start - timedelta(days=92)).isoformat()
     travel_cutoff = recent_cutoff
     travel_overrides = roster_travel_config()
@@ -646,12 +678,14 @@ def build_staff_profiles(people, week_dates, *, staff_df=None, rules_by_shop=Non
         emp_hist = by_emp.get(emp, {})
 
         # 1. Cross-shop history (recent ~2 months, e.g. Dec/Nov), actual cross-shop full/split timings (~3 months),
-        #    recent activity (~2 months), stable rest weekdays, PT habits
+        #    recent activity (~2 months & 21d), early-06:00 capability, stable rest weekdays, PT habits
         travel_shop_counts = Counter()
         full_shifts_by_shop = defaultdict(Counter)
         split_patterns_by_shop = defaultdict(Counter)
         hist_pol_counts = Counter()
         recent_work_days = 0
+        recent_21d_work_days = 0
+        early_0600_count = 0
         rest_wd = Counter()
         pt_wd = Counter()
         pt_shifts = Counter()
@@ -698,6 +732,10 @@ def build_staff_profiles(people, week_dates, *, staff_df=None, rules_by_shop=Non
                                 split_patterns_by_shop[sp][(sc, normalize_shift_text(txt), se)] += 1
                     elif sc:
                         full_shifts_by_shop[sc][txt] += 1
+                if is_pattern_window and _starts_early_0600(txt):
+                    early_0600_count += 1
+                if iso >= recent_21d_cutoff:
+                    recent_21d_work_days += 1
                 if is_recent:
                     recent_work_days += 1
                     if person.get("is_pt"):
@@ -811,6 +849,19 @@ def build_staff_profiles(people, week_dates, *, staff_df=None, rules_by_shop=Non
 
         bal = balances.get(emp, {})
         join_dt = staff_join_by_emp.get(emp)
+        pos_txt = staff_pos_by_emp.get(emp, "")
+        contract_end_dt = staff_contract_end_by_emp.get(emp)
+        is_senior_baker = _is_senior_baker_position(pos_txt)
+        inactive_reason = ""
+        if contract_end_dt is not None and contract_end_dt < week_start:
+            inactive_reason = f"約滿待續（合約至 {contract_end_dt.isoformat()}）"
+        elif (
+            not person.get("is_pt")
+            and emp_hist
+            and recent_21d_work_days == 0
+            and (join_dt is None or (week_start - join_dt).days >= 21)
+        ):
+            inactive_reason = "長假／近期未排班"
         is_recent_newcomer = bool(join_dt is not None and (week_start - join_dt).days < 30)
         am_days = int(hist_pol_counts.get("AM", 0)) + int(hist_pol_counts.get("LONG", 0))
         pm_days = int(hist_pol_counts.get("PM", 0)) + int(hist_pol_counts.get("LONG", 0))
@@ -833,6 +884,12 @@ def build_staff_profiles(people, week_dates, *, staff_df=None, rules_by_shop=Non
                 "roster_name": person["roster_name"],
                 "is_pt": bool(person.get("is_pt")),
                 "join_date": join_dt.isoformat() if join_dt else "",
+                "position": pos_txt,
+                "is_senior_baker": is_senior_baker,
+                "early_0600_capable": bool(early_0600_count >= 2),
+                "contract_end": contract_end_dt.isoformat() if contract_end_dt else "",
+                "recent_21d_work_days": recent_21d_work_days,
+                "inactive_reason": inactive_reason,
                 "is_recent_newcomer": is_recent_newcomer,
                 "trained_polarities": trained_polarities,
                 "leave_date": str(person.get("leave_date") or "").strip(),

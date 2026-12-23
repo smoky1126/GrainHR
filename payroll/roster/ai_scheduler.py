@@ -21,6 +21,11 @@ from payroll.core.settings import actor, shop_label
 from payroll.hiring.vertex import call_vertex_ai
 from payroll.roster.history import build_staff_profiles, load_historical_shifts, week_holiday_context
 from payroll.roster.solver import solve_retail_schedule
+from payroll.roster.solver_production import (
+    _early_slots_for_day as _prod_early_slots,
+    _is_early_slot as _prod_is_early_slot,
+    solve_production_schedule,
+)
 from payroll.roster.store import (
     LEAVE_CODES,
     bulk_upsert_shifts,
@@ -959,28 +964,579 @@ def run_retail_ai_schedule(
     }
 
 
+def default_ai_shops(pool="retail"):
+    """Default shops managed by AI scheduler for `pool`.
+
+    For production, strictly targets the retail-attached shop bakeries (excludes central `3F_*` teams).
+    """
+    shops = [c for c, _ in pool_shops(pool)]
+    if str(pool or "").strip().lower() == "production":
+        filtered = [c for c in shops if not c.startswith("3F_")]
+        return filtered or shops
+    return shops
+
+
+def validate_production_schedule(
+    generated_shifts,
+    *,
+    week_dates,
+    staff_profiles,
+    locked_cells,
+    shop_rules,
+    holiday_ctx=None,
+):
+    """Deterministic Python validator for a 7-day production bakery schedule.
+
+    Checks zero double-booking, locked-cell preservation, daily floor headcounts (`min_*`),
+    weekday early-bake (`06:00`) coverage, <= 6 consecutive workdays, and seniority pairing warnings.
+    """
+    critical = []
+    warnings = []
+    valid_isos = {d.isoformat() for d in week_dates}
+    valid_shops = set(shop_rules.keys())
+    by_emp = {p["employee_no"]: p for p in staff_profiles}
+    day_types = {d["date"]: d["day_type"] for d in (holiday_ctx or {}).get("days", [])}
+    if not day_types:
+        for d in week_dates:
+            day_types[d.isoformat()] = "Sat" if d.weekday() == 5 else ("Sun" if d.weekday() == 6 else "Weekday")
+
+    seen_keys = set()
+    by_emp_date = {}
+    clean_shifts = []
+
+    for raw in generated_shifts or []:
+        if not isinstance(raw, dict):
+            continue
+        emp = str(raw.get("employee_no") or "").strip()
+        iso = str(raw.get("work_date") or "").strip()[:10]
+        txt = normalize_shift_text(raw.get("shift_text") or "")
+        shop = str(raw.get("shop_code") or "").strip()
+        note = str(raw.get("note") or "").strip()
+
+        if not emp or iso not in valid_isos:
+            continue
+        if emp not in by_emp:
+            critical.append(f"未知員工編號 {emp}（{iso}），只可使用在職名單內的員工。")
+            continue
+        if (emp, iso) in seen_keys:
+            critical.append(f"重複排班：{by_emp[emp]['display_name']}（{emp}）在 {iso} 被排了超過 1 個班次。")
+            continue
+        seen_keys.add((emp, iso))
+
+        person = by_emp[emp]
+        if not txt:
+            continue
+
+        if is_leave_text(txt):
+            shop = person["home_shop"] or shop
+        else:
+            if shop not in valid_shops:
+                critical.append(f"無效分店代碼：{person['display_name']}（{iso}）分店 '{shop}' 不在已選餅房名單內。")
+                continue
+            if shift_hours(txt) <= 0:
+                critical.append(f"無效班次時間：{person['display_name']}（{iso}）'{txt}' 無法解析。")
+                continue
+
+        entry = {
+            "employee_no": emp,
+            "roster_name": person["roster_name"],
+            "pool": "production",
+            "home_shop": person["home_shop"] or shop,
+            "work_date": iso,
+            "shop_code": shop,
+            "shift_text": txt,
+            "split_shop": "",
+            "split_end": "",
+            "note": note,
+        }
+        clean_shifts.append(entry)
+        by_emp_date[(emp, iso)] = entry
+
+    # 1. Locked-cell preservation check
+    for (emp, iso), expected in (locked_cells or {}).items():
+        if iso not in valid_isos or emp not in by_emp:
+            continue
+        got = by_emp_date.get((emp, iso))
+        exp_txt = normalize_shift_text(expected.get("shift_text") or "")
+        exp_shop = str(expected.get("shop_code") or "").strip()
+        if not got:
+            critical.append(f"遺漏已鎖定班格：{by_emp[emp]['display_name']} {iso} 原為「{exp_txt}」，不可刪除。")
+        elif normalize_shift_text(got["shift_text"]) != exp_txt or (
+            not is_leave_text(exp_txt) and exp_shop and got["shop_code"] != exp_shop
+        ):
+            critical.append(
+                f"改動了已鎖定班格：{by_emp[emp]['display_name']} {iso} 原為「{exp_txt}」（{exp_shop}），不可更改為「{got['shift_text']}」。"
+            )
+
+    # 2. Per-employee streak & rest/OT deltas
+    staff_deltas = {}
+    ordered_isos = [d.isoformat() for d in week_dates]
+    for person in staff_profiles:
+        emp = person["employee_no"]
+        prev = person.get("prev_streak_end") or {}
+        streak_days = int(prev.get("consecutive_days") or 0)
+        max_streak_seen = streak_days
+        wk_work = 0
+        wk_rest = 0
+        wk_leave = 0
+        wk_hours = 0.0
+        wk_ot_delta = 0.0
+
+        for iso in ordered_isos:
+            row = by_emp_date.get((emp, iso))
+            txt = row["shift_text"] if row else ""
+            if not txt or is_leave_text(txt):
+                streak_days = 0
+                if txt:
+                    if "休假" in txt:
+                        wk_rest += 1
+                    else:
+                        wk_leave += 1
+                continue
+            wk_work += 1
+            hrs = shift_hours(txt)
+            wk_hours = round(wk_hours + hrs, 2)
+            if not person["is_pt"]:
+                wk_ot_delta = round(
+                    wk_ot_delta + shift_ot_delta(txt, shop_code=row["shop_code"], rules_by_shop=shop_rules),
+                    2,
+                )
+            streak_days += 1
+            if streak_days > max_streak_seen:
+                max_streak_seen = streak_days
+
+        if max_streak_seen > 6:
+            warnings.append(f"連續返工偏長：{person['display_name']} 連返 {max_streak_seen} 日（建議不超過 6 日）。")
+
+        bal = person.get("balance") or {}
+        base_ot = float(bal.get("ot_balance") or 0.0)
+        base_rest = bal.get("rest_remaining")
+        proj_ot = round(base_ot + wk_ot_delta, 2) if not person["is_pt"] else 0.0
+        proj_rest = round(float(base_rest) - wk_rest, 1) if (not person["is_pt"] and base_rest is not None) else None
+
+        staff_deltas[emp] = {
+            "display_name": person["display_name"],
+            "is_pt": person["is_pt"],
+            "week_work_days": wk_work,
+            "week_rest_days": wk_rest,
+            "week_leave_days": wk_leave,
+            "week_hours": wk_hours,
+            "week_ot_delta": wk_ot_delta,
+            "ot_before": base_ot,
+            "ot_after": proj_ot,
+            "rest_before": base_rest,
+            "rest_after": proj_rest,
+            "dominant_polarity": "AM" if wk_work else "",
+        }
+
+    # 3. Per-shop daily coverage, early-06:00 slots & seniority check
+    daily_coverage = {}
+    for iso in ordered_isos:
+        dtype = day_types.get(iso, "Weekday")
+        for sc, rule in shop_rules.items():
+            min_t = _expected_min_headcount(rule, dtype)
+            req_early = len(_prod_early_slots(rule, dtype))
+            w_rows = [
+                r for r in clean_shifts
+                if r["work_date"] == iso and not is_leave_text(r["shift_text"]) and r["shop_code"] == sc
+            ]
+            cnt = len(w_rows)
+            early_cnt = sum(1 for r in w_rows if _prod_is_early_slot({"time": r["shift_text"]}))
+            senior_cnt = sum(1 for r in w_rows if by_emp[r["employee_no"]].get("is_senior_baker"))
+            daily_coverage[(sc, iso)] = {
+                "count": cnt,
+                "early": early_cnt,
+                "senior": senior_cnt,
+                "am": cnt,
+                "pm": 0,
+                "long": 0,
+                "min_target": min_t,
+                "req_early": req_early,
+            }
+            lbl = shop_label(sc) or sc
+            if cnt < min_t:
+                critical.append(f"人手不足：{lbl} 在 {iso} 只有 {cnt} 人（最少需 {min_t} 人）。")
+            if req_early > 0 and early_cnt == 0 and cnt > 0:
+                warnings.append(f"欠早開爐更：{lbl} 在 {iso} 未排 06:00 早更（平日建議 {req_early} 位）。")
+            if cnt > 0 and senior_cnt == 0:
+                warnings.append(f"全初級當值：{lbl} 在 {iso} 暫無資深／中級或師傅當值，建議按需要微調。")
+
+    return {
+        "critical": critical,
+        "warnings": warnings,
+        "clean_shifts": clean_shifts,
+        "staff_deltas": staff_deltas,
+        "daily_coverage": daily_coverage,
+    }
+
+
+def _apply_safe_production_tweaks(
+    shifts,
+    tweaks,
+    *,
+    week_dates,
+    staff_profiles,
+    locked_cells,
+    shop_rules,
+    holiday_ctx,
+    baseline_val,
+):
+    """Apply AI review tweaks for production only if they preserve locked cells, travel rules, and floors."""
+    by_emp = {p["employee_no"]: p for p in staff_profiles}
+    valid_isos = {d.isoformat() for d in week_dates}
+    valid_shops = set(shop_rules.keys())
+    current = [dict(s) for s in shifts]
+    base_crit = len(baseline_val["critical"])
+    base_warn = len(baseline_val["warnings"])
+    applied_notes = []
+    rejected_notes = []
+
+    for tw in tweaks or []:
+        if not isinstance(tw, dict):
+            continue
+        emp = str(tw.get("employee_no") or "").strip()
+        iso = str(tw.get("work_date") or "").strip()[:10]
+        sc = str(tw.get("shop_code") or "").strip()
+        stxt = normalize_shift_text(tw.get("shift_text") or "")
+        reason = str(tw.get("reason_zh") or "").strip()
+        if emp not in by_emp or iso not in valid_isos or not stxt:
+            continue
+        if (emp, iso) in (locked_cells or {}):
+            rejected_notes.append(f"{by_emp[emp]['display_name']} {iso[5:]}（已鎖定格，未改動）")
+            continue
+        p = by_emp[emp]
+        if not is_leave_text(stxt):
+            if sc not in valid_shops or shift_hours(stxt) <= 0:
+                continue
+            if sc != p["home_shop"] and sc not in (p.get("cross_shop_history") or []):
+                rejected_notes.append(f"{p['display_name']} {iso[5:]} → {shop_label(sc) or sc}（過往無該店支援紀錄，已保留原方案）")
+                continue
+
+        trial = [dict(s) for s in current if not (s["employee_no"] == emp and s["work_date"] == iso)]
+        trial.append({
+            "employee_no": emp,
+            "roster_name": p["roster_name"],
+            "pool": "production",
+            "home_shop": p["home_shop"] or sc,
+            "work_date": iso,
+            "shop_code": p["home_shop"] if is_leave_text(stxt) else sc,
+            "shift_text": stxt,
+            "split_shop": "",
+            "split_end": "",
+            "note": "ai",
+        })
+        trial_val = validate_production_schedule(
+            trial,
+            week_dates=week_dates,
+            staff_profiles=staff_profiles,
+            locked_cells=locked_cells,
+            shop_rules=shop_rules,
+            holiday_ctx=holiday_ctx,
+        )
+        if len(trial_val["critical"]) <= base_crit and len(trial_val["warnings"]) <= base_warn:
+            current = trial
+            base_crit = len(trial_val["critical"])
+            base_warn = len(trial_val["warnings"])
+            applied_notes.append(f"{p['display_name']} {iso[5:]} → {stxt}" + (f"（{reason}）" if reason else ""))
+        else:
+            rejected_notes.append(f"{p['display_name']} {iso[5:]} → {stxt}（會影響人手或早更配置，已保留原方案）")
+
+    current.sort(key=lambda s: (s["work_date"], s["shop_code"], s["employee_no"]))
+    return current, applied_notes, rejected_notes
+
+
+def run_production_ai_schedule(
+    week_dates,
+    people,
+    *,
+    staff_df=None,
+    user_instructions="",
+    keep_existing_work=True,
+    keep_regular_rest=True,
+    selected_shops=None,
+    exclude_employees=None,
+    shop_rules=None,
+    enable_ai_review=True,
+    cfg=None,
+    transport=None,
+    progress_cb=None,
+):
+    """Execute 3-stage Hybrid Production Bakery Scheduling (4 shop bakeries only; 3F untouched)."""
+    def _stage(msg):
+        if callable(progress_cb):
+            progress_cb(msg)
+
+    _stage("步驟 1/3：讀取門市餅房規矩、歷史班表、師傅職級與系統休假結餘…")
+    default_shops = default_ai_shops("production")
+    all_prod_shops = [c for c, _ in pool_shops("production")]
+    if selected_shops is not None:
+        wanted = [c for c in all_prod_shops if c in set(selected_shops)]
+        if not wanted:
+            raise ValueError("請至少選擇 1 間要排班的生產分店。")
+        shop_codes = wanted
+    else:
+        shop_codes = default_shops
+
+    if shop_rules is None:
+        shop_rules = load_shop_rules("production", shop_codes=shop_codes)
+    else:
+        shop_rules = {k: v for k, v in shop_rules.items() if k in set(shop_codes)}
+
+    selected_set = set(shop_rules.keys())
+    excluded_set = {str(e).strip() for e in (exclude_employees or []) if str(e).strip()}
+    excluded_names = [
+        p["display_name"] for p in people
+        if p.get("pool") == "production" and p.get("employee_no") in excluded_set
+    ]
+    prod_people = [
+        p for p in people
+        if p.get("pool") == "production"
+        and p.get("employee_no") not in excluded_set
+        and p.get("home_shop") in selected_set
+    ]
+    if not prod_people:
+        raise ValueError("所選生產分店目前沒有在職同事，無法進行排班。")
+
+    selected_emps = {p["employee_no"] for p in prod_people}
+    existing_week = [
+        r for r in load_shifts(week_dates[0].isoformat(), week_dates[-1].isoformat(), pool="production")
+        if r.get("employee_no") in selected_emps
+    ]
+    locked_cells = build_locked_cells(
+        existing_week,
+        keep_existing_work=keep_existing_work,
+        keep_regular_rest=keep_regular_rest,
+    )
+    hist_shifts = load_historical_shifts(prod_people, pool="production", up_to_date=week_dates[0] - timedelta(days=1))
+    profiles = build_staff_profiles(
+        prod_people,
+        week_dates,
+        pool="production",
+        staff_df=staff_df,
+        rules_by_shop=shop_rules,
+        historical_shifts=hist_shifts,
+    )
+    for p in profiles:
+        p["cross_shop_history"] = [s for s in (p.get("cross_shop_history") or []) if s in selected_set]
+    holiday_ctx = week_holiday_context(week_dates, historical_shifts=hist_shifts, pool="production")
+
+    constraints = {}
+    ai_model_used = ""
+    ai_warnings = []
+    notes_clean = str(user_instructions or "").strip()
+
+    if notes_clean:
+        _stage("步驟 1/3：Google AI (gemini-helium) 正在讀懂你的特別要求…")
+        try:
+            constraints, ai_model_used = parse_cantonese_notes_with_ai(
+                notes_clean,
+                week_dates=week_dates,
+                staff_profiles=profiles,
+                shop_rules=shop_rules,
+                holiday_ctx=holiday_ctx,
+                cfg=cfg,
+                transport=transport,
+            )
+        except Exception as exc:
+            ai_warnings.append(f"AI 讀取特別要求時失敗（{exc}），已先按門市餅房規矩完成基礎排班。")
+
+    _stage("步驟 2/3：Python 引擎高速計算門市餅房排班（每日下限 → 06:00早開爐 → 資深配對 → 跨店流動 → 公平休假）…")
+    constraints = dict(constraints or {})
+    merged_avoid = list(load_avoid_pairs("production"))
+    for pair in constraints.get("avoid_pairs") or []:
+        if isinstance(pair, (list, tuple)) and len(pair) == 2:
+            a, b = str(pair[0]).strip(), str(pair[1]).strip()
+            if a and b and a != b:
+                key = tuple(sorted((a, b)))
+                if key not in merged_avoid:
+                    merged_avoid.append(key)
+    if merged_avoid:
+        constraints["avoid_pairs"] = merged_avoid
+
+    solved = solve_production_schedule(
+        week_dates=week_dates,
+        staff_profiles=profiles,
+        locked_cells=locked_cells,
+        shop_rules=shop_rules,
+        holiday_ctx=holiday_ctx,
+        constraints=constraints,
+    )
+    skipped_inactive = solved.get("skipped_inactive") or []
+    skipped_set = {x["employee_no"] for x in skipped_inactive}
+    active_profiles = [p for p in profiles if p["employee_no"] not in skipped_set]
+    active_locked = {k: v for k, v in locked_cells.items() if k[0] not in skipped_set}
+    apply_selected_emps = sorted({p["employee_no"] for p in active_profiles} | excluded_set)
+
+    final_shifts = _enforce_locked_cells(solved["shifts"], active_locked, active_profiles)
+    for row in final_shifts:
+        row["pool"] = "production"
+    final_val = validate_production_schedule(
+        final_shifts,
+        week_dates=week_dates,
+        staff_profiles=active_profiles,
+        locked_cells=active_locked,
+        shop_rules=shop_rules,
+        holiday_ctx=holiday_ctx,
+    )
+
+    ai_review = None
+    applied_tweaks = []
+    if enable_ai_review:
+        _stage("步驟 3/3：請 Google AI (gemini-helium) 覆核門市餅房排班是否最優化…")
+        try:
+            review_raw, rev_model = review_schedule_with_ai(
+                final_shifts,
+                week_dates=week_dates,
+                staff_profiles=active_profiles,
+                locked_cells=active_locked,
+                shop_rules=shop_rules,
+                holiday_ctx=holiday_ctx,
+                validation=final_val,
+                user_instructions=notes_clean,
+                cfg=cfg,
+                transport=transport,
+            )
+            ai_model_used = rev_model or ai_model_used
+            tweaks = review_raw.get("recommended_tweaks") or []
+            if tweaks:
+                final_shifts, applied_tweaks, rejected_tweaks = _apply_safe_production_tweaks(
+                    final_shifts,
+                    tweaks,
+                    week_dates=week_dates,
+                    staff_profiles=active_profiles,
+                    locked_cells=active_locked,
+                    shop_rules=shop_rules,
+                    holiday_ctx=holiday_ctx,
+                    baseline_val=final_val,
+                )
+                if applied_tweaks:
+                    final_shifts = _enforce_locked_cells(final_shifts, active_locked, active_profiles)
+                    for row in final_shifts:
+                        row["pool"] = "production"
+                    final_val = validate_production_schedule(
+                        final_shifts,
+                        week_dates=week_dates,
+                        staff_profiles=active_profiles,
+                        locked_cells=active_locked,
+                        shop_rules=shop_rules,
+                        holiday_ctx=holiday_ctx,
+                    )
+            else:
+                rejected_tweaks = []
+            score = review_raw.get("optimality_score")
+            try:
+                score = max(0, min(100, int(round(float(score))))) if score is not None else None
+            except (TypeError, ValueError):
+                score = None
+            ai_review = {
+                "score": score,
+                "verdict_zh": str(review_raw.get("verdict_zh") or "").strip(),
+                "strengths_zh": [str(x).strip() for x in (review_raw.get("strengths_zh") or []) if str(x).strip()],
+                "suggestions_zh": [str(x).strip() for x in (review_raw.get("suggestions_zh") or []) if str(x).strip()],
+                "applied_tweaks": applied_tweaks,
+                "rejected_tweaks": rejected_tweaks,
+            }
+        except Exception as exc:
+            ai_warnings.append(f"AI 最優化覆核暫時未能連線（{exc}），以下已為 Python 規則引擎驗證通過的完整排班。")
+
+    model_label = f"Python Production Solver + {ai_model_used}" if ai_model_used else "Python Production Solver"
+    plan_b_prefix = f"【Plan B 預演：暫時不計 {'、'.join(excluded_names)}】" if excluded_names else ""
+
+    auto_plan_b = None
+    if not excluded_set:
+        newcomer_profiles = [p for p in active_profiles if not p["is_pt"] and p.get("is_recent_newcomer")]
+        newcomer_set = {p["employee_no"] for p in newcomer_profiles}
+        if newcomer_set and len([p for p in active_profiles if not p["is_pt"] and p["employee_no"] not in newcomer_set]) >= 1:
+            pb_profiles = [p for p in active_profiles if p["employee_no"] not in newcomer_set]
+            pb_locked = {k: v for k, v in active_locked.items() if k[0] not in newcomer_set}
+            pb_solved = solve_production_schedule(
+                week_dates=week_dates,
+                staff_profiles=pb_profiles,
+                locked_cells=pb_locked,
+                shop_rules=shop_rules,
+                holiday_ctx=holiday_ctx,
+                constraints=constraints,
+            )
+            pb_shifts = _enforce_locked_cells(pb_solved["shifts"], pb_locked, pb_profiles)
+            for row in pb_shifts:
+                row["pool"] = "production"
+            pb_val = validate_production_schedule(
+                pb_shifts,
+                week_dates=week_dates,
+                staff_profiles=pb_profiles,
+                locked_cells=pb_locked,
+                shop_rules=shop_rules,
+                holiday_ctx=holiday_ctx,
+            )
+            pb_names = [p["display_name"] for p in newcomer_profiles]
+            auto_plan_b = {
+                "pool": "production",
+                "week_start": week_dates[0].isoformat(),
+                "week_end": week_dates[-1].isoformat(),
+                "selected_shops": list(shop_rules.keys()),
+                "selected_employees": apply_selected_emps,
+                "excluded_employees": sorted(newcomer_set),
+                "excluded_names": pb_names,
+                "shifts": pb_shifts,
+                "summary_zh": f"【Plan B 備案：不計未滿一個月新人 {'、'.join(pb_names)}】" + (pb_solved.get("summary_zh") or ""),
+                "cross_shop_summary": pb_solved.get("cross_shop_summary") or [],
+                "pt_usage_summary": "",
+                "critical_violations": pb_val["critical"],
+                "warnings": pb_val["warnings"],
+            }
+
+    return {
+        "pool": "production",
+        "week_start": week_dates[0].isoformat(),
+        "week_end": week_dates[-1].isoformat(),
+        "selected_shops": list(shop_rules.keys()),
+        "selected_employees": apply_selected_emps,
+        "excluded_employees": sorted(excluded_set),
+        "excluded_names": excluded_names,
+        "skipped_inactive": skipped_inactive,
+        "shifts": final_shifts,
+        "plan_b": auto_plan_b,
+        "locked_count": len(active_locked),
+        "model": model_label,
+        "retried": bool(applied_tweaks),
+        "summary_zh": plan_b_prefix + (solved.get("summary_zh") or ""),
+        "ot_adjustments_summary": solved.get("ot_adjustments_summary") or [],
+        "rest_balance_summary": solved.get("rest_balance_summary") or [],
+        "cross_shop_summary": solved.get("cross_shop_summary") or [],
+        "pt_usage_summary": "",
+        "ai_review": ai_review,
+        "ai_warnings": ai_warnings,
+        "critical_violations": final_val["critical"],
+        "warnings": final_val["warnings"],
+        "staff_deltas": final_val["staff_deltas"],
+        "daily_coverage": {f"{k[0]}|{k[1]}": v for k, v in final_val["daily_coverage"].items()},
+        "holiday_days": holiday_ctx["days"],
+    }
+
+
 def apply_ai_schedule(result, *, who=""):
     """Write an approved AI schedule preview atomically into local SQLite roster.db.
 
-    Clears stale shifts (e.g. previously auto-scheduled PT shifts that are no longer scheduled)
-    for `selected_employees` in that week before writing the new schedule.
+    Clears stale shifts ONLY for `selected_employees` in that week before writing the new schedule
+    (so excluded shops such as 3F central kitchen / pastry are never touched).
     """
     shifts = (result or {}).get("shifts") or []
     if not shifts:
         return 0
+    pool = str((result or {}).get("pool") or shifts[0].get("pool") or "retail").strip() or "retail"
     locked_existing = {}
     w_start = (result or {}).get("week_start") or ""
     w_end = (result or {}).get("week_end") or ""
     if w_start and w_end:
-        for row in load_shifts(w_start, w_end, pool="retail"):
+        for row in load_shifts(w_start, w_end, pool=pool):
             locked_existing[(row["employee_no"], row["work_date"])] = row
         sel_emps = (result or {}).get("selected_employees") or sorted({s["employee_no"] for s in shifts})
         clear_week_shifts(w_start, w_end, employee_nos=sel_emps)
     tagged = []
     for s in shifts:
         item = dict(s)
+        item["pool"] = pool
         prev = locked_existing.get((item.get("employee_no"), item.get("work_date")))
-        # Preserve manual entry's blank note if the exact same shift was already manually entered
         is_same_manual = (
             prev is not None
             and str(prev.get("note") or "").strip() != "ai"
@@ -1005,6 +1561,7 @@ def submit_roster_ai_job(
     week_dates,
     people,
     *,
+    pool="retail",
     staff_df=None,
     user_instructions="",
     keep_existing_work=True,
@@ -1018,13 +1575,15 @@ def submit_roster_ai_job(
     cfg=None,
     transport=None,
 ):
-    """Queue a non-blocking retail AI scheduling job and return its task_id."""
+    """Queue a non-blocking AI scheduling job (retail or production) and return its task_id."""
     task_id = uuid.uuid4().hex[:12]
     now = time.time()
+    pool_norm = str(pool or "retail").strip().lower()
     with _LOCK:
         _prune_jobs_locked()
         _JOBS[task_id] = {
             "id": task_id,
+            "pool": pool_norm,
             "week_start": week_dates[0].isoformat(),
             "status": "running",
             "stage": "啟動 AI 排班任務…",
@@ -1042,22 +1601,38 @@ def submit_roster_ai_job(
 
     def _worker():
         try:
-            res = run_retail_ai_schedule(
-                week_dates,
-                people,
-                staff_df=staff_df,
-                user_instructions=user_instructions,
-                keep_existing_work=keep_existing_work,
-                keep_regular_rest=keep_regular_rest,
-                selected_shops=selected_shops,
-                exclude_employees=exclude_employees,
-                auto_fill_pt=auto_fill_pt,
-                flexible_pt=flexible_pt,
-                shop_rules=shop_rules,
-                cfg=cfg,
-                transport=transport,
-                progress_cb=_on_progress,
-            )
+            if pool_norm == "production":
+                res = run_production_ai_schedule(
+                    week_dates,
+                    people,
+                    staff_df=staff_df,
+                    user_instructions=user_instructions,
+                    keep_existing_work=keep_existing_work,
+                    keep_regular_rest=keep_regular_rest,
+                    selected_shops=selected_shops,
+                    exclude_employees=exclude_employees,
+                    shop_rules=shop_rules,
+                    cfg=cfg,
+                    transport=transport,
+                    progress_cb=_on_progress,
+                )
+            else:
+                res = run_retail_ai_schedule(
+                    week_dates,
+                    people,
+                    staff_df=staff_df,
+                    user_instructions=user_instructions,
+                    keep_existing_work=keep_existing_work,
+                    keep_regular_rest=keep_regular_rest,
+                    selected_shops=selected_shops,
+                    exclude_employees=exclude_employees,
+                    auto_fill_pt=auto_fill_pt,
+                    flexible_pt=flexible_pt,
+                    shop_rules=shop_rules,
+                    cfg=cfg,
+                    transport=transport,
+                    progress_cb=_on_progress,
+                )
             if auto_apply and not (res.get("excluded_employees") or []):
                 _on_progress("正在自動套用到下星期更表…")
                 applied_cnt = apply_ai_schedule(res)
