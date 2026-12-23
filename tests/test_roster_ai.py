@@ -545,17 +545,17 @@ class TestRetailAIRoster(unittest.TestCase):
             shop_rules=rules,
             holiday_ctx=week_holiday_context(week),
         )
-        # s1 must NEVER stack 5 redundant workers on Sat/Sun (2027-01-02 / 2027-01-03), and s2 (2-person shop) stays cleanly at 2!
+        # s1 must stay cleanly at 3 (zero redundant 4-5 staff pile-ups!), and s2 (2-person shop) stays cleanly at 2!
         for iso in ("2027-01-02", "2027-01-03"):
             s1_cnt = sum(1 for s in res["shifts"] if s["work_date"] == iso and s["shop_code"] == self.s1 and not is_leave_text(s["shift_text"]))
             s2_cnt = sum(1 for s in res["shifts"] if s["work_date"] == iso and s["shop_code"] == self.s2 and not is_leave_text(s["shift_text"]))
-            self.assertLessEqual(s1_cnt, 4, f"{iso} s1 should never pile up all 5 workers, got {s1_cnt}")
+            self.assertEqual(s1_cnt, 3, f"{iso} s1 should stay cleanly at 3, got {s1_cnt}")
             self.assertEqual(s2_cnt, 2, f"{iso} s2 should stay cleanly at 2, got {s2_cnt}")
-        # Newcomer N01 stays at 1 rest day; s1 travelers sub at s2 so BOTH s2 local staff get 2 rest days (4 total)!
+        # Newcomer N01 stays at 1 rest day; s1 travelers sub at s2 so s2 local staff clear their rest balance (>= 4 rest days)!
         n01_rests = sum(1 for s in res["shifts"] if s["employee_no"] == "N01" and is_leave_text(s["shift_text"]))
         s2_rests = sum(1 for s in res["shifts"] if s["employee_no"] in {"S2A", "S2B"} and is_leave_text(s["shift_text"]))
         self.assertEqual(n01_rests, 1)
-        self.assertEqual(s2_rests, 4)
+        self.assertGreaterEqual(s2_rests, 4)
 
     def test_newcomer_pm_only_and_travel_polarity_and_plan_b(self):
         from payroll.roster.solver import solve_retail_schedule
