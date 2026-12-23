@@ -1291,6 +1291,8 @@ def solve_retail_schedule(
                 0 if x["employee_no"] in set(constraints.get("prefer_extra_off") or []) else 1,
                 # Local staff (6 base rest days/mo) prioritized ahead of mainland (4 base days/mo)
                 1 if (x.get("balance") or {}).get("scheme") == "rent" else 0,
+                # Staying colleagues prioritized ahead of departing staff (resigning soon) for extra rest
+                1 if x.get("leave_date") else 0,
                 # Fair distribution: staff with fewer rest days so far THIS week go first
                 len(planned_rest[x["employee_no"]]),
                 # Last-week fairness: colleagues who did NOT get double rest / annual leave last week go FIRST!
@@ -1498,6 +1500,7 @@ def solve_retail_schedule(
                 score = (
                     t_rest_cnt,
                     1 if t_is_ml else 0,
+                    1 if tp.get("leave_date") else 0,
                     int(tp.get("prev_week_fairness_tier") or 0),
                     int(tp.get("prev_week_off_days") or 0),
                     0 if (prev_iso and prev_iso in planned_rest[t_emp]) else 1,
@@ -2068,9 +2071,6 @@ def solve_retail_schedule(
                         continue
                     saved_rm = dict(assign[(emp_rm, iso_q)])
                     for target_sc in cand_ts:
-                        pat_rm = (p_rm.get("cross_shop_patterns") or {}).get(target_sc) or {}
-                        if pat_rm.get("prefer_partial") and excess < 2:
-                            continue
                         for (t_emp, t_iso), t_entry in list(assign.items()):
                             if t_iso != iso_q or t_entry["shop_code"] != target_sc or t_entry.get("split_shop"):
                                 continue
@@ -2084,6 +2084,9 @@ def solve_retail_schedule(
                             t_is_ml = t_bal.get("scheme") == "rent"
                             t_rc = _cur_rest_days_count(t_emp)
                             if t_rc >= rest_cap_tier:
+                                continue
+                            # Never grant a 3rd auto rest day to departing staff (give extra rest to staying staff!)
+                            if t_rc >= 2 and tp.get("leave_date"):
                                 continue
                             if t_rc >= 1 and (tp.get("is_recent_newcomer") or (t_is_ml and t_rc >= 2)):
                                 continue
@@ -2144,6 +2147,7 @@ def solve_retail_schedule(
                             cand_key = (
                                 t_rc,
                                 1 if t_is_ml else 0,
+                                1 if tp.get("leave_date") else 0,
                                 adj_bonus,
                                 int(tp.get("prev_week_fairness_tier") or 0),
                                 -t_rem,
@@ -2262,6 +2266,9 @@ def solve_retail_schedule(
                 rem_rm = float(bal_rm.get("rest_remaining") or 0.0)
                 if is_ml:
                     eligible_off = (rc_rm < 2 and (rem_rm - rc_rm) >= 2.0)
+                elif p_rm.get("leave_date"):
+                    # Departing staff capped at max 2 auto rest days/week (give 3rd day to staying colleagues!)
+                    eligible_off = (rc_rm < 2 and (rem_rm - rc_rm) >= 1.0)
                 else:
                     eligible_off = (rc_rm < 3 and (rem_rm - rc_rm) >= 1.0)
                 if eligible_off:
@@ -2272,6 +2279,7 @@ def solve_retail_schedule(
                     ) else 1
                     cand_k = (
                         1 if is_ml else 0,
+                        1 if p_rm.get("leave_date") else 0,
                         rc_rm,
                         adj_b,
                         int(p_rm.get("prev_week_fairness_tier") or 0),

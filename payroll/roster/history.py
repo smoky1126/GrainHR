@@ -709,8 +709,8 @@ def build_staff_profiles(people, week_dates, *, staff_df=None, rules_by_shop=Non
         if emp in travel_overrides:
             cross_shops = [s for s in travel_overrides[emp] if s != home]
         else:
-            # Require >= 2 shifts at another shop over the past ~2 months (filters out 1-off emergencies)
-            min_travel = 2 if recent_work_days >= 10 else 1
+            # Require >= 3 shifts at another shop over the past ~2 months for regulars (filters out 1-weekend one-offs)
+            min_travel = 3 if recent_work_days >= 15 else (2 if recent_work_days >= 8 else 1)
             cross_shops = [s for s, cnt in travel_shop_counts.most_common(5) if s != home and cnt >= min_travel]
 
         cross_shop_patterns = {}
