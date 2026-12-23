@@ -116,9 +116,35 @@ def db_path():
     return base / "roster.db"
 
 
+def _roster_watermark(path):
+    """Return (max_updated_timestamp, 0, shift_row_count) for cross-machine roster coherence."""
+    with closing(sqlite3.connect(str(path), timeout=10.0)) as conn:
+        tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+        if "shifts" not in tables:
+            return ("", 0, 0)
+        max_ts = ""
+        cnt = int(conn.execute("SELECT COUNT(*) FROM shifts").fetchone()[0] or 0)
+        for tbl in ("shifts", "roster_rules", "ot_bank_adjustments", "roster_week_notes"):
+            if tbl in tables:
+                ts = conn.execute(f"SELECT COALESCE(MAX(updated_at), '') FROM {tbl}").fetchone()[0]
+                if str(ts or "") > max_ts:
+                    max_ts = str(ts)
+        return (max_ts, 0, cnt)
+
+
 def _connect():
     path = db_path()
     path.parent.mkdir(parents=True, exist_ok=True)
+    from payroll.core.db_sync import pull_if_newer
+
+    pull_if_newer(
+        "roster",
+        path,
+        _roster_watermark,
+        fallback_backup_dir=home() / "data" / "roster_db_backups",
+        fallback_glob="roster_*.db",
+        env_overrides=("GRAINHR_ROSTER_DB",),
+    )
     db = sqlite3.connect(str(path), timeout=20.0)
     db.row_factory = sqlite3.Row
     db.execute("PRAGMA journal_mode=WAL")
@@ -127,10 +153,23 @@ def _connect():
 
 
 def snapshot_if_due():
-    """Backup roster.db once per day to PAYROLL_HOME/data/roster_db_backups/ (keep 30 days)."""
+    """Push canonical Drive sync copy + backup roster.db once per day to PAYROLL_HOME/data/roster_db_backups/."""
     src = db_path()
     if not src.exists():
         return None
+    try:
+        from payroll.core.db_sync import schedule_push
+
+        schedule_push(
+            "roster",
+            src,
+            _roster_watermark,
+            delay_s=1.5,
+            updated_by=actor(),
+            env_overrides=("GRAINHR_ROSTER_DB",),
+        )
+    except Exception:
+        pass
     try:
         dest_dir = home() / "data" / "roster_db_backups"
         dest_dir.mkdir(parents=True, exist_ok=True)

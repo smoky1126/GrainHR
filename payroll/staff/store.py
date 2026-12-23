@@ -42,9 +42,52 @@ def db_path():
     return Path.home() / ".local" / "share" / "grainhr" / "staff.db"
 
 
+def _staff_watermark(path):
+    """Return (max_updated_timestamp, revision, staff_row_count) for cross-machine sync coherence."""
+    db = sqlite3.connect(str(path), timeout=10.0)
+    try:
+        tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+        if "staff" not in tables:
+            return ("", 0, 0)
+        row = db.execute("SELECT COALESCE(MAX(updated_at), ''), COUNT(*) FROM staff").fetchone()
+        max_ts = str(row[0] or "")
+        cnt = int(row[1] or 0)
+        if "changes" in tables:
+            c_ts = db.execute("SELECT COALESCE(MAX(time), '') FROM changes").fetchone()[0]
+            if str(c_ts or "") > max_ts:
+                max_ts = str(c_ts)
+        rev = 0
+        if "meta" in tables:
+            m = db.execute("SELECT value FROM meta WHERE key = 'revision'").fetchone()
+            if m and m[0]:
+                try:
+                    rev = int(m[0])
+                except (TypeError, ValueError):
+                    rev = 0
+        return (max_ts, rev, cnt)
+    finally:
+        db.close()
+
+
 def _open():
     path = db_path()
     path.parent.mkdir(parents=True, exist_ok=True)
+    from payroll.core.db_sync import pull_if_newer
+
+    pulled = pull_if_newer(
+        "staff",
+        path,
+        _staff_watermark,
+        fallback_backup_dir=snapshot_dir(),
+        fallback_glob="staff_*.db",
+        env_overrides=("GRAINHR_DB", "PAYROLL_STAFF"),
+    )
+    if pulled:
+        try:
+            from payroll.staff.staff import clear_staff_cache
+            clear_staff_cache()
+        except Exception:
+            pass
     db = sqlite3.connect(path, timeout=30, isolation_level=None)
     db.row_factory = sqlite3.Row
     db.execute("PRAGMA journal_mode=WAL")
@@ -694,9 +737,23 @@ def list_snapshots():
 
 
 def snapshot_if_due():
-    """Copy the database onto the payroll drive at most once a day. Keep 30."""
+    """Push canonical Drive sync copy + keep daily 30-day backups on the payroll drive."""
     try:
-        _snapshot_if_due()
+        from payroll.core.db_sync import schedule_push
+        from payroll.core.settings import actor
+
+        schedule_push(
+            "staff",
+            db_path(),
+            _staff_watermark,
+            delay_s=0.3,
+            updated_by=actor(),
+            env_overrides=("GRAINHR_DB", "PAYROLL_STAFF"),
+        )
+    except Exception:
+        pass
+    try:
+        return _snapshot_if_due()
     except (OSError, sqlite3.Error):
         return None
 
