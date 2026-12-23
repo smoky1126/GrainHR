@@ -1364,41 +1364,106 @@ def solve_retail_schedule(
                 if best_swap is None or swap_score < best_swap[0]:
                     best_swap = (swap_score, t_emp, home, t_entry["shift_text"])
 
-            # Step 2: Cross-shop swap ONLY when a colleague at a travel shop literally has 0 rest days all week!
+            # Step 2: Cross-shop holiday-cover swap!
+            # - If home shop still has room (< home_min), ONLY travel when a colleague at a travel shop has 0 rest days.
+            # - If home shop is ALREADY at/above target (home_cur >= home_min, e.g. JD already 3/3 and about to stack
+            #   a redundant 4th or 5th person!), let a proven traveler sub at a travel shop so a local colleague there
+            #   can take a 1st OR 2nd rest day (respecting newcomer cap & rest balance) instead of overstaffing home!
+            home_min_today = max(1, _min_for_day(shop_rules.get(home, {}), dtype) + extra_need.get((home, iso), 0))
+            home_cur_today = sum(
+                1 for (_oe, _od), _oe_r in assign.items()
+                if _od == iso and not is_leave_text(_oe_r["shift_text"])
+                and (_oe_r["shop_code"] == home or _oe_r.get("split_shop") == home)
+            )
+            home_is_full = home_cur_today >= home_min_today
+
+            def _cross_holiday_target_score(traveler_p, target_sc, t_emp, t_entry, *, allow_second_rest):
+                if t_entry["shop_code"] != target_sc or t_entry.get("split_shop"):
+                    return None
+                if (t_emp, iso) in hard_locked or is_leave_text(t_entry["shift_text"]):
+                    return None
+                tp = by_emp.get(t_emp)
+                if not tp or tp["is_pt"]:
+                    return None
+                t_bal = tp.get("balance") or {}
+                t_rem = float(t_bal.get("rest_remaining") or 0.0)
+                t_is_ml = t_bal.get("scheme") == "rent"
+                t_rest_cnt = len(planned_rest[t_emp])
+                t_rem_after = t_rem - t_rest_cnt
+                t_is_newcomer = bool(tp.get("is_recent_newcomer"))
+                if t_rest_cnt == 0:
+                    can_take = True
+                elif allow_second_rest and t_rest_cnt == 1 and not t_is_newcomer:
+                    can_take = (t_rem_after >= (2.0 if t_is_ml else 1.0))
+                else:
+                    can_take = False
+                if not can_take:
+                    return None
+                t_pol = shift_polarity(t_entry["shift_text"], t_entry.get("split_end") or "")
+                tr_id = traveler_p["employee_no"]
+                target_bridge = None
+                if not _can_work_polarity(tr_id, idx, t_pol, ordered_isos, assign, traveler_p.get("prev_streak_end"), max_streak=6):
+                    # Target-shop polarity bridge: if another non-locked teammate at `target_sc` (e.g. just off rest!)
+                    # can cover `t_emp`'s polarity while `traveler_p` covers that teammate's polarity, do both cleanly!
+                    for (tb_emp, tb_iso), tb_entry in list(assign.items()):
+                        if tb_iso != iso or tb_emp == t_emp or tb_entry["shop_code"] != target_sc or tb_entry.get("split_shop"):
+                            continue
+                        if (tb_emp, iso) in hard_locked or is_leave_text(tb_entry["shift_text"]):
+                            continue
+                        tbp = by_emp.get(tb_emp)
+                        if not tbp or tbp["is_pt"]:
+                            continue
+                        tb_pol = shift_polarity(tb_entry["shift_text"], tb_entry.get("split_end") or "")
+                        if not _can_work_polarity(tr_id, idx, tb_pol, ordered_isos, assign, traveler_p.get("prev_streak_end"), max_streak=6):
+                            continue
+                        saved_tb = assign.pop((tb_emp, iso))
+                        ok_tb = _can_work_polarity(tb_emp, idx, t_pol, ordered_isos, assign, tbp.get("prev_streak_end"), max_streak=6)
+                        assign[(tb_emp, iso)] = saved_tb
+                        if ok_tb:
+                            target_bridge = (tb_emp, saved_tb["shift_text"])
+                            break
+                    if target_bridge is None:
+                        return None
+                pat = (traveler_p.get("cross_shop_patterns") or {}).get(target_sc) or {}
+                freq = int(pat.get("recent_count") or 0)
+                t_targets = traveler_p.get("cross_shop_history") or []
+                score = (
+                    t_rest_cnt,
+                    1 if t_is_ml else 0,
+                    int(tp.get("prev_week_fairness_tier") or 0),
+                    int(tp.get("prev_week_off_days") or 0),
+                    0 if (prev_iso and prev_iso in planned_rest[t_emp]) else 1,
+                    -t_rem,
+                    -freq,
+                    0 if target_bridge is None else 1,
+                    t_targets.index(target_sc) if target_sc in t_targets else 99,
+                )
+                return score, target_bridge
+
             travel_targets = p.get("cross_shop_history") or []
+            best_target_bridge = None
             if best_swap is None and travel_targets:
                 for target_sc in travel_targets:
-                    pat = (p.get("cross_shop_patterns") or {}).get(target_sc) or {}
-                    freq = int(pat.get("recent_count") or 0)
+                    if target_sc not in shop_rules:
+                        continue
                     for (t_emp, t_iso), t_entry in list(assign.items()):
-                        if t_iso != iso or t_entry["shop_code"] != target_sc or t_entry.get("split_shop"):
+                        if t_iso != iso:
                             continue
-                        if (t_emp, iso) in hard_locked or is_leave_text(t_entry["shift_text"]):
-                            continue
-                        tp = by_emp.get(t_emp)
-                        if not tp or tp["is_pt"]:
-                            continue
-                        t_rest_cnt = len(planned_rest[t_emp])
-                        if t_rest_cnt > 0:
-                            continue  # Only 調店 if necessary (target colleague has 0 rest days!)
-                        t_pol = shift_polarity(t_entry["shift_text"], t_entry.get("split_end") or "")
-                        if not _can_work_polarity(emp, idx, t_pol, ordered_isos, assign, p.get("prev_streak_end"), max_streak=6):
-                            continue
-                        t_bal = tp.get("balance") or {}
-                        t_rem = float(t_bal.get("rest_remaining") or 0.0)
-                        swap_score = (
-                            0,
-                            1 if t_bal.get("scheme") == "rent" else 0,
-                            -freq,
-                            -t_rem,
-                            travel_targets.index(target_sc),
-                        )
-                        if best_swap is None or swap_score < best_swap[0]:
-                            best_swap = (swap_score, t_emp, target_sc, t_entry["shift_text"])
+                        res_t = _cross_holiday_target_score(p, target_sc, t_emp, t_entry, allow_second_rest=home_is_full)
+                        if res_t is not None:
+                            sc_key, t_bridge = res_t
+                            if best_swap is None or sc_key < best_swap[0]:
+                                best_swap = (sc_key, t_emp, target_sc, t_entry["shift_text"])
+                                best_target_bridge = t_bridge
 
             if best_swap is not None:
                 _sc_val, t_emp, target_sc, t_shift = best_swap
-                _put(emp, iso, target_sc, t_shift)
+                if best_target_bridge is not None:
+                    tb_emp, tb_shift = best_target_bridge
+                    _put(tb_emp, iso, target_sc, t_shift)
+                    _put(emp, iso, target_sc, tb_shift)
+                else:
+                    _put(emp, iso, target_sc, t_shift)
                 ft_work_count[emp] += 1
                 _put(t_emp, iso, by_emp[t_emp]["home_shop"], "休假")
                 planned_rest[t_emp].add(iso)
@@ -1406,6 +1471,173 @@ def solve_retail_schedule(
                 subbed_for_holiday = True
             if subbed_for_holiday:
                 continue
+
+            # Step 2b (2-Step Home-to-Traveler Swap when home is ALREADY full & `emp` is a non-traveler!):
+            # E.g. JD already has 3/3 staff working (including traveler 劉海洋 or Carol), and a non-traveler
+            # (e.g. Sherry / Ning / newcomer) is left over -> non-traveler takes the traveler's JD shift
+            # (directly, or via a home teammate who just rested and can cover the traveler's polarity!),
+            # and the freed traveler subs at WC / HKU / TW so a local colleague there gets a 1st or 2nd rest day!
+            if home_is_full:
+                best_two_step = None
+                for (tr_emp, tr_iso), tr_entry in list(assign.items()):
+                    if tr_iso != iso or tr_entry["shop_code"] != home or tr_entry.get("split_shop"):
+                        continue
+                    if (tr_emp, iso) in hard_locked or is_leave_text(tr_entry["shift_text"]):
+                        continue
+                    tr_p = by_emp.get(tr_emp)
+                    if not tr_p or tr_p["is_pt"]:
+                        continue
+                    tr_targets = [tsc for tsc in (tr_p.get("cross_shop_history") or []) if tsc in shop_rules and tsc != home]
+                    if not tr_targets:
+                        continue
+                    tr_pol = shift_polarity(tr_entry["shift_text"], tr_entry.get("split_end") or "")
+                    # Either `emp` directly covers `tr_emp`'s shift at home, OR a home teammate `mid_emp`
+                    # (e.g. just came off rest!) covers `tr_emp`'s shift while `emp` covers `mid_emp`'s shift.
+                    bridge_mid = None
+                    if not _can_work_polarity(emp, idx, tr_pol, ordered_isos, assign, p.get("prev_streak_end"), max_streak=6):
+                        for (m_emp, m_iso), m_entry in list(assign.items()):
+                            if m_iso != iso or m_emp == tr_emp or m_entry["shop_code"] != home or m_entry.get("split_shop"):
+                                continue
+                            if (m_emp, iso) in hard_locked or is_leave_text(m_entry["shift_text"]):
+                                continue
+                            mp = by_emp.get(m_emp)
+                            if not mp or mp["is_pt"]:
+                                continue
+                            m_pol = shift_polarity(m_entry["shift_text"], m_entry.get("split_end") or "")
+                            if not _can_work_polarity(emp, idx, m_pol, ordered_isos, assign, p.get("prev_streak_end"), max_streak=6):
+                                continue
+                            saved_m = assign.pop((m_emp, iso))
+                            ok_m = _can_work_polarity(m_emp, idx, tr_pol, ordered_isos, assign, mp.get("prev_streak_end"), max_streak=6)
+                            assign[(m_emp, iso)] = saved_m
+                            if ok_m:
+                                bridge_mid = (m_emp, saved_m["shift_text"])
+                                break
+                        if bridge_mid is None:
+                            continue
+                    saved_tr = assign.pop((tr_emp, iso))
+                    for target_sc in tr_targets:
+                        for (t_emp, t_iso), t_entry in list(assign.items()):
+                            if t_iso != iso:
+                                continue
+                            res_t = _cross_holiday_target_score(tr_p, target_sc, t_emp, t_entry, allow_second_rest=True)
+                            if res_t is not None:
+                                sc_key, t_bridge = res_t
+                                if best_two_step is None or sc_key < best_two_step[0]:
+                                    best_two_step = (sc_key, tr_emp, saved_tr["shift_text"], t_emp, target_sc, t_entry["shift_text"], bridge_mid, t_bridge)
+                    assign[(tr_emp, iso)] = saved_tr
+                if best_two_step is not None:
+                    _ts_k, tr_emp, tr_shift, t_emp, target_sc, t_shift, bridge_mid, t_bridge = best_two_step
+                    if bridge_mid is not None:
+                        m_emp, m_shift = bridge_mid
+                        _put(m_emp, iso, home, tr_shift)
+                        _put(emp, iso, home, m_shift)
+                    else:
+                        _put(emp, iso, home, tr_shift)
+                    ft_work_count[emp] += 1
+                    if t_bridge is not None:
+                        tb_emp, tb_shift = t_bridge
+                        _put(tb_emp, iso, target_sc, t_shift)
+                        _put(tr_emp, iso, target_sc, tb_shift)
+                    else:
+                        _put(tr_emp, iso, target_sc, t_shift)
+                    _put(t_emp, iso, by_emp[t_emp]["home_shop"], "休假")
+                    planned_rest[t_emp].add(iso)
+                    ft_work_count[t_emp] = max(0, ft_work_count[t_emp] - 1)
+                    continue
+
+            # Step 2c (Redundancy Overflow Rebalance): If home ALREADY exceeds target (home_cur > home_min, e.g.
+            # 4 people already in a 3-person shop and about to pile a 5th!) and every travel-shop colleague already
+            # maxed out rest days, send a proven traveler (directly or via 2-step home swap) to reinforce a tighter
+            # multi-staff travel shop (t_min >= 3 or under-target; never bloat a 2-person shop like HKU to 3!)
+            if home_cur_today > home_min_today:
+                home_excess = home_cur_today - home_min_today
+
+                def _pick_reinforce_slot(traveler_p, target_sc):
+                    t_rule = shop_rules.get(target_sc) or {}
+                    t_slots = _slots_for_day(t_rule, dtype)
+                    t_max_am = max(1, sum(1 for sl in t_slots if _slot_polarity(sl) == "AM"))
+                    t_cur_am = sum(
+                        1 for (_oe, _od), _oe_r in assign.items()
+                        if _od == iso and _oe_r["shop_code"] == target_sc and not is_leave_text(_oe_r["shift_text"])
+                        and shift_polarity(_oe_r["shift_text"], "" if _oe_r.get("split_shop") else (_oe_r.get("split_end") or "")) == "AM"
+                    )
+                    cand_sl = [sl for sl in t_slots if not (_slot_polarity(sl) == "AM" and t_cur_am >= t_max_am)]
+                    tr_id = traveler_p["employee_no"]
+                    w_pol = target_pol.get(tr_id, "PM")
+                    for sl in sorted(cand_sl, key=lambda s: 0 if _slot_polarity(s) == w_pol else 1):
+                        spol = _slot_polarity(sl)
+                        ft_t = _ft_time_for_slot(t_rule, dtype, sl)
+                        if _can_work_polarity(tr_id, idx, spol, ordered_isos, assign, traveler_p.get("prev_streak_end"), max_streak=6):
+                            return ft_t
+                    return ""
+
+                rebalanced = False
+                # Direct traveler reinforcement
+                if travel_targets:
+                    best_re = None
+                    for target_sc in travel_targets:
+                        if target_sc not in shop_rules or target_sc == home:
+                            continue
+                        t_min = max(1, _min_for_day(shop_rules[target_sc], dtype) + extra_need.get((target_sc, iso), 0))
+                        t_cur = sum(
+                            1 for (_oe, _od), _oe_r in assign.items()
+                            if _od == iso and not is_leave_text(_oe_r["shift_text"])
+                            and (_oe_r["shop_code"] == target_sc or _oe_r.get("split_shop") == target_sc)
+                        )
+                        if (t_cur - t_min) >= home_excess or (t_min <= 2 and t_cur >= t_min):
+                            continue
+                        ft_t = _pick_reinforce_slot(p, target_sc)
+                        if ft_t:
+                            pat = (p.get("cross_shop_patterns") or {}).get(target_sc) or {}
+                            key = (t_cur - t_min, -int(pat.get("recent_count") or 0), travel_targets.index(target_sc))
+                            if best_re is None or key < best_re[0]:
+                                best_re = (key, target_sc, ft_t)
+                    if best_re is not None:
+                        _put(emp, iso, best_re[1], best_re[2])
+                        ft_work_count[emp] += 1
+                        rebalanced = True
+                # 2-step home-to-traveler reinforcement if emp is non-traveler
+                if not rebalanced:
+                    best_re2 = None
+                    for (tr_emp, tr_iso), tr_entry in list(assign.items()):
+                        if tr_iso != iso or tr_entry["shop_code"] != home or tr_entry.get("split_shop"):
+                            continue
+                        if (tr_emp, iso) in hard_locked or is_leave_text(tr_entry["shift_text"]):
+                            continue
+                        tr_p = by_emp.get(tr_emp)
+                        if not tr_p or tr_p["is_pt"]:
+                            continue
+                        tr_targets = [tsc for tsc in (tr_p.get("cross_shop_history") or []) if tsc in shop_rules and tsc != home]
+                        if not tr_targets:
+                            continue
+                        tr_pol = shift_polarity(tr_entry["shift_text"], tr_entry.get("split_end") or "")
+                        if not _can_work_polarity(emp, idx, tr_pol, ordered_isos, assign, p.get("prev_streak_end"), max_streak=6):
+                            continue
+                        saved_tr = assign.pop((tr_emp, iso))
+                        for target_sc in tr_targets:
+                            t_min = max(1, _min_for_day(shop_rules[target_sc], dtype) + extra_need.get((target_sc, iso), 0))
+                            t_cur = sum(
+                                1 for (_oe, _od), _oe_r in assign.items()
+                                if _od == iso and not is_leave_text(_oe_r["shift_text"])
+                                and (_oe_r["shop_code"] == target_sc or _oe_r.get("split_shop") == target_sc)
+                            )
+                            if (t_cur - t_min) >= home_excess or (t_min <= 2 and t_cur >= t_min):
+                                continue
+                            ft_t = _pick_reinforce_slot(tr_p, target_sc)
+                            if ft_t:
+                                pat = (tr_p.get("cross_shop_patterns") or {}).get(target_sc) or {}
+                                key = (t_cur - t_min, -int(pat.get("recent_count") or 0), tr_targets.index(target_sc))
+                                if best_re2 is None or key < best_re2[0]:
+                                    best_re2 = (key, tr_emp, saved_tr["shift_text"], target_sc, ft_t)
+                        assign[(tr_emp, iso)] = saved_tr
+                    if best_re2 is not None:
+                        _k2, tr_emp, tr_shift, target_sc, ft_t = best_re2
+                        _put(emp, iso, home, tr_shift)
+                        ft_work_count[emp] += 1
+                        _put(tr_emp, iso, target_sc, ft_t)
+                        rebalanced = True
+                if rebalanced:
+                    continue
 
             # Otherwise assign them a helpful shift at their home shop (respecting target_pol, max AM cap & continuity!)
             # NEVER stack a 2nd morning shift onto a 1-AM shop (e.g. TW / JD / TKS / HKU, or WC on Sat/Sun/PH)!

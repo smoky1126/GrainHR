@@ -459,6 +459,104 @@ class TestRetailAIRoster(unittest.TestCase):
         self.assertEqual(rpt999_shifts, [])
         self.assertGreater(len(r002_s2), 0)
 
+    def test_overstaffed_shop_sends_traveler_to_sub_for_second_rest(self):
+        from payroll.roster.solver import solve_retail_schedule
+        from payroll.roster.store import is_leave_text
+
+        week = full_week_dates(date(2026, 12, 28))
+        slots_3 = [
+            {"role": "am", "time": "08:15-17:45"},
+            {"role": "pm", "time": "11:45-21:15"},
+            {"role": "pm", "time": "11:45-21:15"},
+        ]
+        slots_2 = [
+            {"role": "am", "time": "08:45-18:15"},
+            {"role": "pm", "time": "11:15-20:45"},
+        ]
+        rules = {
+            self.s1: {
+                "min_weekday": 3, "min_sat": 3, "min_sun": 3, "min_ph": 3,
+                "weekday_slots": slots_3, "sat_slots": slots_3, "sun_slots": slots_3, "ph_slots": slots_3,
+                "comp_shifts": [], "ot_delta_overrides": {}, "extra_notes": "",
+            },
+            self.s2: {
+                "min_weekday": 2, "min_sat": 2, "min_sun": 2, "min_ph": 2,
+                "weekday_slots": slots_2, "sat_slots": slots_2, "sun_slots": slots_2, "ph_slots": slots_2,
+                "comp_shifts": [], "ot_delta_overrides": {}, "extra_notes": "",
+            },
+        }
+        # s1 has 5 FT (only needs 3!): 1 mainland traveler to s2, 1 local traveler to s2, 2 local non-travelers, 1 newcomer (<1mo)
+        # s2 has 2 local FT with generous remaining rest days who should receive 2nd rest days when s1 has weekend surplus!
+        profiles = [
+            {
+                "employee_no": "M01", "display_name": "支援甲", "roster_name": "支援甲",
+                "is_pt": False, "home_shop": self.s1, "cross_shop_history": [self.s2], "recent_work_days": 40,
+                "stable_rest_weekdays": ["Mon"], "last_week_polarity": "AM",
+                "prev_streak_end": {"last_work_date": "", "last_polarity": "", "consecutive_days": 0},
+                "balance": {"rest_remaining": 1.0, "ot_balance": 0.0, "scheme": "rent"},
+            },
+            {
+                "employee_no": "L01", "display_name": "支援乙", "roster_name": "支援乙",
+                "is_pt": False, "home_shop": self.s1, "cross_shop_history": [self.s2], "recent_work_days": 40,
+                "stable_rest_weekdays": ["Tue"], "last_week_polarity": "PM",
+                "prev_streak_end": {"last_work_date": "", "last_polarity": "", "consecutive_days": 0},
+                "balance": {"rest_remaining": 4.0, "ot_balance": 0.0, "scheme": "mpf"},
+            },
+            {
+                "employee_no": "L02", "display_name": "本地丙", "roster_name": "本地丙",
+                "is_pt": False, "home_shop": self.s1, "cross_shop_history": [], "recent_work_days": 40,
+                "stable_rest_weekdays": ["Wed"], "last_week_polarity": "AM",
+                "prev_streak_end": {"last_work_date": "", "last_polarity": "", "consecutive_days": 0},
+                "balance": {"rest_remaining": 4.0, "ot_balance": 0.0, "scheme": "mpf"},
+            },
+            {
+                "employee_no": "L03", "display_name": "本地丁", "roster_name": "本地丁",
+                "is_pt": False, "home_shop": self.s1, "cross_shop_history": [], "recent_work_days": 40,
+                "stable_rest_weekdays": ["Thu"], "last_week_polarity": "AM",
+                "prev_streak_end": {"last_work_date": "", "last_polarity": "", "consecutive_days": 0},
+                "balance": {"rest_remaining": 4.0, "ot_balance": 0.0, "scheme": "mpf"},
+            },
+            {
+                "employee_no": "N01", "display_name": "新人戊", "roster_name": "新人戊",
+                "is_pt": False, "home_shop": self.s1, "cross_shop_history": [], "recent_work_days": 10,
+                "is_recent_newcomer": True, "stable_rest_weekdays": ["Fri"], "last_week_polarity": "AM",
+                "prev_streak_end": {"last_work_date": "", "last_polarity": "", "consecutive_days": 0},
+                "balance": {"rest_remaining": 3.0, "ot_balance": 0.0, "scheme": "mpf"},
+            },
+            {
+                "employee_no": "S2A", "display_name": "二店甲", "roster_name": "二店甲",
+                "is_pt": False, "home_shop": self.s2, "cross_shop_history": [], "recent_work_days": 40,
+                "stable_rest_weekdays": ["Mon"], "last_week_polarity": "PM",
+                "prev_streak_end": {"last_work_date": "", "last_polarity": "", "consecutive_days": 0},
+                "balance": {"rest_remaining": 5.0, "ot_balance": 0.0, "scheme": "mpf"},
+            },
+            {
+                "employee_no": "S2B", "display_name": "二店乙", "roster_name": "二店乙",
+                "is_pt": False, "home_shop": self.s2, "cross_shop_history": [], "recent_work_days": 40,
+                "stable_rest_weekdays": ["Tue"], "last_week_polarity": "AM",
+                "prev_streak_end": {"last_work_date": "", "last_polarity": "", "consecutive_days": 0},
+                "balance": {"rest_remaining": 5.0, "ot_balance": 0.0, "scheme": "mpf"},
+            },
+        ]
+        res = solve_retail_schedule(
+            week_dates=week,
+            staff_profiles=profiles,
+            locked_cells={},
+            shop_rules=rules,
+            holiday_ctx=week_holiday_context(week),
+        )
+        # s1 must NEVER stack 5 redundant workers on Sat/Sun (2027-01-02 / 2027-01-03), and s2 (2-person shop) stays cleanly at 2!
+        for iso in ("2027-01-02", "2027-01-03"):
+            s1_cnt = sum(1 for s in res["shifts"] if s["work_date"] == iso and s["shop_code"] == self.s1 and not is_leave_text(s["shift_text"]))
+            s2_cnt = sum(1 for s in res["shifts"] if s["work_date"] == iso and s["shop_code"] == self.s2 and not is_leave_text(s["shift_text"]))
+            self.assertLessEqual(s1_cnt, 4, f"{iso} s1 should never pile up all 5 workers, got {s1_cnt}")
+            self.assertEqual(s2_cnt, 2, f"{iso} s2 should stay cleanly at 2, got {s2_cnt}")
+        # Newcomer N01 stays at 1 rest day; s1 travelers sub at s2 so BOTH s2 local staff get 2 rest days (4 total)!
+        n01_rests = sum(1 for s in res["shifts"] if s["employee_no"] == "N01" and is_leave_text(s["shift_text"]))
+        s2_rests = sum(1 for s in res["shifts"] if s["employee_no"] in {"S2A", "S2B"} and is_leave_text(s["shift_text"]))
+        self.assertEqual(n01_rests, 1)
+        self.assertEqual(s2_rests, 4)
+
     def test_roster_ui_renders_ai_button_for_hr_and_admin(self):
         from streamlit.testing.v1 import AppTest
 
