@@ -391,8 +391,14 @@ def page_roster():
     shop_codes = [c for c, _ in pool_shop_list]
     shop_labels = dict(pool_shop_list)
 
-    # Active staff with real usual shop detected from last 3 months (resigned excluded)
-    all_people = active_staff_roster(staff_df, ref_year=info["year"], ref_month=info["month"], lookback_months=3)
+    # Active staff for this week (staff resigning later in/after this week stay visible until their last day!)
+    all_people = active_staff_roster(
+        staff_df,
+        ref_year=info["year"],
+        ref_month=info["month"],
+        lookback_months=3,
+        week_start=week_dates[0],
+    )
     pool_people = [p for p in all_people if p["pool"] == pool]
 
     # Row 2: Shop selector pills
@@ -575,6 +581,12 @@ def page_roster():
             tag_bits = []
             if person["is_pt"]:
                 tag_bits.append("兼職")
+            if person.get("leave_date"):
+                try:
+                    ld = date.fromisoformat(person["leave_date"])
+                    tag_bits.append(f"{ld.month}/{ld.day}離職")
+                except ValueError:
+                    pass
             if focus_shop and home and home != focus_shop:
                 tag_bits.append(f"原{short_shop_name(home)}")
             elif not focus_shop and home and multi_shop:

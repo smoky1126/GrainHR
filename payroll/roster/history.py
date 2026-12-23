@@ -779,6 +779,7 @@ def build_staff_profiles(people, week_dates, *, staff_df=None, rules_by_shop=Non
                 "display_name": person["display_name"],
                 "roster_name": person["roster_name"],
                 "is_pt": bool(person.get("is_pt")),
+                "leave_date": str(person.get("leave_date") or "").strip(),
                 "home_shop": home,
                 "cross_shop_history": cross_shops,
                 "cross_shop_patterns": cross_shop_patterns,

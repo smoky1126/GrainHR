@@ -233,6 +233,14 @@ def solve_retail_schedule(
 
     assign = {}
     hard_locked = set()
+    # Any date strictly after a staff's scheduled `leave_date` (e.g. resigning Jan 6 -> Jan 7+ off-limits!)
+    departed_cells = {
+        (p["employee_no"], iso)
+        for p in staff_profiles
+        if str(p.get("leave_date") or "").strip()
+        for iso in ordered_isos
+        if iso > str(p["leave_date"]).strip()[:10]
+    }
 
     def _put(emp, iso, shop_code, shift_text, *, split_shop="", split_end="", note="", lock=False):
         p = by_emp[emp]
@@ -267,7 +275,7 @@ def solve_retail_schedule(
             )
 
     # 2. Apply structured constraints parsed from Mom's Cantonese notes (without breaking pre-locked cells)
-    pt_blocked = set()
+    pt_blocked = set(departed_cells)
     for item in constraints.get("force_off") or []:
         emp = str(item.get("employee_no") or "").strip()
         iso = str(item.get("work_date") or "").strip()[:10]
@@ -494,7 +502,7 @@ def solve_retail_schedule(
         home_ft_cnt = sum(1 for x in ft_profiles if x["home_shop"] == home)
         candidates = []
         for idx, iso in enumerate(ordered_isos):
-            if (emp, iso) in assign:
+            if (emp, iso) in assign or (emp, iso) in departed_cells:
                 continue
             if idx > max_first_rest:
                 continue
@@ -598,7 +606,7 @@ def solve_retail_schedule(
         best = None
         for rep_idx in range(start_idx, end_idx + 1):
             rep_iso = ordered_isos[rep_idx]
-            if (emp, rep_iso) in assign:
+            if (emp, rep_iso) in assign or (emp, rep_iso) in departed_cells:
                 continue
             r_dtype = day_types.get(rep_iso, "Weekday")
             r_min = _min_for_day(shop_rules.get(c_home, {}), r_dtype)
@@ -676,6 +684,8 @@ def solve_retail_schedule(
             cands = []
             for p in ft_profiles:
                 emp = p["employee_no"]
+                if (emp, iso) in departed_cells:
+                    continue
                 existing = assign.get((emp, iso))
                 if existing:
                     if not allow_recall_rest:
@@ -1213,7 +1223,10 @@ def solve_retail_schedule(
         # All selected shops' required manpower today is ALREADY satisfied -> genuine surplus capacity!
         # Spread double days off (max 2 auto rest days/week) fairly across local staff first; avoid 3-day auto rest
         # so every local colleague gets a fair share of extra holidays (3rd day only if explicitly requested).
-        unassigned_ft = [p for p in ft_profiles if (p["employee_no"], iso) not in assign]
+        unassigned_ft = [
+            p for p in ft_profiles
+            if (p["employee_no"], iso) not in assign and (p["employee_no"], iso) not in departed_cells
+        ]
         prev_iso = ordered_isos[idx - 1] if idx > 0 else ""
         for p in sorted(
             unassigned_ft,

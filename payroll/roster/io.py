@@ -31,7 +31,7 @@ from payroll.roster.store import (
     shift_hours,
 )
 from payroll.staff.directory import staff_group
-from payroll.staff.staff import _text, load_staff
+from payroll.staff.staff import _as_date, _text, load_staff
 
 _SHIFT_RE = re.compile(r"(\d{1,2}:\d{2}\s*-\s*\d{1,2}:\d{2})")
 _SPLIT_RE = re.compile(
@@ -170,10 +170,12 @@ def _facts_shop_counts(year, month, lookback=3):
     return counts
 
 
-def active_staff_roster(staff_df=None, *, ref_year=None, ref_month=None, lookback_months=3):
-    """Return active staff list (resigned staff excluded) with real usual shop from recent months."""
+def active_staff_roster(staff_df=None, *, ref_year=None, ref_month=None, lookback_months=3, week_start=None):
+    """Return active staff list for the target week (staff with a future `leave_date >= week_start`
+    are KEPT until their last working day; staff who already left before `week_start` are excluded)."""
     if staff_df is None:
         staff_df = load_staff()
+    as_of = week_start if isinstance(week_start, date) else date.today()
     people = []
     seen = set()
     for _, rec in staff_df.iterrows():
@@ -181,7 +183,12 @@ def active_staff_roster(staff_df=None, *, ref_year=None, ref_month=None, lookbac
         if not emp or emp in seen:
             continue
         status = _text(rec.get("status"))
-        if status and status not in {"在職", ""}:
+        leave_dt = _as_date(rec.get("leave_date"))
+        if leave_dt is not None:
+            # Keep staff who are still employed on or after the start of the target week (e.g. resigning Jan 6)
+            if leave_dt < as_of:
+                continue
+        elif status and status not in {"在職", ""}:
             continue
         seen.add(emp)
         name_zh = _text(rec.get("name_zh"))
@@ -211,6 +218,7 @@ def active_staff_roster(staff_df=None, *, ref_year=None, ref_month=None, lookbac
                 "home_shop": home_shop,
                 "usual_shops": [home_shop] if home_shop else [],
                 "is_pt": is_pt,
+                "leave_date": leave_dt.isoformat() if leave_dt else "",
                 "department": dept,
                 "position": pos,
             }
