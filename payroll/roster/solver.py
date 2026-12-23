@@ -583,9 +583,14 @@ def solve_retail_schedule(
                 score += 25.0 * (cur_rest_here - safe_rest_cap + 1)
             else:
                 score += cur_rest_here * 5.0
-            # Slightly prefer weekdays over busy Sat/Sun/PH unless historically prefers weekend
+            # Slightly prefer weekdays over busy Sat/Sun/PH when staffing is tight;
+            # when a shop has genuine FT surplus (safe_rest_cap >= 1, e.g. 5 FT for 3 slots),
+            # spread baseline rest evenly across ALL 7 days including Sat/Sun so weekend never piles up 5 staff!
             if dtype in {"Sat", "Sun", "PH"} and wd not in pref_wds:
-                score += 2.0
+                if safe_rest_cap == 0:
+                    score += 2.0
+                elif cur_rest_here > 0:
+                    score += 1.0
             # Avoid resting on days where shop has extra headcount requested
             if extra_need.get((home, iso), 0) > 0:
                 score += 5.0
@@ -1656,7 +1661,11 @@ def solve_retail_schedule(
                             if _od == iso and not is_leave_text(_oe_r["shift_text"])
                             and (_oe_r["shop_code"] == target_sc or _oe_r.get("split_shop") == target_sc)
                         )
-                        if (t_cur - t_min) >= home_excess or (t_min <= 2 and t_cur >= t_min):
+                        t_pending = sum(
+                            1 for u in unassigned_ft
+                            if u["home_shop"] == target_sc and (u["employee_no"], iso) not in assign
+                        )
+                        if (t_cur + t_pending - t_min) >= home_excess or (t_min <= 2 and t_cur >= t_min):
                             continue
                         ft_t = _pick_reinforce_slot(p, target_sc)
                         if ft_t:
@@ -1693,7 +1702,11 @@ def solve_retail_schedule(
                                 if _od == iso and not is_leave_text(_oe_r["shift_text"])
                                 and (_oe_r["shop_code"] == target_sc or _oe_r.get("split_shop") == target_sc)
                             )
-                            if (t_cur - t_min) >= home_excess or (t_min <= 2 and t_cur >= t_min):
+                            t_pending = sum(
+                                1 for u in unassigned_ft
+                                if u["home_shop"] == target_sc and (u["employee_no"], iso) not in assign
+                            )
+                            if (t_cur + t_pending - t_min) >= home_excess or (t_min <= 2 and t_cur >= t_min):
                                 continue
                             ft_t = _pick_reinforce_slot(tr_p, target_sc)
                             if ft_t:
@@ -1963,6 +1976,231 @@ def solve_retail_schedule(
     def _rest_adj_score(emp):
         idxs = [i for i, iso_c in enumerate(ordered_isos) if (emp, iso_c) in assign and is_leave_text(assign[(emp, iso_c)]["shift_text"])]
         return sum(1 for a, b in zip(idxs, idxs[1:]) if b - a == 1)
+
+    # 6a. Post-Week Overstaffed-Day Rebalancer:
+    #     Eliminates redundant 4-5 staff pile-ups (e.g. 5 people at JD on Sun 1/3 when target is 3)
+    #     by: (1) sending a proven traveler to sub/reinforce a tighter travel shop,
+    #         (2) shifting a non-locked rest day from a leaner day (3/3) to the overstaffed day (5/3),
+    #         (3) as a last resort on >= +2 overstaffing (5/3), granting a surplus rest day to an eligible local veteran.
+    def _day_shop_stats(sc_q, iso_q):
+        dt_q = day_types.get(iso_q, "Weekday")
+        min_q = max(1, _min_for_day(shop_rules[sc_q], dt_q) + extra_need.get((sc_q, iso_q), 0))
+        req_pm_q = _required_pm_for_day(shop_rules[sc_q], dt_q)
+        w_cnt = 0
+        am_q = 0
+        pm_q = 0
+        for (_e, _d), _r in assign.items():
+            if _d != iso_q or is_leave_text(_r["shift_text"]):
+                continue
+            if _r["shop_code"] == sc_q:
+                w_cnt += 1
+                p_here = shift_polarity(_r["shift_text"], "" if _r.get("split_shop") else (_r.get("split_end") or ""))
+                if p_here in {"AM", "LONG"}:
+                    am_q += 1
+                if not _r.get("split_shop") and p_here in {"PM", "LONG"}:
+                    pm_q += 1
+            elif _r.get("split_shop") == sc_q:
+                w_cnt += 1
+                if shift_polarity(_r["shift_text"], _r.get("split_end") or "") in {"PM", "LONG"}:
+                    pm_q += 1
+        return w_cnt, min_q, am_q, pm_q, req_pm_q
+
+    def _can_remove_worker(sc_q, iso_q, emp_rm):
+        cur_e = assign.get((emp_rm, iso_q))
+        if not cur_e or (emp_rm, iso_q) in hard_locked or is_leave_text(cur_e["shift_text"]) or cur_e.get("split_shop"):
+            return False
+        if cur_e["shop_code"] != sc_q or by_emp[emp_rm]["is_pt"]:
+            return False
+        w_cnt, min_q, am_q, pm_q, req_pm_q = _day_shop_stats(sc_q, iso_q)
+        if w_cnt - 1 < min_q:
+            return False
+        p_rm = shift_polarity(cur_e["shift_text"], "")
+        if p_rm in {"AM", "LONG"} and am_q - 1 < 1:
+            return False
+        if p_rm in {"PM", "LONG"} and pm_q - 1 < req_pm_q:
+            return False
+        return True
+
+    def _cur_rest_days_count(emp_q):
+        return sum(
+            1 for d_iso in ordered_isos
+            if (emp_q, d_iso) in assign and is_leave_text(assign[(emp_q, d_iso)]["shift_text"])
+        )
+
+    for _rebal_round in range(12):
+        overstaffed = []
+        for sc_q in shop_codes:
+            for iso_q in ordered_isos:
+                w_cnt, min_q, _am_q, _pm_q, _rpm_q = _day_shop_stats(sc_q, iso_q)
+                if w_cnt > min_q:
+                    overstaffed.append((-(w_cnt - min_q), -w_cnt, sc_q, iso_q, w_cnt, min_q))
+        if not overstaffed:
+            break
+        overstaffed.sort()
+        changed_6a = False
+
+        for _neg_ex, _neg_w, sc_q, iso_q, w_cnt, min_q in overstaffed:
+            excess = w_cnt - min_q
+            dt_q = day_types.get(iso_q, "Weekday")
+            q_idx = iso_to_idx[iso_q]
+            removable = [
+                emp_rm for (emp_rm, d_rm), _r in list(assign.items())
+                if d_rm == iso_q and _can_remove_worker(sc_q, iso_q, emp_rm)
+            ]
+            if not removable:
+                continue
+
+            # Action 1: Send a removable traveler (directly) to sub for a travel-shop colleague's rest day,
+            # OR (when excess >= 2, e.g. 5/3!) reinforce a larger travel shop with strictly smaller excess!
+            for emp_rm in removable:
+                p_rm = by_emp[emp_rm]
+                cand_ts = []
+                if p_rm.get("home_shop") and p_rm["home_shop"] != sc_q and p_rm["home_shop"] in shop_rules:
+                    cand_ts.append(p_rm["home_shop"])
+                for ts in (p_rm.get("cross_shop_history") or []):
+                    if ts in shop_rules and ts != sc_q and ts not in cand_ts:
+                        cand_ts.append(ts)
+                t_shops = cand_ts
+                if not t_shops:
+                    continue
+                saved_rm = dict(assign[(emp_rm, iso_q)])
+                # 1a: Holiday cover at target_sc
+                did_1a = False
+                for target_sc in t_shops:
+                    pat_rm = (p_rm.get("cross_shop_patterns") or {}).get(target_sc) or {}
+                    if pat_rm.get("prefer_partial") and excess < 2:
+                        continue
+                    for (t_emp, t_iso), t_entry in list(assign.items()):
+                        if t_iso != iso_q or t_entry["shop_code"] != target_sc or t_entry.get("split_shop"):
+                            continue
+                        if (t_emp, iso_q) in hard_locked or is_leave_text(t_entry["shift_text"]):
+                            continue
+                        tp = by_emp.get(t_emp)
+                        if not tp or tp["is_pt"]:
+                            continue
+                        t_bal = tp.get("balance") or {}
+                        t_rem = float(t_bal.get("rest_remaining") or 0.0)
+                        t_is_ml = t_bal.get("scheme") == "rent"
+                        t_rc = _cur_rest_days_count(t_emp)
+                        if t_rc >= 2 or (t_rc == 1 and (tp.get("is_recent_newcomer") or (t_rem - t_rc) < (2.0 if t_is_ml else 1.0))):
+                            continue
+                        t_pol = shift_polarity(t_entry["shift_text"], "")
+                        if not _newcomer_polarity_allowed(p_rm, t_pol) or not _travel_polarity_allowed(p_rm, target_sc, t_pol):
+                            continue
+                        saved_t = dict(t_entry)
+                        _put(emp_rm, iso_q, target_sc, saved_t["shift_text"])
+                        _put(t_emp, iso_q, tp["home_shop"], "休假")
+                        if _max_streak_for(emp_rm) <= 6 and not _has_continuity_flip(emp_rm):
+                            planned_rest[t_emp].add(iso_q)
+                            did_1a = True
+                            changed_6a = True
+                            break
+                        assign[(emp_rm, iso_q)] = saved_rm
+                        assign[(t_emp, iso_q)] = saved_t
+                    if did_1a:
+                        break
+                if did_1a:
+                    break
+
+                # 1b: On severe overstaffing (excess >= 2, e.g. 5/3!), reinforce a multi-staff travel shop (min >= 3)
+                # whose post-move excess stays strictly below `excess` (e.g. WC 3/3 -> 4/3 while JD 5/3 -> 4/3)!
+                if excess >= 2:
+                    did_1b = False
+                    for target_sc in t_shops:
+                        tw_cnt, tmin_q, tam_q, _tpm_q, _trpm_q = _day_shop_stats(target_sc, iso_q)
+                        if (tmin_q <= 2 and tw_cnt >= tmin_q) or (tw_cnt + 1 - tmin_q) >= excess:
+                            continue
+                        t_rule = shop_rules[target_sc]
+                        t_slots = _slots_for_day(t_rule, dt_q)
+                        t_max_am = max(1, sum(1 for sl in t_slots if _slot_polarity(sl) == "AM"))
+                        for sl in t_slots:
+                            spol = _slot_polarity(sl)
+                            if spol == "AM" and tam_q >= t_max_am:
+                                continue
+                            if not _newcomer_polarity_allowed(p_rm, spol) or not _travel_polarity_allowed(p_rm, target_sc, spol):
+                                continue
+                            ft_t = _ft_time_for_slot(t_rule, dt_q, sl)
+                            _put(emp_rm, iso_q, target_sc, ft_t)
+                            if _max_streak_for(emp_rm) <= 6 and not _has_continuity_flip(emp_rm):
+                                did_1b = True
+                                changed_6a = True
+                                break
+                            assign[(emp_rm, iso_q)] = saved_rm
+                        if did_1b:
+                            break
+                    if did_1b:
+                        break
+            if changed_6a:
+                break
+
+            # Action 2: Shift a non-locked rest day from a leaner day `iso_o` at `sc_q` (other_cnt + 1 < w_cnt)
+            # to the overstaffed day `iso_q`! (E.g. JD [3,3,3,3,3,4,5] -> [3,3,4,3,3,4,4], eliminating 5-person Sunday!)
+            for emp_rm in removable:
+                p_rm = by_emp[emp_rm]
+                saved_rm = dict(assign[(emp_rm, iso_q)])
+                for iso_o in ordered_isos:
+                    if iso_o == iso_q or (emp_rm, iso_o) in hard_locked:
+                        continue
+                    eo = assign.get((emp_rm, iso_o))
+                    if not eo or not is_leave_text(eo["shift_text"]) or "休假" not in eo["shift_text"]:
+                        continue
+                    ow_cnt, _omin_q, oam_q, _opm_q, _orpm_q = _day_shop_stats(sc_q, iso_o)
+                    if ow_cnt + 1 >= w_cnt:
+                        continue
+                    dt_o = day_types.get(iso_o, "Weekday")
+                    s_rule = shop_rules[sc_q]
+                    o_slots = _slots_for_day(s_rule, dt_o)
+                    o_max_am = max(1, sum(1 for sl in o_slots if _slot_polarity(sl) == "AM"))
+                    saved_o = dict(eo)
+                    swapped_rest = False
+                    for sl in o_slots:
+                        spol = _slot_polarity(sl)
+                        if spol == "AM" and oam_q >= o_max_am:
+                            continue
+                        if not _newcomer_polarity_allowed(p_rm, spol):
+                            continue
+                        ft_t = _ft_time_for_slot(s_rule, dt_o, sl)
+                        _put(emp_rm, iso_o, sc_q, ft_t)
+                        _put(emp_rm, iso_q, p_rm["home_shop"], "休假")
+                        if _max_streak_for(emp_rm) <= 6 and not _has_continuity_flip(emp_rm):
+                            planned_rest[emp_rm].discard(iso_o)
+                            planned_rest[emp_rm].add(iso_q)
+                            swapped_rest = True
+                            changed_6a = True
+                            break
+                        assign[(emp_rm, iso_o)] = saved_o
+                        assign[(emp_rm, iso_q)] = saved_rm
+                    if swapped_rest:
+                        break
+                if changed_6a:
+                    break
+            if changed_6a:
+                break
+
+            # Action 3 (Last resort on severe >= +2 overstaffing, e.g. 5 people in a 3-person shop):
+            # Let an eligible local veteran with spare rest balance take `休假` instead of being a redundant 5th person!
+            if excess >= 2:
+                best_extra = None
+                for emp_rm in removable:
+                    p_rm = by_emp[emp_rm]
+                    bal_rm = p_rm.get("balance") or {}
+                    if p_rm.get("is_recent_newcomer") or bal_rm.get("scheme") == "rent":
+                        continue
+                    rc_rm = _cur_rest_days_count(emp_rm)
+                    rem_rm = float(bal_rm.get("rest_remaining") or 0.0)
+                    if rc_rm < 3 and (rem_rm - rc_rm) >= 1.0:
+                        cand_k = (rc_rm, int(p_rm.get("prev_week_fairness_tier") or 0), -rem_rm, emp_rm)
+                        if best_extra is None or cand_k < best_extra[0]:
+                            best_extra = (cand_k, emp_rm)
+                if best_extra is not None:
+                    emp_ex = best_extra[1]
+                    _put(emp_ex, iso_q, by_emp[emp_ex]["home_shop"], "休假")
+                    planned_rest[emp_ex].add(iso_q)
+                    changed_6a = True
+                    break
+
+        if not changed_6a:
+            break
 
     for _round in range(3):
         improved = False
