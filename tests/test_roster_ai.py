@@ -402,6 +402,7 @@ class TestRetailAIRoster(unittest.TestCase):
         self.assertEqual(job["result"]["critical_violations"], [])
 
     def test_strict_half_year_travel_eligibility_and_skip_inactive_pt(self):
+        from datetime import timedelta
         from payroll.roster.solver import solve_retail_schedule
 
         week = full_week_dates(date(2026, 12, 28))
@@ -470,6 +471,7 @@ class TestRetailAIRoster(unittest.TestCase):
         self.assertGreater(len(r002_s2), 0)
 
     def test_overstaffed_shop_sends_traveler_to_sub_for_second_rest(self):
+        from datetime import timedelta
         from payroll.roster.solver import solve_retail_schedule
         from payroll.roster.store import is_leave_text
 
@@ -568,6 +570,7 @@ class TestRetailAIRoster(unittest.TestCase):
         self.assertGreaterEqual(s2_rests, 4)
 
     def test_newcomer_pm_only_and_travel_polarity_and_plan_b(self):
+        from datetime import timedelta
         from payroll.roster.solver import solve_retail_schedule
         from payroll.roster.store import is_leave_text, shift_polarity
 
@@ -918,6 +921,158 @@ class TestRetailAIRoster(unittest.TestCase):
         self.assertEqual(by_emp[("SPK01", "2026-12-28")]["shift_text"], "05:30-15:00")
         self.assertIn(("BP01", "2026-12-28"), by_emp)
         self.assertEqual(by_emp[("BP01", "2026-12-28")]["shift_text"], "06:00-15:30")
+
+    def test_step_6b_repack_consolidates_scattered_rest_with_unavoidable_teammate_streak(self):
+        """A 3-FT shop where one AM opener has an unavoidable 7-day streak should still repack
+        a 2-rest colleague's scattered (Mon, Thu) rest into consecutive (Wed, Thu) via Tue AM handoff."""
+        from datetime import timedelta
+        from payroll.roster.solver import solve_retail_schedule
+        from payroll.roster.store import is_leave_text, shift_polarity
+
+        week = [date(2026, 12, 28) + timedelta(days=i) for i in range(7)]
+        h_ctx = {
+            "days": [
+                {"date": d.isoformat(), "day_type": "PH" if d == date(2027, 1, 1) else ("Sat" if d.weekday() == 5 else ("Sun" if d.weekday() == 6 else "Weekday")), "label": ""}
+                for d in week
+            ]
+        }
+        rules = {
+            "S1_Retail": {
+                "min_weekday": 3, "min_sat": 3, "min_sun": 3, "min_ph": 3,
+                "weekday_slots": [
+                    {"role": "am", "time": "07:45-17:15"},
+                    {"role": "long", "time": "08:30-21:15", "prefer_pt": True},
+                    {"role": "pm", "time": "11:45-21:15"},
+                ],
+                "sat_slots": [
+                    {"role": "am", "time": "08:30-18:00"},
+                    {"role": "pm", "time": "11:45-21:15"},
+                    {"role": "pm", "time": "13:00-21:15"},
+                ],
+                "sun_slots": [
+                    {"role": "am", "time": "08:30-18:00"},
+                    {"role": "pm", "time": "11:45-21:15"},
+                    {"role": "pm", "time": "13:00-21:15"},
+                ],
+                "ph_slots": [
+                    {"role": "am", "time": "08:30-18:00"},
+                    {"role": "pm", "time": "11:45-21:15"},
+                    {"role": "pm", "time": "13:00-21:15"},
+                ],
+            }
+        }
+        profiles = [
+            {
+                "employee_no": "M1", "roster_name": "Opener", "display_name": "Opener",
+                "is_pt": False, "home_shop": "S1_Retail", "cross_shop_history": [],
+                "balance": {"scheme": "rent", "rest_remaining": 1.0, "ot_balance": 0.0},
+                "prev_streak_end": {"consecutive_days": 6, "last_polarity": "AM"},
+                "last_week_polarity": "AM", "trained_polarities": ["AM", "PM"],
+            },
+            {
+                "employee_no": "L2", "roster_name": "LocalTwo", "display_name": "LocalTwo",
+                "is_pt": False, "home_shop": "S1_Retail", "cross_shop_history": [],
+                "balance": {"scheme": "mpf", "rest_remaining": 2.0, "ot_balance": 0.0},
+                "prev_streak_end": {"consecutive_days": 4, "last_polarity": "PM"},
+                "last_week_polarity": "PM", "trained_polarities": ["AM", "PM"],
+            },
+            {
+                "employee_no": "L1", "roster_name": "LocalOne", "display_name": "LocalOne",
+                "is_pt": False, "home_shop": "S1_Retail", "cross_shop_history": [],
+                "balance": {"scheme": "mpf", "rest_remaining": 1.0, "ot_balance": 0.0},
+                "prev_streak_end": {"consecutive_days": 1, "last_polarity": "PM"},
+                "last_week_polarity": "PM", "trained_polarities": ["AM", "PM"],
+            },
+            {
+                "employee_no": "PT1", "roster_name": "HelperPT", "display_name": "HelperPT",
+                "is_pt": True, "home_shop": "S1_Retail", "cross_shop_history": [],
+                "balance": {}, "recent_work_days": 4,
+            },
+        ]
+        pt_offers = [
+            {"employee_no": "PT1", "work_date": week[i].isoformat(), "shop_code": "S1_Retail", "shift_text": "08:30-21:15"}
+            for i in range(4)
+        ]
+        out = solve_retail_schedule(
+            week_dates=week,
+            staff_profiles=profiles,
+            locked_cells={},
+            shop_rules=rules,
+            holiday_ctx=h_ctx,
+            constraints={"pt_available": pt_offers},
+        )
+        by_ed = {(s["employee_no"], s["work_date"]): s for s in out["shifts"]}
+        l2_rests = [i for i, d in enumerate(week) if is_leave_text(by_ed[("L2", d.isoformat())]["shift_text"])]
+        self.assertEqual(len(l2_rests), 2, f"Expected L2 to get 2 rest days, got {l2_rests}")
+        self.assertEqual(l2_rests[1] - l2_rests[0], 1, f"Expected L2 rests to be consecutive, got {l2_rests}")
+        # Verify zero PM -> AM flips across all 3 FT staff
+        for emp, prev_pol in (("M1", "AM"), ("L2", "PM"), ("L1", "PM")):
+            cur_pol = prev_pol
+            for d in week:
+                s = by_ed[(emp, d.isoformat())]
+                if is_leave_text(s["shift_text"]):
+                    cur_pol = ""
+                    continue
+                pol = shift_polarity(s["shift_text"])
+                if cur_pol == "PM":
+                    self.assertNotEqual(pol, "AM", f"PM->AM flip for {emp} on {d}")
+                if pol in {"AM", "PM"}:
+                    cur_pol = pol
+
+    def test_split_prune_removes_isolated_third_rest_split(self):
+        """Step 6b-split-prune should un-split a 12h mid-shift split that only supports an isolated 3rd rest."""
+        from datetime import timedelta
+        from payroll.roster.solver_helpers import SolverContext
+        from payroll.roster.solver_polish import polish_consecutive_rest_and_avoid_pairs
+        from payroll.roster.store import is_leave_text
+
+        week = [date(2026, 12, 28) + timedelta(days=i) for i in range(7)]
+        h_ctx = {"days": [{"date": d.isoformat(), "day_type": "Weekday", "label": ""} for d in week]}
+        rules = {
+            "SA_Retail": {
+                "min_weekday": 2,
+                "weekday_slots": [{"role": "am", "time": "08:15-17:45"}, {"role": "pm", "time": "11:45-21:15"}],
+            },
+            "SB_Retail": {
+                "min_weekday": 2,
+                "weekday_slots": [{"role": "am", "time": "07:45-17:15"}, {"role": "pm", "time": "12:00-21:45"}],
+            },
+        }
+        profiles = [
+            {"employee_no": "A1", "roster_name": "Traveler", "display_name": "Traveler", "is_pt": False, "home_shop": "SA_Retail", "cross_shop_history": ["SB_Retail"], "balance": {"scheme": "mpf", "rest_remaining": 4.0}, "prev_streak_end": {"consecutive_days": 0}},
+            {"employee_no": "A2", "roster_name": "HomeA", "display_name": "HomeA", "is_pt": False, "home_shop": "SA_Retail", "cross_shop_history": [], "balance": {"scheme": "mpf", "rest_remaining": 2.0}, "prev_streak_end": {"consecutive_days": 0}},
+            {"employee_no": "B1", "roster_name": "StaffB1", "display_name": "StaffB1", "is_pt": False, "home_shop": "SB_Retail", "cross_shop_history": [], "balance": {"scheme": "mpf", "rest_remaining": 5.0}, "prev_streak_end": {"consecutive_days": 0}},
+            {"employee_no": "B2", "roster_name": "StaffB2", "display_name": "StaffB2", "is_pt": False, "home_shop": "SB_Retail", "cross_shop_history": [], "balance": {"scheme": "mpf", "rest_remaining": 2.0}, "prev_streak_end": {"consecutive_days": 0}},
+        ]
+        ctx = SolverContext(week_dates=week, staff_profiles=profiles, shop_rules=rules, holiday_ctx=h_ctx)
+        for i, d in enumerate(week):
+            iso = d.isoformat()
+            if i == 0:
+                ctx.put("A1", iso, "SA_Retail", "休假")
+                ctx.put("A2", iso, "SA_Retail", "08:30-21:15")
+                ctx.put("B1", iso, "SB_Retail", "12:00-21:45")
+                ctx.put("B2", iso, "SB_Retail", "07:45-17:15")
+            elif i == 2:
+                ctx.put("A1", iso, "SA_Retail", "09:45-15:45", split_shop="SB_Retail", split_end="21:45")
+                ctx.put("A2", iso, "SA_Retail", "11:45-21:15")
+                ctx.put("B1", iso, "SB_Retail", "休假")
+                ctx.put("B2", iso, "SB_Retail", "07:45-17:15")
+            elif i in (5, 6):
+                ctx.put("A1", iso, "SA_Retail", "08:15-17:45")
+                ctx.put("A2", iso, "SA_Retail", "11:45-21:15")
+                ctx.put("B1", iso, "SB_Retail", "休假")
+                ctx.put("B2", iso, "SB_Retail", "08:30-21:15")
+            else:
+                ctx.put("A1", iso, "SA_Retail", "08:15-17:45")
+                ctx.put("A2", iso, "SA_Retail", "11:45-21:15")
+                ctx.put("B1", iso, "SB_Retail", "12:00-21:45")
+                ctx.put("B2", iso, "SB_Retail", "07:45-17:15")
+        polish_consecutive_rest_and_avoid_pairs(ctx)
+        # B1's isolated Wed 3rd rest & A1's 12h split should both be cleanly pruned
+        self.assertEqual(ctx.assign[("A1", week[2].isoformat())]["split_shop"], "")
+        self.assertFalse(is_leave_text(ctx.assign[("B1", week[2].isoformat())]["shift_text"]))
+        b1_rests = [i for i, d in enumerate(week) if is_leave_text(ctx.assign[("B1", d.isoformat())]["shift_text"])]
+        self.assertEqual(b1_rests, [5, 6])
 
 
 if __name__ == "__main__":

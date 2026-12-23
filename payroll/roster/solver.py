@@ -502,6 +502,10 @@ def solve_retail_schedule(
     rebalance_overstaffed_days(ctx)
     rebalance_cross_shop_third_rest(ctx)
 
+    # Post-rebalance consecutive-rest & avoid-pair polish so any rest day added or transferred
+    # during the final cleanup pass is also snapped into consecutive blocks.
+    polish_consecutive_rest_and_avoid_pairs(ctx)
+
     # Steps 6c & 7: OT balance swaps & opportunistic comp shifts
     ot_comp_notes = polish_ot_and_comp_shifts(ctx)
 

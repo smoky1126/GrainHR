@@ -15,6 +15,64 @@ from payroll.roster.store import (
 )
 
 
+def _try_flip_following_am_to_pm(ctx, emp, start_idx):
+    """If placing `emp` on PM at `start_idx - 1` caused a PM->AM flip at `start_idx` (and possibly subsequent days),
+    try swapping `emp`'s AM shift(s) with a same-shop non-locked PM teammate on each affected day.
+    Returns a dict of saved cells `{(e, iso): old_row}` if successful (leaving the swaps applied), or None on failure.
+    """
+    assign = ctx.assign
+    by_emp = ctx.by_emp
+    ordered_isos = ctx.ordered_isos
+    hard_locked = ctx.hard_locked
+    if not ctx.has_continuity_flip(emp):
+        return {}
+    saved = {}
+    for d_i in range(start_idx, len(ordered_isos)):
+        if not ctx.has_continuity_flip(emp):
+            return saved
+        iso_d = ordered_isos[d_i]
+        row = assign.get((emp, iso_d))
+        if not row or is_leave_text(row["shift_text"]):
+            break
+        if (emp, iso_d) in hard_locked or row.get("split_shop"):
+            break
+        if shift_polarity(row["shift_text"], "") != "AM":
+            continue
+        sc_d = row["shop_code"]
+        swapped_day = False
+        for (m_emp, m_iso), m_row in list(assign.items()):
+            if m_iso != iso_d or m_emp == emp or by_emp[m_emp]["is_pt"]:
+                continue
+            if (m_emp, iso_d) in hard_locked or is_leave_text(m_row["shift_text"]) or m_row.get("split_shop"):
+                continue
+            if m_row["shop_code"] != sc_d:
+                continue
+            m_pol = shift_polarity(m_row["shift_text"], "")
+            if m_pol != "PM":
+                continue
+            if not _newcomer_polarity_allowed(by_emp[emp], m_pol) or not _newcomer_polarity_allowed(by_emp[m_emp], "AM"):
+                continue
+            if not _travel_polarity_allowed(by_emp[emp], sc_d, m_pol) or not _travel_polarity_allowed(by_emp[m_emp], sc_d, "AM"):
+                continue
+            old_e = dict(row)
+            old_m = dict(m_row)
+            row["shift_text"], m_row["shift_text"] = old_m["shift_text"], old_e["shift_text"]
+            if not ctx.has_continuity_flip(m_emp):
+                saved.setdefault((emp, iso_d), old_e)
+                saved.setdefault((m_emp, iso_d), old_m)
+                swapped_day = True
+                break
+            assign[(emp, iso_d)] = old_e
+            assign[(m_emp, iso_d)] = old_m
+        if not swapped_day:
+            break
+    if not ctx.has_continuity_flip(emp):
+        return saved
+    for k_s, v_s in saved.items():
+        assign[k_s] = v_s
+    return None
+
+
 def rebalance_overstaffed_days(ctx):
     """Step 6a: Eliminate redundant overstaffed days via cross-shop cover, rest-day shifts, or surplus rest."""
     assign = ctx.assign
@@ -115,11 +173,22 @@ def rebalance_overstaffed_days(ctx):
                                 and _travel_polarity_allowed(p_rm, target_sc, t_pol)
                             )
                             bridge_tb = None
+                            follow_swaps = None
                             if ok_direct:
                                 ctx.put(emp_rm, iso_q, target_sc, saved_t["shift_text"])
                                 ctx.put(t_emp, iso_q, tp["home_shop"], "休假")
-                                if ctx.max_streak_for(emp_rm) > 6 or ctx.has_continuity_flip(emp_rm):
+                                if ctx.max_streak_for(emp_rm) > 6:
                                     ok_direct = False
+                                elif ctx.has_continuity_flip(emp_rm):
+                                    fs = _try_flip_following_am_to_pm(ctx, emp_rm, q_idx + 1)
+                                    if fs is None:
+                                        ok_direct = False
+                                    else:
+                                        follow_swaps = {
+                                            k: dict(assign[k]) for k in fs
+                                        }
+                                        for k_s, v_s in fs.items():
+                                            assign[k_s] = v_s
                                 assign[(emp_rm, iso_q)] = saved_rm
                                 assign[(t_emp, iso_q)] = saved_t
                             if not ok_direct:
@@ -142,10 +211,19 @@ def rebalance_overstaffed_days(ctx):
                                     ctx.put(tb_emp, iso_q, target_sc, saved_t["shift_text"])
                                     ctx.put(emp_rm, iso_q, target_sc, saved_tb["shift_text"])
                                     ctx.put(t_emp, iso_q, tp["home_shop"], "休假")
+                                    fs_b = None
                                     ok_b = (
-                                        ctx.max_streak_for(emp_rm) <= 6 and not ctx.has_continuity_flip(emp_rm)
+                                        ctx.max_streak_for(emp_rm) <= 6
                                         and ctx.max_streak_for(tb_emp) <= 6 and not ctx.has_continuity_flip(tb_emp)
                                     )
+                                    if ok_b and ctx.has_continuity_flip(emp_rm):
+                                        fs_b = _try_flip_following_am_to_pm(ctx, emp_rm, q_idx + 1)
+                                        if fs_b is None:
+                                            ok_b = False
+                                        else:
+                                            follow_swaps = {k: dict(assign[k]) for k in fs_b}
+                                            for k_s, v_s in fs_b.items():
+                                                assign[k_s] = v_s
                                     assign[(tb_emp, iso_q)] = saved_tb
                                     assign[(emp_rm, iso_q)] = saved_rm
                                     assign[(t_emp, iso_q)] = saved_t
@@ -161,6 +239,7 @@ def rebalance_overstaffed_days(ctx):
                             ) else 1
                             cand_key = (
                                 t_rc,
+                                adj_bonus if t_rc >= 2 else 0,
                                 -(t_rem - t_rc) if t_rc >= 2 else 0.0,
                                 1 if t_is_ml else 0,
                                 1 if tp.get("leave_date") else 0,
@@ -169,13 +248,14 @@ def rebalance_overstaffed_days(ctx):
                                 -t_rem,
                                 0 if handoff_1a is None else 1,
                                 0 if bridge_tb is None else 1,
+                                0 if follow_swaps is None else 1,
                             )
                             if best_1a is None or cand_key < best_1a[0]:
-                                best_1a = (cand_key, emp_rm, target_sc, t_emp, saved_t["shift_text"], bridge_tb, handoff_1a)
+                                best_1a = (cand_key, emp_rm, target_sc, t_emp, saved_t["shift_text"], bridge_tb, handoff_1a, follow_swaps)
                 if best_1a is not None:
                     break
             if best_1a is not None:
-                _k1a, emp_rm, target_sc, t_emp, t_shift, bridge_tb, handoff_1a = best_1a
+                _k1a, emp_rm, target_sc, t_emp, t_shift, bridge_tb, handoff_1a, follow_swaps = best_1a
                 if handoff_1a is not None:
                     hm_emp, hm_shift = handoff_1a
                     ctx.put(hm_emp, iso_q, sc_q, hm_shift)
@@ -185,6 +265,9 @@ def rebalance_overstaffed_days(ctx):
                     ctx.put(emp_rm, iso_q, target_sc, tb_shift)
                 else:
                     ctx.put(emp_rm, iso_q, target_sc, t_shift)
+                if follow_swaps:
+                    for k_f, v_f in follow_swaps.items():
+                        assign[k_f] = v_f
                 ctx.put(t_emp, iso_q, by_emp[t_emp]["home_shop"], "休假")
                 planned_rest[t_emp].add(iso_q)
                 changed_6a = True
@@ -330,6 +413,7 @@ def rebalance_overstaffed_days(ctx):
                     1 if is_ml else 0,
                     1 if p_rm.get("leave_date") else 0,
                     rc_rm,
+                    adj_b if rc_rm >= 1 else 0,
                     -(rem_rm - rc_rm) if rc_rm >= 2 else 0.0,
                     adj_b,
                     int(p_rm.get("prev_week_fairness_tier") or 0),
@@ -522,37 +606,57 @@ def rebalance_cross_shop_third_rest(ctx):
                             if not _newcomer_polarity_allowed(p_tr, t_pol) or not _travel_polarity_allowed(p_tr, target_sc, t_pol):
                                 continue
                             saved_t = dict(t_entry)
+                            d_adj_before = ctx.rest_adj_score(don_emp)
+                            t_adj_before = ctx.rest_adj_score(t_emp)
                             if saved_tr_home is not None:
                                 ctx.put(don_emp, iso_r, don_home, saved_tr_home["shift_text"])
                             ctx.put(tr_emp, iso_r, target_sc, saved_t["shift_text"])
                             ctx.put(t_emp, iso_r, tp["home_shop"], "休假")
+                            fs_bm = None
                             ok_bm = (
-                                ctx.max_streak_for(don_emp) <= 6 and not ctx.has_continuity_flip(don_emp)
-                                and ctx.max_streak_for(tr_emp) <= 6 and not ctx.has_continuity_flip(tr_emp)
+                                ctx.max_streak_for(don_emp) <= 6
+                                and (don_emp == tr_emp or not ctx.has_continuity_flip(don_emp))
+                                and ctx.max_streak_for(tr_emp) <= 6
                             )
+                            if ok_bm and ctx.has_continuity_flip(tr_emp):
+                                fs_bm = _try_flip_following_am_to_pm(ctx, tr_emp, i_r + 1)
+                                if fs_bm is None:
+                                    ok_bm = False
+                            d_adj_after = ctx.rest_adj_score(don_emp)
                             t_adj_after = ctx.rest_adj_score(t_emp)
+                            follow_bm = {k: dict(assign[k]) for k in fs_bm} if (ok_bm and fs_bm) else None
+                            if fs_bm:
+                                for k_s, v_s in fs_bm.items():
+                                    assign[k_s] = v_s
                             assign[(don_emp, iso_r)] = saved_don_r
                             if saved_tr_home is not None:
                                 assign[(tr_emp, iso_r)] = saved_tr_home
                             assign[(t_emp, iso_r)] = saved_t
+                            # Do not break the donor's consecutive rest pair unless target gains consecutive rest!
+                            if ok_bm and (d_adj_after < d_adj_before) and (t_adj_after <= t_adj_before):
+                                ok_bm = False
                             if ok_bm:
-                                t_adj_before = ctx.rest_adj_score(t_emp)
                                 k_bm = (
                                     0 if t_adj_after > t_adj_before else 1,
+                                    0 if d_adj_after >= d_adj_before else 1,
                                     -t_rem_after,
                                     t_rc,
                                     0 if saved_tr_home is None else 1,
+                                    0 if follow_bm is None else 1,
                                     t_emp,
                                 )
                                 if best_bm is None or k_bm < best_bm[0]:
-                                    best_bm = (k_bm, iso_r, don_emp, tr_emp, saved_tr_home, target_sc, t_emp, saved_t["shift_text"])
+                                    best_bm = (k_bm, iso_r, don_emp, tr_emp, saved_tr_home, target_sc, t_emp, saved_t["shift_text"], follow_bm)
                 if best_bm is not None:
                     break
             if best_bm is not None:
-                _kbm, iso_r, don_emp, tr_emp, saved_tr_home, target_sc, t_emp, t_shift = best_bm
+                _kbm, iso_r, don_emp, tr_emp, saved_tr_home, target_sc, t_emp, t_shift, follow_bm = best_bm
                 if saved_tr_home is not None:
                     ctx.put(don_emp, iso_r, by_emp[don_emp]["home_shop"], saved_tr_home["shift_text"])
                 ctx.put(tr_emp, iso_r, target_sc, t_shift)
+                if follow_bm:
+                    for k_f, v_f in follow_bm.items():
+                        assign[k_f] = v_f
                 ctx.put(t_emp, iso_r, by_emp[t_emp]["home_shop"], "休假")
                 planned_rest[don_emp].discard(iso_r)
                 planned_rest[t_emp].add(iso_r)
