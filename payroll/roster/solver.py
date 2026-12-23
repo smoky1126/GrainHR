@@ -341,7 +341,7 @@ def solve_retail_schedule(
         or any(o["employee_no"] == p["employee_no"] for o in pt_offers_raw)
     ]
     pt_exact = set(str(e).strip() for e in (constraints.get("pt_exact_schedule") or []) if str(e).strip())
-    auto_fill_pt = bool(constraints.get("auto_fill_pt", True))
+    auto_fill_pt = bool(constraints.get("auto_fill_pt", False))
     pt_days_used = defaultdict(int)
     for p in active_pt_profiles:
         emp = p["employee_no"]

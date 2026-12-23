@@ -458,18 +458,11 @@ def render_retail_ai_panel(week_dates, pool_people, pool_shop_list, staff_df, pa
         elif existing_work_cnt > 0 and mode == "fill_blanks":
             st.warning(f"⚠️ 所選分店下星期已有 {existing_work_cnt} 格上班班次——「只補空白格」不會覆蓋舊班次。")
 
-        t1, t2 = st.columns(2)
-        flexible_pt = t1.toggle(
-            "彈性選用兼職報更（優先全用幫全職放假，重疊過剩才省回）",
+        flexible_pt = st.toggle(
+            "彈性選用已報更兼職（優先全用幫全職放假，重疊過剩才省回；未報更兼職不會自動排班）",
             value=True,
             key=f"ai-flex-pt-{week_start.isoformat()}",
-            help="開啟後，兼職已報更會優先全部採用（填補晚更／免跨店／幫全職放假），只在同日過多兼職重疊且全職已充足時省回；關閉則強制鎖死每格兼職更。",
-        )
-        auto_pt = t2.toggle(
-            "額外按歷史習慣自動補排未報更兼職（預設關閉）",
-            value=False,
-            key=f"ai-auto-pt-{week_start.isoformat()}",
-            help="預設只會使用你已在表格或備註寫低的兼職報更；打開後才會額外按歷史習慣自動預排其他兼職。",
+            help="系統只會使用你已在表格或備註填寫的已報更兼職，絕不會幫未報更的兼職自動排班。開啟彈性選用時，已報更兼職會優先全數採用，只在同日多餘重疊時才省回；關閉則強制鎖定每格已填兼職更。",
         )
 
         # Show exact reported manual PT shifts & locked leaves right inside the generation box so there is zero confusion!
@@ -540,7 +533,7 @@ def render_retail_ai_panel(week_dates, pool_people, pool_shop_list, staff_df, pa
                 keep_existing_work=(mode == "fill_blanks"),
                 keep_regular_rest=(mode != "fresh_all"),
                 selected_shops=list(picked_shops),
-                auto_fill_pt=auto_pt,
+                auto_fill_pt=False,
                 flexible_pt=flexible_pt,
             )
             st.session_state[task_key] = new_id
