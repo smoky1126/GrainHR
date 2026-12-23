@@ -283,8 +283,9 @@ def solve_retail_schedule(
                 avoid_map[a_e].add(b_e)
                 avoid_map[b_e].add(a_e)
 
-    def _avoid_partners_at(emp_q, sc_q, iso_q):
-        """Return list of (partner_emp, partner_polarity) currently working at (sc_q, iso_q)."""
+    def _avoid_partners_at(emp_q, sc_q, iso_q, slot_pol=None):
+        """Return list of (partner_emp, partner_polarity) working the SAME shift (same shop & overlapping shift) on iso_q.
+        Opposite shifts at the same shop (e.g. one AM + one PM) are completely fine and NOT flagged!"""
         partners = avoid_map.get(emp_q)
         if not partners:
             return []
@@ -294,7 +295,9 @@ def solve_retail_schedule(
             if not pe or is_leave_text(pe["shift_text"]):
                 continue
             if pe["shop_code"] == sc_q or pe.get("split_shop") == sc_q:
-                hits.append((p_id, shift_polarity(pe["shift_text"], pe.get("split_end") or "")))
+                p_pol = shift_polarity(pe["shift_text"], pe.get("split_end") or "")
+                if slot_pol is None or slot_pol == p_pol or slot_pol == "LONG" or p_pol == "LONG":
+                    hits.append((p_id, p_pol))
         return hits
 
     assign = {}
@@ -620,17 +623,6 @@ def solve_retail_schedule(
             # Avoid resting on days where shop has extra headcount requested
             if extra_need.get((home, iso), 0) > 0:
                 score += 5.0
-            # Soft avoid-pair staggering: slightly prefer resting on a day when an avoid-partner is NOT resting
-            # (keeps them apart on more days of the week!)
-            if avoid_map.get(emp):
-                partner_resting_here = any(
-                    (pid, iso) in assign and is_leave_text(assign[(pid, iso)]["shift_text"])
-                    for pid in avoid_map[emp]
-                )
-                if partner_resting_here:
-                    score += 2.5
-                else:
-                    score -= 1.0
             candidates.append((score, idx, iso))
 
         if candidates:
@@ -823,12 +815,13 @@ def solve_retail_schedule(
                     score += home_still_needs * 4.0
                     home_ft_size = sum(1 for x in ft_profiles if x["home_shop"] == p["home_shop"])
                     score -= home_ft_size * 0.8
-                    # Bonus to route away from an avoid-partner already working at home today!
-                    if _avoid_partners_at(emp, p["home_shop"], iso):
+                    # Bonus to route away if an avoid-partner is working the SAME shift polarity at home today!
+                    if _avoid_partners_at(emp, p["home_shop"], iso, slot_pol):
                         score -= 2.5
-                # Soft avoid-pair penalty: avoid pairing avoid_pairs at the same shop/day unless manpower requires it!
-                for _pid, p_pol in _avoid_partners_at(emp, sc, iso):
-                    score += 8.0 if (slot_pol == p_pol or slot_pol == "LONG" or p_pol == "LONG") else 4.0
+                # Soft avoid-pair penalty: avoid pairing on the SAME shift (AM+AM / PM+PM / LONG) at the same shop!
+                # Opposite shifts (one AM + one PM) at the same shop carry zero penalty.
+                for _pid, _p_pol in _avoid_partners_at(emp, sc, iso, slot_pol):
+                    score += 8.0
                 # Prefer staff with fewer shifts worked so far & lower rest_remaining
                 score += ft_work_count[emp] * 0.4
                 rem = float((p.get("balance") or {}).get("rest_remaining") or 0.0)
@@ -2384,9 +2377,10 @@ def solve_retail_schedule(
                     for d_i in ordered_isos
                     if (emp_rm, d_i) in assign and is_leave_text(assign[(emp_rm, d_i)]["shift_text"])
                 ) else 1
+                cur_pol_rm = shift_polarity(assign[(emp_rm, iso_q)]["shift_text"], assign[(emp_rm, iso_q)].get("split_end") or "")
                 cand_k = (
                     0 if rc_rm == 0 else 1,
-                    0 if _avoid_partners_at(emp_rm, sc_q, iso_q) else 1,
+                    0 if _avoid_partners_at(emp_rm, sc_q, iso_q, cur_pol_rm) else 1,
                     1 if is_ml else 0,
                     1 if p_rm.get("leave_date") else 0,
                     rc_rm,
@@ -2516,7 +2510,9 @@ def solve_retail_schedule(
                     )
                     if same_shop:
                         pb = shift_polarity(eb["shift_text"], eb.get("split_end") or "")
-                        pen += 2 if (pa == pb or pa == "LONG" or pb == "LONG") else 1
+                        # Same shop on OPPOSITE shifts (AM vs PM) is fine; only penalize SAME shift together!
+                        if pa == pb or pa == "LONG" or pb == "LONG":
+                            pen += 1
         return pen
 
     for _round in range(4):
@@ -2627,7 +2623,7 @@ def solve_retail_schedule(
                 for ia in range(len(day_ft)):
                     ea = day_ft[ia]
                     emp_a = ea["employee_no"]
-                    if not _avoid_partners_at(emp_a, sc_c, iso_c):
+                    if not _avoid_partners_at(emp_a, sc_c, iso_c, shift_polarity(ea["shift_text"])):
                         continue
                     for ib in range(len(day_ft)):
                         if ia == ib:

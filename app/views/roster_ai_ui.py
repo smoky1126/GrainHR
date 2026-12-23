@@ -547,12 +547,12 @@ def render_retail_ai_panel(week_dates, pool_people, pool_shop_list, staff_df, pa
         cur_avoid = load_avoid_pairs("retail")
         by_emp_all = {p["employee_no"]: p for p in pool_people}
         avoid_label = (
-            f"🤝 避免同場配對（已設定 {len(cur_avoid)} 組 · 非必要盡量不同店／不同更）"
+            f"🤝 避免同更配對（已設定 {len(cur_avoid)} 組 · 可同店一早一夜，非必要盡量唔排同更）"
             if cur_avoid
-            else "🤝 避免同場配對（可選 · 設定盡量唔好排埋一齊嘅同事）"
+            else "🤝 避免同更配對（可選 · 設定盡量唔好排同更一齊返嘅同事）"
         )
         with st.expander(avoid_label, expanded=False):
-            st.caption("屬於軟性規矩：人手容許時系統會盡量錯開兩位同事嘅休假／跨店／早夜更；如當日人手真係緊缺仍會優先確保夠人開舖。")
+            st.caption("屬於軟性規矩：兩位同事可以返同一間店（例如一早一夜），系統只會盡量避免將兩人排喺同店同更（如一齊返早更或一齊返夜更）；若人手真係緊缺仍會優先確保夠人開舖。")
             if cur_avoid:
                 for p_idx, (ea, eb) in enumerate(cur_avoid):
                     na = by_emp_all[ea]["display_name"] if ea in by_emp_all else ea
