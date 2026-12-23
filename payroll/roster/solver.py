@@ -655,13 +655,14 @@ def solve_retail_schedule(
             # Avoid resting on days where shop has extra headcount requested
             if extra_need.get((home, iso), 0) > 0:
                 score += 5.0
-            # Stagger co-travelers who cover the SAME target store (e.g. two WC staff covering TKS!)
-            # so both backups don't rest on the exact same day and leave the target store short!
+            # Stagger co-travelers from the SAME surplus home shop who cover the SAME target store
+            # (e.g. two WC staff covering TKS) so both backups don't rest on the exact same day!
             my_xshops = set(p.get("cross_shop_history") or [])
-            if my_xshops:
+            if my_xshops and safe_rest_cap >= 1:
                 cotravel_off = sum(
                     1 for op in ft_profiles
                     if op["employee_no"] != emp
+                    and op["home_shop"] == home
                     and (op["employee_no"], iso) in assign
                     and is_leave_text(assign[(op["employee_no"], iso)]["shift_text"])
                     and (my_xshops & set(op.get("cross_shop_history") or []))
