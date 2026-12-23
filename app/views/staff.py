@@ -11,7 +11,7 @@ from app.components.format import hk
 from payroll.staff.directory import GROUPS, staff_directory
 from payroll.staff.staff import _as_date, _text, next_employee_no, staff_options
 from payroll.staff.staff_write import (
-    add_staff, edit_staff, resign_staff, salary_history_path, set_hourly_rate, set_monthly_salary,
+    add_staff, edit_staff, reinstate_staff, resign_staff, salary_history_path, set_hourly_rate, set_monthly_salary,
 )
 from payroll.staff.staff_write import _log_path
 
@@ -200,10 +200,14 @@ def _profile(row, info, locked, salary_locked=None):
                     action = "edit"
                 if mainland and row["status"] == "在職" and st.button("續約", key="staff-renew", disabled=locked):
                     action = "renew"
-                if not frozen and (row["status"] == "在職" or missing_leave) and st.button(
-                    "填寫離職日期" if missing_leave else "離職", key="staff-resign", disabled=locked,
-                ):
-                    action = "resign"
+                if not frozen:
+                    resign_lbl = (
+                        "離職"
+                        if row["status"] == "在職"
+                        else ("填寫離職日期" if missing_leave else "更改離職日期／復職")
+                    )
+                    if st.button(resign_lbl, key="staff-resign", disabled=locked):
+                        action = "resign"
     if pay.open:
         with pay:
             left, right = st.columns(2)
@@ -391,22 +395,40 @@ def _collect(options, group, row, prefix, hide_bank=False):
     return fields
 
 
-@st.dialog("離職")
+@st.dialog("離職／離職日期")
 def _resign_dialog(row, info=None):
-    if row["status"] == "已離職":
-        st.write(f"為 {row['name_zh']} 寫入離職日期。")
+    cur_leave = _as_date(row.get("leave_date"))
+    already_resigned = row["status"] == "已離職"
+    if already_resigned:
+        st.write(f"更新 **{row['name_zh']}** 的最後工作日／離職日期（亦可隨時撤銷離職、恢復在職）。")
     else:
-        st.write(f"將 {row['name_zh']} 標成離職。確定後不能在這裡復原。")
-    picked = st.date_input("離職日期", value=date.today(), format="YYYY-MM-DD", key=f"staff-resign-date-{row['employee_no']}")
-    sure = st.checkbox("我確定這位同事離職", key=f"staff-resign-sure-{row['employee_no']}")
-    if st.button("確定離職", type="primary", disabled=not sure):
-        try:
-            _save(lambda: resign_staff(
-                row["sheet"] or _sheet_for(row["group"]), row["employee_no"], row["name_zh"],
-                picked.isoformat(), info=info,
-            ))
-        except SystemExit as error:
-            st.error(str(error))
+        st.write(f"將 **{row['name_zh']}** 標成離職（之後可隨時更改離職日期或撤銷復職）。")
+    picked = st.date_input(
+        "離職日期（最後工作日）",
+        value=cur_leave or date.today(),
+        format="YYYY-MM-DD",
+        key=f"staff-resign-date-{row['employee_no']}",
+    )
+    sheet = row["sheet"] or _sheet_for(row["group"])
+    if already_resigned:
+        c1, c2 = st.columns(2)
+        if c1.button("💾 更新離職日期", type="primary", width="stretch", key=f"staff-resign-update-{row['employee_no']}"):
+            try:
+                _save(lambda: resign_staff(sheet, row["employee_no"], row["name_zh"], picked.isoformat(), info=info))
+            except SystemExit as error:
+                st.error(str(error))
+        if c2.button("↩️ 撤銷離職（恢復在職）", width="stretch", key=f"staff-reinstate-{row['employee_no']}"):
+            try:
+                _save(lambda: reinstate_staff(sheet, row["employee_no"], row["name_zh"], info=info))
+            except SystemExit as error:
+                st.error(str(error))
+    else:
+        sure = st.checkbox("我確定這位同事離職", key=f"staff-resign-sure-{row['employee_no']}")
+        if st.button("確定離職", type="primary", disabled=not sure):
+            try:
+                _save(lambda: resign_staff(sheet, row["employee_no"], row["name_zh"], picked.isoformat(), info=info))
+            except SystemExit as error:
+                st.error(str(error))
 
 
 def _year_later(day):

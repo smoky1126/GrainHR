@@ -192,6 +192,16 @@ def resign_staff(sheet, employee_no, name_zh, leave_date, path=None, info=None):
     return saved
 
 
+def reinstate_staff(sheet, employee_no, name_zh, path=None, info=None):
+    """Revert a resignation back to 在職 and clear leave_date (e.g. date uncertain or employee stayed)."""
+    saved = _apply("reinstate", sheet, employee_no, name_zh, {
+        "僱傭狀況": "在職",
+        "離職日期": "",
+    }, path)
+    _touch_drafts(info)
+    return saved
+
+
 def salary_history_path():
     folder = home() / "data"
     folder.mkdir(parents=True, exist_ok=True)
