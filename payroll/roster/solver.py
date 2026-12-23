@@ -2506,6 +2506,157 @@ def solve_retail_schedule(
         if not fair_moved:
             break
 
+    # 6a3. Fair Consecutive Double-Rest Pass for Tight/3-FT Shops (e.g. TW / TKS / HKU):
+    #      If a staying local FT colleague `emp` (NOT newcomer, NOT departing) only has 1 rest day so far
+    #      (with generous rest_remaining, e.g. Eudora 7d / Adrina 5d), try giving them a CONSECUTIVE 2nd rest
+    #      day on `iso_adj` (immediately before/after their existing rest day) by freeing a proven traveler `tr_emp`:
+    #        Way A (Preferred — zero extra split!): recall an EDGE 3rd rest day from a donor-shop teammate who
+    #              has >= 3 rest days (keeping that donor teammate's remaining 2 rest days CONSECUTIVE!) so they
+    #              cover `tr_emp`'s shift at `donor_sc`, freeing `tr_emp` to cover `emp`'s shift at `home_sc`!
+    #        Way B (Proven mid-shift split): if `tr_emp` has a proven historical `typical_splits` from `donor_sc -> home_sc`
+    #              (and has < 4 splits this week, donor_sc keeps >= 2 PM closers), split `tr_emp` across both shops!
+    for _drest_r in range(6):
+        granted_6a3 = False
+        # Prioritize staying local staff with 1 rest day and highest remaining rest balance (e.g. Eudora 7d, Adrina 5d)
+        one_rest_cands = []
+        for p_one in ft_profiles:
+            e_one = p_one["employee_no"]
+            if p_one.get("is_recent_newcomer") or p_one.get("leave_date"):
+                continue
+            b_one = p_one.get("balance") or {}
+            if b_one.get("scheme") == "rent":
+                continue
+            rc_one = _cur_rest_days_count(e_one)
+            rem_one = float(b_one.get("rest_remaining") or 0.0)
+            if rc_one == 1 and (rem_one - rc_one) >= 1.5:
+                one_rest_cands.append((int(p_one.get("prev_week_fairness_tier") or 0), -rem_one, e_one))
+        one_rest_cands.sort()
+
+        for _ftier, _nrem, emp in one_rest_cands:
+            p_emp = by_emp[emp]
+            home_sc = p_emp["home_shop"]
+            r_idxs = [
+                i for i, d_iso in enumerate(ordered_isos)
+                if (emp, d_iso) in assign and is_leave_text(assign[(emp, d_iso)]["shift_text"])
+            ]
+            if len(r_idxs) != 1:
+                continue
+            r0 = r_idxs[0]
+            # Only consider immediately adjacent days (r0 + 1, r0 - 1) so the 2nd rest day is GUARANTEED CONSECUTIVE!
+            adj_idxs = [i for i in (r0 + 1, r0 - 1) if 0 <= i < len(ordered_isos)]
+            for i_adj in adj_idxs:
+                iso_adj = ordered_isos[i_adj]
+                if (emp, iso_adj) in hard_locked:
+                    continue
+                e_adj = assign.get((emp, iso_adj))
+                if not e_adj or is_leave_text(e_adj["shift_text"]) or e_adj["shop_code"] != home_sc or e_adj.get("split_shop"):
+                    continue
+                saved_e_adj = dict(e_adj)
+                adj_pol = shift_polarity(saved_e_adj["shift_text"], "")
+
+                # Find any proven traveler to `home_sc`
+                travelers = [
+                    p_tr for p_tr in ft_profiles
+                    if p_tr["employee_no"] != emp
+                    and p_tr["home_shop"] != home_sc
+                    and home_sc in (p_tr.get("cross_shop_history") or [])
+                    and (p_tr["employee_no"], iso_adj) not in hard_locked
+                ]
+                for p_tr in travelers:
+                    tr_emp = p_tr["employee_no"]
+                    tr_row = assign.get((tr_emp, iso_adj))
+                    if not tr_row or is_leave_text(tr_row["shift_text"]) or tr_row.get("split_shop"):
+                        continue
+                    donor_sc = tr_row["shop_code"]
+                    if donor_sc == home_sc:
+                        continue
+                    saved_tr = dict(tr_row)
+                    donor_pol = shift_polarity(saved_tr["shift_text"], "")
+
+                    # Way A: Recall an EDGE 3rd rest day from a donor_sc teammate (who has >= 3 rest days!)
+                    #        to cover tr_emp's shift at donor_sc, freeing tr_emp to cover emp at home_sc!
+                    if _newcomer_polarity_allowed(p_tr, adj_pol) and _travel_polarity_allowed(p_tr, home_sc, adj_pol):
+                        for p_don in ft_profiles:
+                            don_emp = p_don["employee_no"]
+                            if don_emp in {emp, tr_emp} or p_don["home_shop"] != donor_sc:
+                                continue
+                            if (don_emp, iso_adj) in hard_locked:
+                                continue
+                            don_row = assign.get((don_emp, iso_adj))
+                            if not don_row or not is_leave_text(don_row["shift_text"]) or "休假" not in don_row["shift_text"]:
+                                continue
+                            don_r_idxs = [
+                                i for i, d_iso in enumerate(ordered_isos)
+                                if (don_emp, d_iso) in assign and is_leave_text(assign[(don_emp, d_iso)]["shift_text"])
+                            ]
+                            if len(don_r_idxs) < 3:
+                                continue
+                            # Only recall an EDGE rest day so donor keeps their remaining 2 rest days CONSECUTIVE!
+                            if (i_adj - 1 in don_r_idxs) and (i_adj + 1 in don_r_idxs):
+                                continue
+                            if not _newcomer_polarity_allowed(p_don, donor_pol):
+                                continue
+                            saved_don = dict(don_row)
+                            _put(don_emp, iso_adj, donor_sc, saved_tr["shift_text"])
+                            _put(tr_emp, iso_adj, home_sc, saved_e_adj["shift_text"])
+                            _put(emp, iso_adj, home_sc, "休假")
+                            ok_wa = (
+                                _max_streak_for(don_emp) <= 6 and not _has_continuity_flip(don_emp)
+                                and _max_streak_for(tr_emp) <= 6 and not _has_continuity_flip(tr_emp)
+                            )
+                            if ok_wa:
+                                planned_rest[don_emp].discard(iso_adj)
+                                planned_rest[emp].add(iso_adj)
+                                granted_6a3 = True
+                                break
+                            assign[(don_emp, iso_adj)] = saved_don
+                            assign[(tr_emp, iso_adj)] = saved_tr
+                            assign[(emp, iso_adj)] = saved_e_adj
+                        if granted_6a3:
+                            break
+
+                    # Way B: Proven historical mid-shift split (e.g. Carol JD 09:45-13:00 -> TW -21:45)!
+                    if adj_pol in {"PM", "LONG"}:
+                        tr_splits_so_far = sum(
+                            1 for d_iso in ordered_isos
+                            if (tr_emp, d_iso) in assign and assign[(tr_emp, d_iso)].get("split_shop")
+                        )
+                        pat_tr = (p_tr.get("cross_shop_patterns") or {}).get(home_sc) or {}
+                        typ_splits = [sp for sp in (pat_tr.get("typical_splits") or []) if sp.get("from_shop") == donor_sc]
+                        if tr_splits_so_far < 4 and typ_splits:
+                            # Ensure donor_sc keeps >= donor_req_pm closers without tr_emp closing donor_sc
+                            dt_a = day_types.get(iso_adj, "Weekday")
+                            d_req_pm = _required_pm_for_day(shop_rules[donor_sc], dt_a)
+                            other_pm_d = sum(
+                                1 for (oe, od), e_r in assign.items()
+                                if od == iso_adj and oe != tr_emp and not is_leave_text(e_r["shift_text"]) and (
+                                    (e_r["shop_code"] == donor_sc and not e_r.get("split_shop")
+                                     and shift_polarity(e_r["shift_text"]) in {"PM", "LONG"})
+                                    or (e_r.get("split_shop") == donor_sc
+                                        and shift_polarity(e_r["shift_text"], e_r.get("split_end") or "") in {"PM", "LONG"})
+                                )
+                            )
+                            if other_pm_d >= d_req_pm:
+                                sp = typ_splits[0]
+                                h_first = normalize_shift_text(sp.get("first_leg") or "")
+                                h_end = str(sp.get("split_end") or "").strip()
+                                if h_first and h_end:
+                                    _put(tr_emp, iso_adj, donor_sc, h_first, split_shop=home_sc, split_end=h_end)
+                                    _put(emp, iso_adj, home_sc, "休假")
+                                    ok_wb = _max_streak_for(tr_emp) <= 6 and not _has_continuity_flip(tr_emp)
+                                    if ok_wb:
+                                        planned_rest[emp].add(iso_adj)
+                                        granted_6a3 = True
+                                        break
+                                    assign[(tr_emp, iso_adj)] = saved_tr
+                                    assign[(emp, iso_adj)] = saved_e_adj
+                if granted_6a3:
+                    break
+            if granted_6a3:
+                break
+        if not granted_6a3:
+            break
+
     def _avoid_pair_penalty():
         if not avoid_map:
             return 0
@@ -2752,11 +2903,8 @@ def solve_retail_schedule(
                         assign[(tr_emp, iso_old)] = saved_tr_old
                         assign[(tr_emp, iso_adj)] = saved_tr_adj
 
-                        # 2b: Pair with a resting teammate `m_emp` at `other_sc` on `iso_old` who works `other_sc` on `iso_adj`
-                        #     (m_emp swaps rest from `iso_old` -> `iso_adj`? No: `other_sc` needs 1 MORE on `iso_adj` and 1 FEWER on `iso_old`,
-                        #     so find `m_emp` RESTING on `iso_adj` and WORKING `other_sc` on `iso_old` -> m_emp swaps rest `iso_adj` -> `iso_old`,
-                        #     wait: tr_emp MOVED from `iso_adj` to `iso_old` at `other_sc`, so `other_sc` gained +1 on `iso_old` & lost -1 on `iso_adj`!
-                        #     Therefore `m_emp` RESTING on `iso_adj` and WORKING `other_sc` on `iso_old` swaps to WORK `other_sc` on `iso_adj` & REST on `iso_old`!)
+                        # 2b: Pair with a resting teammate `m_emp` at `other_sc` on `iso_adj` who works `other_sc` on `iso_old`
+                        #     OR if `m_emp` has >= 3 rest days (edge rest day on `iso_adj`), recall `m_emp`'s 3rd rest day on `iso_adj`!
                         for (m_emp, m_d), m_row in list(assign.items()):
                             if m_d != iso_adj or m_emp in {emp, tr_emp} or by_emp[m_emp]["is_pt"]:
                                 continue
@@ -2775,6 +2923,78 @@ def solve_retail_schedule(
                                 continue
                             saved_m_old = dict(m_old_row)
                             saved_m_adj = dict(m_row)
+                            # Sub-case 2b-i: if m_emp has >= 3 rest days (and iso_adj is an EDGE rest day!), recall m_emp on iso_adj
+                            #                so m_emp keeps 2 CONSECUTIVE rest days AND emp snaps to CONSECUTIVE double rest!
+                            m_r_idxs = [
+                                i for i, d_iso in enumerate(ordered_isos)
+                                if (m_emp, d_iso) in assign and is_leave_text(assign[(m_emp, d_iso)]["shift_text"])
+                            ]
+                            if len(m_r_idxs) >= 3 and not ((i_adj - 1 in m_r_idxs) and (i_adj + 1 in m_r_idxs)):
+                                _put(emp, iso_old, home_sc, saved_tr_old["shift_text"])
+                                _put(emp, iso_adj, home_sc, "休假")
+                                _put(tr_emp, iso_adj, home_sc, saved_emp_adj["shift_text"])
+                                _put(m_emp, iso_adj, other_sc, saved_tr_adj["shift_text"])
+                                # Put tr_emp on iso_old back to other_sc OR rest if tr_emp only has 1 rest day
+                                tr_rc_now = _cur_rest_days_count(tr_emp)
+                                tr_bal = tr_p.get("balance") or {}
+                                tr_rem = float(tr_bal.get("rest_remaining") or 0.0)
+                                tr_is_ml = tr_bal.get("scheme") == "rent"
+                                saved_rv = None
+                                ret_vis = None
+                                if tr_rc_now < 2 and not tr_p.get("is_recent_newcomer") and (tr_rem - tr_rc_now) >= (2.0 if tr_is_ml else 1.0):
+                                    _put(tr_emp, iso_old, tr_p["home_shop"], "休假")
+                                else:
+                                    # If a visitor from another shop is currently covering `other_sc` on `iso_old`,
+                                    # let `tr_emp` take over that visitor's slot and return the visitor home (keeps other_sc at 3/3!)
+                                    ret_vis = next(
+                                        (
+                                            (ve, dict(vr))
+                                            for (ve, vd), vr in list(assign.items())
+                                            if vd == iso_old and ve not in {emp, tr_emp, m_emp}
+                                            and not by_emp[ve]["is_pt"] and (ve, iso_old) not in hard_locked
+                                            and not is_leave_text(vr["shift_text"]) and vr["shop_code"] == other_sc
+                                            and not vr.get("split_shop") and by_emp[ve]["home_shop"] != other_sc
+                                            and by_emp[ve]["home_shop"] in shop_rules
+                                        ),
+                                        None,
+                                    )
+                                    if ret_vis is not None:
+                                        rv_emp, saved_rv = ret_vis
+                                        rv_home = by_emp[rv_emp]["home_shop"]
+                                        rv_pol = shift_polarity(saved_rv["shift_text"], "")
+                                        rv_dt = day_types.get(iso_old, "Weekday")
+                                        rv_slots = _slots_for_day(shop_rules[rv_home], rv_dt)
+                                        rv_t = next(
+                                            (_ft_time_for_slot(shop_rules[rv_home], rv_dt, sl) for sl in rv_slots if _slot_polarity(sl) == rv_pol),
+                                            saved_rv["shift_text"],
+                                        )
+                                        _put(tr_emp, iso_old, other_sc, saved_rv["shift_text"])
+                                        _put(rv_emp, iso_old, rv_home, rv_t)
+                                        if _max_streak_for(rv_emp) > 6 or _has_continuity_flip(rv_emp):
+                                            assign[(rv_emp, iso_old)] = saved_rv
+                                            saved_rv = None
+                                            _put(tr_emp, iso_old, other_sc, saved_m_old["shift_text"])
+                                    else:
+                                        _put(tr_emp, iso_old, other_sc, saved_m_old["shift_text"])
+                                ok_edge = (
+                                    _max_streak_for(emp) <= 6 and not _has_continuity_flip(emp)
+                                    and _max_streak_for(tr_emp) <= 6 and not _has_continuity_flip(tr_emp)
+                                    and _max_streak_for(m_emp) <= 6 and not _has_continuity_flip(m_emp)
+                                    and _shop_day_ok(home_sc, iso_old) and _shop_day_ok(home_sc, iso_adj)
+                                    and _shop_day_ok(other_sc, iso_old) and _shop_day_ok(other_sc, iso_adj)
+                                    and _day_shop_stats(other_sc, iso_old)[0] <= _day_shop_stats(other_sc, iso_old)[1] + 1
+                                )
+                                if ok_edge:
+                                    snapped = True
+                                    break
+                                if saved_rv is not None and ret_vis is not None:
+                                    assign[(ret_vis[0], iso_old)] = saved_rv
+                                assign[(emp, iso_old)] = saved_emp_old
+                                assign[(emp, iso_adj)] = saved_emp_adj
+                                assign[(tr_emp, iso_old)] = saved_tr_old
+                                assign[(tr_emp, iso_adj)] = saved_tr_adj
+                                assign[(m_emp, iso_old)] = saved_m_old
+                                assign[(m_emp, iso_adj)] = saved_m_adj
                             before_m_adj = _rest_adj_score(emp) + _rest_adj_score(m_emp)
                             _put(emp, iso_old, home_sc, saved_tr_old["shift_text"])
                             _put(emp, iso_adj, home_sc, "休假")
