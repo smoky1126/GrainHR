@@ -113,9 +113,185 @@ def polish_consecutive_rest_and_avoid_pairs(ctx):
                         assign[(emp_b, iso1)] = saved_b1
                         assign[(emp_a, iso2)] = saved_a2
                         assign[(emp_b, iso2)] = saved_b2
+
+                        # Flexible-polarity same-day assist: if swapping (d1, d2) strictly improved consecutive rest
+                        # (`after_adj > before_adj`), but failed ONLY because of a PM->AM continuity flip on d1 or d2,
+                        # check if exchanging shift times with a non-locked same-shop teammate on d1 or d2 resolves it!
+                        if better_rest and after_max <= max(6, before_max):
+                            ctx.put(emp_a, iso1, saved_b1["shop_code"], saved_b1["shift_text"], split_shop=saved_b1["split_shop"], split_end=saved_b1["split_end"])
+                            ctx.put(emp_b, iso1, saved_a1["shop_code"], saved_a1["shift_text"], split_shop=saved_a1["split_shop"], split_end=saved_a1["split_end"])
+                            ctx.put(emp_a, iso2, saved_b2["shop_code"], saved_b2["shift_text"], split_shop=saved_b2["split_shop"], split_end=saved_b2["split_end"])
+                            ctx.put(emp_b, iso2, saved_a2["shop_code"], saved_a2["shift_text"], split_shop=saved_a2["split_shop"], split_end=saved_a2["split_end"])
+                            fixed_flex = False
+                            for fix_iso in (iso1, iso2):
+                                if fixed_flex:
+                                    break
+                                w_emp = emp_a if not is_leave_text(assign[(emp_a, fix_iso)]["shift_text"]) else emp_b
+                                w_row = assign[(w_emp, fix_iso)]
+                                if w_row.get("split_shop"):
+                                    continue
+                                sc_f = w_row["shop_code"]
+                                for (m_emp, m_d), m_row in list(assign.items()):
+                                    if m_d != fix_iso or m_emp in {emp_a, emp_b} or by_emp[m_emp]["is_pt"]:
+                                        continue
+                                    if (m_emp, fix_iso) in hard_locked or is_leave_text(m_row["shift_text"]) or m_row.get("split_shop"):
+                                        continue
+                                    if m_row["shop_code"] != sc_f:
+                                        continue
+                                    if shift_polarity(m_row["shift_text"]) == shift_polarity(w_row["shift_text"]):
+                                        continue
+                                    if not _can_take_swapped_shift(w_emp, m_row) or not _can_take_swapped_shift(m_emp, w_row):
+                                        continue
+                                    saved_m = dict(m_row)
+                                    saved_w = dict(w_row)
+                                    w_row["shift_text"], m_row["shift_text"] = saved_m["shift_text"], saved_w["shift_text"]
+                                    if (
+                                        not ctx.has_continuity_flip(emp_a)
+                                        and not ctx.has_continuity_flip(emp_b)
+                                        and not ctx.has_continuity_flip(m_emp)
+                                        and ctx.avoid_pair_penalty() <= before_avoid
+                                    ):
+                                        fixed_flex = True
+                                        break
+                                    assign[(w_emp, fix_iso)] = saved_w
+                                    assign[(m_emp, fix_iso)] = saved_m
+                            if fixed_flex:
+                                improved = True
+                                break
+                            assign[(emp_a, iso1)] = saved_a1
+                            assign[(emp_b, iso1)] = saved_b1
+                            assign[(emp_a, iso2)] = saved_a2
+                            assign[(emp_b, iso2)] = saved_b2
                     if improved:
                         break
         if not improved:
+            break
+
+    # Step 6b-repack: Same-shop 1-to-1 rest-block consolidation for shops with scattered weekday/weekend rests!
+    # Example: if a 3-FT shop has scattered rest days [Mon:C, Tue:A, Wed:B, Thu:C] (0 consecutive pairs!),
+    # test trading a single rest day (d_src, d_dst) between two same-shop colleagues (allowing same-day AM/PM
+    # polarity adjustment among that shop's non-locked workers) whenever total consecutive rest pairs strictly rises!
+    for _rp_round in range(6):
+        repacked = False
+        for sc_rp in ctx.shop_codes:
+            members = [p["employee_no"] for p in ft_profiles if p["home_shop"] == sc_rp]
+            if len(members) < 2:
+                continue
+            # Only run if at least one member in this shop has >= 2 rest days that aren't consecutive yet!
+            has_scattered = any(
+                ctx.cur_rest_days_count(e) >= 2 and ctx.rest_adj_score(e) < ctx.cur_rest_days_count(e) - 1
+                for e in members
+            )
+            if not has_scattered:
+                continue
+            before_shop_adj = sum(ctx.rest_adj_score(e) for e in members)
+            before_shop_av = ctx.avoid_pair_penalty()
+            for ia in range(len(members)):
+                ea = members[ia]
+                for ib in range(len(members)):
+                    if ia == ib:
+                        continue
+                    eb = members[ib]
+                    # Look for d_take (where eb rests & ea works at sc_rp, adjacent to ea's existing rest!)
+                    # and d_give (where ea has an isolated rest & eb works at sc_rp) — OR just shift rest
+                    # while keeping exact rest counts and exact daily shop headcounts!
+                    ea_rests = [
+                        i for i, iso_c in enumerate(ordered_isos)
+                        if (ea, iso_c) in assign and is_leave_text(assign[(ea, iso_c)]["shift_text"])
+                    ]
+                    if len(ea_rests) < 2:
+                        continue
+                    for d_take in range(len(ordered_isos)):
+                        if d_take in ea_rests:
+                            continue
+                        if (d_take - 1 not in ea_rests) and (d_take + 1 not in ea_rests):
+                            continue
+                        iso_t = ordered_isos[d_take]
+                        if (ea, iso_t) in hard_locked or (eb, iso_t) in hard_locked:
+                            continue
+                        row_ea_t = assign.get((ea, iso_t))
+                        row_eb_t = assign.get((eb, iso_t))
+                        if not row_ea_t or not row_eb_t or row_ea_t.get("split_shop"):
+                            continue
+                        if is_leave_text(row_ea_t["shift_text"]) or not (is_leave_text(row_eb_t["shift_text"]) and "休假" in row_eb_t["shift_text"]):
+                            continue
+                        if row_ea_t["shop_code"] != sc_rp:
+                            continue
+                        for d_give in ea_rests:
+                            if (d_give - 1 in ea_rests) or (d_give + 1 in ea_rests):
+                                continue  # Keep already-consecutive rests intact
+                            iso_g = ordered_isos[d_give]
+                            if (ea, iso_g) in hard_locked or (eb, iso_g) in hard_locked:
+                                continue
+                            row_ea_g = assign.get((ea, iso_g))
+                            row_eb_g = assign.get((eb, iso_g))
+                            if not row_ea_g or not row_eb_g or row_eb_g.get("split_shop"):
+                                continue
+                            if not (is_leave_text(row_ea_g["shift_text"]) and "休假" in row_ea_g["shift_text"]):
+                                continue
+                            if is_leave_text(row_eb_g["shift_text"]) or row_eb_g["shop_code"] != sc_rp:
+                                continue
+                            # Snapshot ALL non-locked workers at sc_rp on iso_t and iso_g so we can rebalance AM/PM if needed
+                            snap_cells = {
+                                (oe, od): dict(er)
+                                for (oe, od), er in assign.items()
+                                if od in {iso_t, iso_g} and (oe in {ea, eb} or er["shop_code"] == sc_rp)
+                            }
+                            # Apply rest swap first
+                            ctx.put(ea, iso_t, sc_rp, "休假")
+                            ctx.put(eb, iso_t, sc_rp, snap_cells[(ea, iso_t)]["shift_text"])
+                            ctx.put(eb, iso_g, sc_rp, "休假")
+                            ctx.put(ea, iso_g, sc_rp, snap_cells[(eb, iso_g)]["shift_text"])
+
+                            def _fix_day_polarities(target_iso):
+                                """If any worker at sc_rp on target_iso has a PM->AM flip, try swapping shift times with a teammate."""
+                                w_list = [
+                                    (oe, assign[(oe, target_iso)])
+                                    for oe in members
+                                    if (oe, target_iso) in assign
+                                    and not is_leave_text(assign[(oe, target_iso)]["shift_text"])
+                                    and assign[(oe, target_iso)]["shop_code"] == sc_rp
+                                    and not assign[(oe, target_iso)].get("split_shop")
+                                    and (oe, target_iso) not in hard_locked
+                                ]
+                                if all(not ctx.has_continuity_flip(oe) and _newcomer_polarity_allowed(by_emp[oe], shift_polarity(er["shift_text"])) for oe, er in w_list):
+                                    return True
+                                if len(w_list) >= 2:
+                                    for i1 in range(len(w_list)):
+                                        for i2 in range(i1 + 1, len(w_list)):
+                                            e1, r1 = w_list[i1]
+                                            e2, r2 = w_list[i2]
+                                            t1, t2 = r1["shift_text"], r2["shift_text"]
+                                            r1["shift_text"], r2["shift_text"] = t2, t1
+                                            if all(not ctx.has_continuity_flip(oe) and _newcomer_polarity_allowed(by_emp[oe], shift_polarity(er["shift_text"])) for oe, er in w_list):
+                                                return True
+                                            r1["shift_text"], r2["shift_text"] = t1, t2
+                                return False
+
+                            ok_pol = _fix_day_polarities(iso_t) and _fix_day_polarities(iso_g)
+                            after_shop_adj = sum(ctx.rest_adj_score(e) for e in members)
+                            ok_rp = (
+                                ok_pol
+                                and after_shop_adj > before_shop_adj
+                                and ctx.avoid_pair_penalty() <= before_shop_av
+                                and all(ctx.max_streak_for(e) <= 6 and not ctx.has_continuity_flip(e) for e in members)
+                                and ctx.shop_day_ok(sc_rp, iso_t)
+                                and ctx.shop_day_ok(sc_rp, iso_g)
+                            )
+                            if ok_rp:
+                                repacked = True
+                                break
+                            for k_s, v_s in snap_cells.items():
+                                assign[k_s] = v_s
+                        if repacked:
+                            break
+                    if repacked:
+                        break
+                if repacked:
+                    break
+            if repacked:
+                break
+        if not repacked:
             break
 
     # Step 6b-cross: Traveler-assisted consecutive-rest snapper

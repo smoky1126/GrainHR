@@ -161,6 +161,7 @@ def rebalance_overstaffed_days(ctx):
                             ) else 1
                             cand_key = (
                                 t_rc,
+                                -(t_rem - t_rc) if t_rc >= 2 else 0.0,
                                 1 if t_is_ml else 0,
                                 1 if tp.get("leave_date") else 0,
                                 adj_bonus,
@@ -329,6 +330,7 @@ def rebalance_overstaffed_days(ctx):
                     1 if is_ml else 0,
                     1 if p_rm.get("leave_date") else 0,
                     rc_rm,
+                    -(rem_rm - rc_rm) if rc_rm >= 2 else 0.0,
                     adj_b,
                     int(p_rm.get("prev_week_fairness_tier") or 0),
                     -rem_rm,
@@ -434,6 +436,129 @@ def rebalance_cross_shop_third_rest(ctx):
                 fair_moved = True
                 break
         if not fair_moved:
+            break
+
+    # Step 6a2-bal: High-Balance 3rd-Rest Fairness Pass!
+    # If ANY non-locked staff member `don_emp` ended up with >= 3 rest days while a staying local colleague
+    # `t_emp` at a reachable shop has strictly MORE unused rest balance remaining (t_rem - t_rc >= don_rem - don_rc + 2.0)
+    # and < 3 rest days (e.g. TW staff with 7d/5d remaining vs JD staff with 4d), recall `don_emp`'s isolated/edge
+    # 3rd rest day (so `don_emp` keeps 2 CONSECUTIVE rest days!) and route a proven traveler to cover `t_emp`'s shift
+    # (preferring a day adjacent to `t_emp`'s existing rest day for consecutive rest!).
+    for _bal_round in range(6):
+        bal_moved = False
+        donors = []
+        for p_d in ctx.ft_profiles:
+            d_emp = p_d["employee_no"]
+            d_r_idxs = [
+                i for i, d_iso in enumerate(ordered_isos)
+                if (d_emp, d_iso) in assign
+                and is_leave_text(assign[(d_emp, d_iso)]["shift_text"])
+                and "休假" in assign[(d_emp, d_iso)]["shift_text"]
+                and (d_emp, d_iso) not in hard_locked
+            ]
+            if len(d_r_idxs) >= 3:
+                d_rem = float((p_d.get("balance") or {}).get("rest_remaining") or 0.0)
+                donors.append((d_rem - len(d_r_idxs), d_emp, d_r_idxs))
+        donors.sort()
+
+        for d_rem_after, don_emp, d_r_idxs in donors:
+            p_don = by_emp[don_emp]
+            don_home = p_don["home_shop"]
+            # Prefer recalling an isolated rest day first, then an edge rest day (keeps remaining 2 consecutive!)
+            recall_order = sorted(
+                d_r_idxs,
+                key=lambda i_r: (
+                    0 if ((i_r - 1 not in d_r_idxs) and (i_r + 1 not in d_r_idxs)) else (
+                        1 if ((i_r - 1 in d_r_idxs) ^ (i_r + 1 in d_r_idxs)) else 2
+                    ),
+                    -i_r,
+                ),
+            )
+            best_bm = None
+            for i_r in recall_order:
+                iso_r = ordered_isos[i_r]
+                saved_don_r = dict(assign[(don_emp, iso_r)])
+                # Either `don_emp` themselves is a traveler, OR a proven traveler `tr_emp` working at `don_home`
+                # (or resting on another day? here working at `don_home` on `iso_r`!) can hand off their shift to `don_emp`!
+                cand_travelers = []
+                if any(ts in shop_rules and ts != don_home for ts in (p_don.get("cross_shop_history") or [])):
+                    cand_travelers.append((don_emp, None))
+                for (tr_e, tr_d), tr_row in list(assign.items()):
+                    if tr_d != iso_r or tr_e == don_emp or by_emp[tr_e]["is_pt"]:
+                        continue
+                    if (tr_e, iso_r) in hard_locked or is_leave_text(tr_row["shift_text"]) or tr_row.get("split_shop"):
+                        continue
+                    if tr_row["shop_code"] != don_home:
+                        continue
+                    tr_p = by_emp[tr_e]
+                    if any(ts in shop_rules and ts != don_home for ts in (tr_p.get("cross_shop_history") or [])):
+                        cand_travelers.append((tr_e, dict(tr_row)))
+
+                for tr_emp, saved_tr_home in cand_travelers:
+                    p_tr = by_emp[tr_emp]
+                    tr_shops = [ts for ts in (p_tr.get("cross_shop_history") or []) if ts in shop_rules and ts != don_home]
+                    if saved_tr_home is not None:
+                        don_pol = shift_polarity(saved_tr_home["shift_text"], "")
+                        if not _newcomer_polarity_allowed(p_don, don_pol):
+                            continue
+                    for target_sc in tr_shops:
+                        for (t_emp, t_iso), t_entry in list(assign.items()):
+                            if t_iso != iso_r or t_entry["shop_code"] != target_sc or t_entry.get("split_shop"):
+                                continue
+                            if (t_emp, iso_r) in hard_locked or is_leave_text(t_entry["shift_text"]):
+                                continue
+                            tp = by_emp.get(t_emp)
+                            if not tp or tp["is_pt"] or tp.get("is_recent_newcomer") or tp.get("leave_date"):
+                                continue
+                            t_bal = tp.get("balance") or {}
+                            if t_bal.get("scheme") == "rent":
+                                continue
+                            t_rc = ctx.cur_rest_days_count(t_emp)
+                            t_rem = float(t_bal.get("rest_remaining") or 0.0)
+                            t_rem_after = t_rem - t_rc
+                            if t_rc >= 3 or (t_rem_after < d_rem_after + 2.0):
+                                continue
+                            t_pol = shift_polarity(t_entry["shift_text"], "")
+                            if not _newcomer_polarity_allowed(p_tr, t_pol) or not _travel_polarity_allowed(p_tr, target_sc, t_pol):
+                                continue
+                            saved_t = dict(t_entry)
+                            if saved_tr_home is not None:
+                                ctx.put(don_emp, iso_r, don_home, saved_tr_home["shift_text"])
+                            ctx.put(tr_emp, iso_r, target_sc, saved_t["shift_text"])
+                            ctx.put(t_emp, iso_r, tp["home_shop"], "休假")
+                            ok_bm = (
+                                ctx.max_streak_for(don_emp) <= 6 and not ctx.has_continuity_flip(don_emp)
+                                and ctx.max_streak_for(tr_emp) <= 6 and not ctx.has_continuity_flip(tr_emp)
+                            )
+                            t_adj_after = ctx.rest_adj_score(t_emp)
+                            assign[(don_emp, iso_r)] = saved_don_r
+                            if saved_tr_home is not None:
+                                assign[(tr_emp, iso_r)] = saved_tr_home
+                            assign[(t_emp, iso_r)] = saved_t
+                            if ok_bm:
+                                t_adj_before = ctx.rest_adj_score(t_emp)
+                                k_bm = (
+                                    0 if t_adj_after > t_adj_before else 1,
+                                    -t_rem_after,
+                                    t_rc,
+                                    0 if saved_tr_home is None else 1,
+                                    t_emp,
+                                )
+                                if best_bm is None or k_bm < best_bm[0]:
+                                    best_bm = (k_bm, iso_r, don_emp, tr_emp, saved_tr_home, target_sc, t_emp, saved_t["shift_text"])
+                if best_bm is not None:
+                    break
+            if best_bm is not None:
+                _kbm, iso_r, don_emp, tr_emp, saved_tr_home, target_sc, t_emp, t_shift = best_bm
+                if saved_tr_home is not None:
+                    ctx.put(don_emp, iso_r, by_emp[don_emp]["home_shop"], saved_tr_home["shift_text"])
+                ctx.put(tr_emp, iso_r, target_sc, t_shift)
+                ctx.put(t_emp, iso_r, by_emp[t_emp]["home_shop"], "休假")
+                planned_rest[don_emp].discard(iso_r)
+                planned_rest[t_emp].add(iso_r)
+                bal_moved = True
+                break
+        if not bal_moved:
             break
 
 

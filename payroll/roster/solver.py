@@ -296,7 +296,27 @@ def _place_baseline_rest_days(ctx):
         prev_pol = str(prev.get("last_polarity") or "")
         need_flip_mon = bool(prev_days > 0 and prev_pol in {"AM", "PM"} and target_pol.get(p["employee_no"]) != prev_pol)
         rem = float((p.get("balance") or {}).get("rest_remaining") or 0.0)
-        return (0 if prev_days >= 5 else 1, -prev_days, 0 if need_flip_mon else 1, -rem, p["employee_no"])
+        # Travelers covering a tight high-balance shop (e.g. JD -> TW) pick their weekday rest BEFORE
+        # non-traveling teammates take all weekday rest slots, keeping the traveler free on peak days without PT!
+        xshops = [s for s in (p.get("cross_shop_history") or []) if s in shop_rules and s != p.get("home_shop")]
+        covers_tight_high_bal = any(
+            any(
+                float((x.get("balance") or {}).get("rest_remaining") or 0.0) >= 4.0
+                and not x.get("leave_date")
+                and (x.get("balance") or {}).get("scheme") != "rent"
+                for x in ctx.ft_profiles
+                if x["home_shop"] == tsc
+            )
+            for tsc in xshops
+        )
+        return (
+            0 if prev_days >= 5 else 1,
+            0 if covers_tight_high_bal else 1,
+            -prev_days,
+            0 if need_flip_mon else 1,
+            -rem,
+            p["employee_no"],
+        )
 
     for p in sorted(ctx.ft_profiles, key=_rest_priority):
         emp = p["employee_no"]
@@ -371,6 +391,28 @@ def _place_baseline_rest_days(ctx):
                     and (my_xshops & set(op.get("cross_shop_history") or []))
                 )
                 score += cotravel_off * 3.5
+            # Keep a cross-shop traveler available on days when a tight travel shop has NO PT surplus
+            # (e.g. Fri/Sat at a 3-FT shop with weekday PTs) so they can sub for high-rest-balance colleagues there!
+            if my_xshops:
+                for tsc in my_xshops:
+                    if tsc not in shop_rules or tsc == home:
+                        continue
+                    t_rule = shop_rules[tsc]
+                    t_ft_cnt = sum(1 for x in ctx.ft_profiles if x["home_shop"] == tsc)
+                    t_pt_here = sum(
+                        1 for (pe, pd), pe_row in assign.items()
+                        if pd == iso and by_emp[pe]["is_pt"] and pe_row["shop_code"] == tsc and not is_leave_text(pe_row["shift_text"])
+                    )
+                    t_min = _min_for_day(t_rule, dtype)
+                    t_high_bal = any(
+                        float((x.get("balance") or {}).get("rest_remaining") or 0.0) >= 4.0
+                        and not x.get("leave_date")
+                        and (x.get("balance") or {}).get("scheme") != "rent"
+                        for x in ctx.ft_profiles
+                        if x["home_shop"] == tsc
+                    )
+                    if t_high_bal and (t_ft_cnt + t_pt_here) <= t_min:
+                        score += 6.0
             candidates.append((score, idx, iso))
 
         if candidates:
@@ -454,6 +496,11 @@ def solve_retail_schedule(
 
     # Steps 6b, 6b-cross, 6b2: Consecutive double-rest polish & avoid-pair separation
     polish_consecutive_rest_and_avoid_pairs(ctx)
+
+    # Final cleanup pass: if Step 6b freed a teammate's AM continuity or satisfied all 2nd-rest caps,
+    # route any remaining 4/3 overstaffed day (e.g. Sun JD) to give the highest-balance colleague a 3rd rest day!
+    rebalance_overstaffed_days(ctx)
+    rebalance_cross_shop_third_rest(ctx)
 
     # Steps 6c & 7: OT balance swaps & opportunistic comp shifts
     ot_comp_notes = polish_ot_and_comp_shifts(ctx)
