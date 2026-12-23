@@ -1,18 +1,50 @@
 """Deterministic 5-Shop Retail Roster Solver (<0.1s, zero timeouts, 100% hard-rule compliant).
 
-Priority hierarchy (exact match to commercial retail bakery operations):
-1. Priority 1 — Store Operation & Manpower First:
-   Satisfy every shop's daily weekday/Sat/Sun/PH staffing target (AM opener + PM closer +
-   configured slots) using home staff, PT habits, full-day cross-shop subs, and half-day
-   split transfers. Never understaff a shop to clear OT or leftover rest days.
-2. Priority 2 — Fair Baseline Rest Day & Shift Continuity:
-   Keep AM/PM continuity within every consecutive work streak (including Sun->Mon boundary),
-   prefer weekly AM <-> PM rotation, avoid >6 consecutive workdays, and give every FT staff
-   at least 1 rest day per week when total manpower permits (favoring their stable rest weekday).
-3. Priority 3 — Surplus Capacity -> OT Compensation & Extra Days Off:
-   Once store manpower is secured, apply quieter shop `comp_shifts` for FT staff with positive
-   `ot_balance` (> 0h), and grant double/triple days off from genuine surplus capacity to staff
-   with high `rest_remaining`. Uncompensated OT & unused rest days roll over automatically.
+Unified 5-Tier Priority Hierarchy (strictly non-contradictory; higher tier always wins):
+
+Tier 1 — Hard Safety & Legal/Contract Invariants (NEVER violated):
+  1a. Zero double-booking across all shops on any date.
+  1b. Locked cells (manual leaves/requests, pre-filled shifts) preserved verbatim.
+  1c. Departed dates (after `leave_date`) never scheduled.
+  1d. Night -> Morning (`PM -> AM`) without >= 1 rest/leave day in between is FORBIDDEN (too tiring).
+      Morning -> Night (`AM -> PM`) IS permitted (~18h rest), with a soft preference for steady blocks.
+  1e. Unreported PTs are NEVER auto-scheduled (only explicitly reported PT offers are used).
+  1f. Newcomer training lock (< 30 days employed): stay on trained polarity only (e.g. PM-only until AM trained).
+  1g. Cross-shop eligibility & per-shop polarity lock: only staff with >= 3 recent shifts at a target shop
+      (or configured overrides) may visit it, and only on polarities they actually worked there (e.g. PM-only).
+
+Tier 2 — Store Operation & Daily Manpower (Priority 1 Operational Goal):
+  2a. Every store meets weekday/Sat/Sun/PH headcount target, >= 1 AM opener (never 2 AM on 1-AM shops),
+      and required PM closers (2 closers at TW/TKS/JD/WC; 1 at HKU).
+  2b. Use home FT + reported PT offers (flexible: prefer using all helpful offers, skip redundant overlaps)
+      + proven full-day cross-shop subs / historical mid-shift splits.
+  2c. True 3-shop floaters keep their configured base shop and float cleanly across their active shops.
+
+Tier 3 — Fair Weekly Rest & Streak Health:
+  3a. Every FT staff gets >= 1 baseline rest day/week (target <= 6 consecutive workdays), staggered across
+      all 7 days for surplus stores and across co-travelers covering the same target store.
+  3b. No redundant 4th/5th body on an already-full store: route surplus travelers to sub other stores (letting
+      local staff take rest) or grant a same-store day off rather than overstaffing.
+  3c. Rest-day caps & priority:
+      - Newcomers (< 30 days): max 1 auto rest day/week.
+      - Mainland (`rent` scheme): 1 rest day/week (2 only if `rest_remaining - 1 >= 2.0`).
+      - Departing (`leave_date` set): max 2 auto rest days/week, ranked behind staying colleagues.
+      - Staying local staff: up to 2 auto rest days/week (never negative balance), prioritizing colleagues who
+        did NOT get double rest / AL last week.
+      - 3rd auto rest day: ONLY when ALL stores smoothly hit daily targets all week AND no staying local
+        colleague with spare rest is stuck at <= 1 rest day (or severe >= +2 pile-up fallback).
+
+Tier 4 — Consecutive Double Rest & Shift Quality:
+  4a. Strongly prefer consecutive double rest days (Pass E yield, Step 6a3 3-rest donor recall / proven split,
+      Step 6b same-shop swap, Step 6b-cross traveler-assisted swap) unless mathematically unavoidable.
+  4b. Soft `avoid_pairs`: avoid same-shop + same-shift (`AM+AM`, `PM+PM`, `LONG`) overlap when manpower allows
+      (same shop on opposite `AM`/`PM` shifts is completely fine).
+  4c. Weekly `AM <-> PM` rotation for trained veterans.
+
+Tier 5 — Opportunistic OT Compensation & Rollover:
+  5a. Balance long/normal/comp shifts across teammates (`Step 6c`) and apply quieter `comp_shifts` (`Step 7`)
+      for positive `ot_balance` while keeping exact open/close times and >= 1 normal-start PM peer.
+  5b. Any uncompensated OT or unused rest days roll over automatically; never understaff to clear balances.
 """
 
 from collections import defaultdict
@@ -623,6 +655,18 @@ def solve_retail_schedule(
             # Avoid resting on days where shop has extra headcount requested
             if extra_need.get((home, iso), 0) > 0:
                 score += 5.0
+            # Stagger co-travelers who cover the SAME target store (e.g. two WC staff covering TKS!)
+            # so both backups don't rest on the exact same day and leave the target store short!
+            my_xshops = set(p.get("cross_shop_history") or [])
+            if my_xshops:
+                cotravel_off = sum(
+                    1 for op in ft_profiles
+                    if op["employee_no"] != emp
+                    and (op["employee_no"], iso) in assign
+                    and is_leave_text(assign[(op["employee_no"], iso)]["shift_text"])
+                    and (my_xshops & set(op.get("cross_shop_history") or []))
+                )
+                score += cotravel_off * 3.5
             candidates.append((score, idx, iso))
 
         if candidates:
@@ -1510,10 +1554,8 @@ def solve_retail_schedule(
                 t_pol = shift_polarity(t_entry["shift_text"], t_entry.get("split_end") or "")
                 tr_id = traveler_p["employee_no"]
                 pat = (traveler_p.get("cross_shop_patterns") or {}).get(target_sc) or {}
-                # If this traveler predominantly does partial/mid-shift splits at target_sc (e.g. half-day split),
-                # do NOT pull them for full-day discretionary holiday swaps at target_sc!
-                if pat.get("prefer_partial") and t_rest_cnt >= 1:
-                    return None
+                # Soft-prefer full-day travelers before partial-split travelers (`prefer_partial`),
+                # while still allowing PM cover when needed (and always enforcing `_travel_polarity_allowed`!).
                 target_bridge = None
                 if (
                     not _newcomer_polarity_allowed(traveler_p, t_pol)
@@ -1557,6 +1599,7 @@ def solve_retail_schedule(
                     1 if t_is_ml else 0,
                     1 if tp.get("leave_date") else 0,
                     0 if is_consec_t else 1,
+                    1 if pat.get("prefer_partial") else 0,
                     int(tp.get("prev_week_fairness_tier") or 0),
                     int(tp.get("prev_week_off_days") or 0),
                     -t_rem,

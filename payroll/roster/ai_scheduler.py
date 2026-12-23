@@ -543,11 +543,13 @@ PRIORITY HIERARCHY TO JUDGE BY:
 
 HARD RULES FOR ANY `recommended_tweaks`:
 - NEVER modify any cell listed in `locked_cells`.
-- NEVER move an employee to a shop outside their `home` or recent `cross_shop_history` (staff who didn't travel to that shop in recent months stay in their own shop!).
-- NEVER schedule inactive PT staff who have `recent_work_days == 0`.
-- NEVER create an AM<->PM mid-streak flip or leave a shop below its minimum headcount.
+- NEVER move an employee to a shop outside their `home` or recent `cross_shop_history` (or assign a polarity outside their `cross_shop_polarities`, e.g. PM-only visitors must never open AM at a visited store!).
+- NEVER assign an untrained polarity to a recent newcomer (`is_recent_newcomer` must stay within `trained_polarities`) or give them double rest days.
+- NEVER schedule unreported/inactive PT staff (`recent_work_days == 0`).
+- NEVER create a Night -> Morning (`PM -> AM`) mid-streak flip without a rest day, or leave a shop below its minimum headcount. (Morning -> Night `AM -> PM` IS allowed.)
+- Respect soft `avoid_pairs` (same shop on opposite AM/PM shifts is fine; avoid same-shop + same-shift overlap unless manpower requires it).
 - If `remaining_issues` is non-empty (e.g. a 7-day work streak warning or coverage gap), PRIORITIZE outputting `recommended_tweaks` that cleanly resolve those issues BEFORE the schedule is shown to the user! Partial-hour / half-day split transfers (`split_shop` + `split_end`, e.g. 4-5.5h at Shop A then 5-5.5h closing Shop B) are welcome for eligible travelers.
-- Otherwise only include a tweak if it genuinely makes the schedule noticeably better (e.g. smarter cross-shop swap among eligible travelers, grouping 2 rest days together, or a cleaner OT comp). If already optimal, return `"recommended_tweaks": []`.
+- Otherwise only include a tweak if it genuinely makes the schedule noticeably better (e.g. smarter cross-shop swap among eligible travelers, grouping 2 rest days consecutively, or a cleaner OT comp). If already optimal, return `"recommended_tweaks": []`.
 
 OUTPUT STRICT JSON ONLY (concise Traditional Chinese / Hong Kong Cantonese):
 {
@@ -650,6 +652,7 @@ def review_schedule_with_ai(
                 "prev_week_off_days": p.get("prev_week_off_days", 0),
                 "prev_week_had_double_or_al": bool(p.get("prev_week_had_double_or_al", False)),
                 "is_recent_newcomer": bool(p.get("is_recent_newcomer", False)),
+                "leave_date": str(p.get("leave_date") or ""),
                 "trained_polarities": p.get("trained_polarities") or ["AM", "PM"],
                 "cross_shop_polarities": {
                     k: (v.get("allowed_polarities") or [])
@@ -669,6 +672,7 @@ def review_schedule_with_ai(
         "dates": [{"date": d["date"], "label": d["label"]} for d in holiday_ctx["days"]],
         "shop_coverage": cov_compact,
         "locked_cells": [f"{emp}@{iso}:{c['shift_text']}" for (emp, iso), c in (locked_cells or {}).items()],
+        "avoid_same_shift_pairs": [list(pair) for pair in load_avoid_pairs("retail")],
         "remaining_issues": [*(validation.get("critical") or []), *(validation.get("warnings") or [])],
         "user_instructions": str(user_instructions or "").strip(),
         "schedule": staff_rows,
