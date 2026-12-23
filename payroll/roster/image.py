@@ -98,35 +98,39 @@ def _load_font(size, *, bold=False):
     return ImageFont.load_default()
 
 
-def _short_display_name(person, all_people=None):
-    """Short, easy-to-read roster nickname (e.g. 'Sherry', 'Eudora', 'Annie', '劉海洋') instead of full legal name."""
+def _full_display_name(person):
+    """Clean full name for roster posters/PDFs, e.g. '麥愛媚 (Sherry)', '甄丹丹 (Olivia)', '劉海洋'."""
     import re
 
-    def _raw_nick(p):
-        hint = str(p.get("roster_hint") or "").strip()
-        zh = str(p.get("name_zh") or "").strip()
-        if hint:
-            # Handle slash forms like "婷/Yuki" or "熙/Jeremy"
-            if "/" in hint:
-                parts = [x.strip() for x in hint.split("/") if x.strip()]
-                eng = next((x for x in parts if x.isascii() and len(x) >= 2), "")
-                return eng or parts[-1]
-            # Handle mixed Chinese + English like "彭燕 Annie" or "甄丹丹 Olivia"
-            m_en = re.search(r"([A-Za-z][A-Za-z\-]{1,14})$", hint)
-            if m_en and any(ord(ch) > 127 for ch in hint):
-                return m_en.group(1)
-            return hint
-        return zh or str(p.get("name_en") or p.get("roster_name") or p.get("employee_no") or "").strip()
+    zh = str(person.get("name_zh") or "").strip()
+    hint = str(person.get("roster_hint") or "").strip()
+    if zh and hint:
+        if hint == zh:
+            return zh
+        # Deduplicate hints that already repeat the Chinese name, e.g. "彭燕 Annie" -> "彭燕 (Annie)"
+        if hint.startswith(zh):
+            rest = hint[len(zh) :].strip(" /·-()")
+            return f"{zh} ({rest})" if rest else zh
+        if "/" in hint:
+            parts = [x.strip() for x in hint.split("/") if x.strip()]
+            eng = next((x for x in parts if x.isascii() and len(x) >= 2), "")
+            if eng:
+                return f"{zh} ({eng})"
+        m_en = re.search(r"([A-Za-z][A-Za-z\-]{1,14})$", hint)
+        if m_en and any(ord(ch) > 127 for ch in hint):
+            return f"{zh} ({m_en.group(1)})"
+        return f"{zh} ({hint})"
+    return str(person.get("display_name") or zh or hint or person.get("roster_name") or person.get("employee_no") or "").strip()
 
-    nick = _raw_nick(person)
-    if all_people:
-        # If two staff in the same poster share the same short nickname (e.g. two Kellys), keep surname + nickname
-        dups = sum(1 for other in all_people if other.get("employee_no") != person.get("employee_no") and _raw_nick(other).lower() == nick.lower())
-        if dups > 0:
-            zh = str(person.get("name_zh") or "").strip()
-            if zh and zh != nick:
-                return f"{zh[0]}·{nick}"
-    return nick
+
+def _fit_font(draw, text, max_w, base_size, *, min_size=16, bold=False):
+    """Return the largest font <= base_size so `text` fits cleanly inside `max_w` without truncation."""
+    for sz in range(base_size, min_size - 1, -1):
+        f = _load_font(sz, bold=bold)
+        w, _h = _text_size(draw, text, f)
+        if w <= max_w:
+            return f
+    return _load_font(min_size, bold=bold)
 
 
 def _text_size(draw, text, font, stroke_width=0):
@@ -321,15 +325,14 @@ def _render_roster_week_image(
             elif not focus_shop and home:
                 tags.append(_short_shop(home))
 
-            name_text = _short_display_name(person, display_people)
-            if len(name_text) > 13:
-                name_text = name_text[:12] + "…"
+            name_text = _full_display_name(person)
+            name_font = _fit_font(draw, name_text, name_col_w - 30, 23)
             if tags:
-                draw.text((tx0 + 18, ry0 + 16), name_text, font=f_name, fill=_INK)
+                draw.text((tx0 + 16, ry0 + 16), name_text, font=name_font, fill=_INK)
                 tag_str = " · ".join(tags)
-                _draw_pill(draw, tx0 + 18, ry0 + 50, tag_str, f_tag, "#EFEAE1", "#DCD4C7", "#5B5248", pad_x=8, pad_y=2)
+                _draw_pill(draw, tx0 + 16, ry0 + 50, tag_str, f_tag, "#EFEAE1", "#DCD4C7", "#5B5248", pad_x=8, pad_y=2)
             else:
-                draw.text((tx0 + 18, ry0 + 28), name_text, font=f_name, fill=_INK)
+                draw.text((tx0 + 16, ry0 + 28), name_text, font=name_font, fill=_INK)
 
             # 7 Day Cells
             for i, d in enumerate(valid_dates[:7]):
@@ -572,14 +575,13 @@ def _render_all_shops_overview_image(
                     tags.append("兼職")
                 if home and home != sc:
                     tags.append(f"支援·原{_short_shop(home)}")
-                name_text = _short_display_name(person, people)
-                if len(name_text) > 13:
-                    name_text = name_text[:12] + "…"
+                name_text = _full_display_name(person)
+                name_font = _fit_font(draw, name_text, name_col_w - 28, 22)
                 if tags:
-                    draw.text((tx0 + 16, ry0 + 12), name_text, font=f_name, fill=_INK)
+                    draw.text((tx0 + 16, ry0 + 12), name_text, font=name_font, fill=_INK)
                     _draw_pill(draw, tx0 + 16, ry0 + 44, " · ".join(tags), f_tag, "#EFEAE1", "#DCD4C7", "#5B5248", pad_x=7, pad_y=2)
                 else:
-                    draw.text((tx0 + 16, ry0 + 24), name_text, font=f_name, fill=_INK)
+                    draw.text((tx0 + 16, ry0 + 24), name_text, font=name_font, fill=_INK)
 
                 for i, d in enumerate(valid_dates[:7]):
                     cx0 = tx0 + name_col_w + i * day_col_w
