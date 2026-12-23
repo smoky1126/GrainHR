@@ -307,28 +307,106 @@ def solve_retail_schedule(
         if not by_emp[emp]["is_pt"] and is_leave_text(entry["shift_text"]):
             planned_rest[emp].add(iso)
 
-    # 4. Pre-assign PT staff on their habitual weekdays & PT-priority slots
+    # 4. Pre-assign PT staff:
+    #    (a) Reported/provided `pt_available` offers (flexible mode: prefer using ALL helpful PT offers to
+    #        cover PT slots, prevent cross-shop transfers, and unlock FT rest days; only hold truly redundant
+    #        overlapping offers on standby to avoid overstaffing & wasted PT cost!)
+    #    (b) Optional habitual PT auto-fill when `auto_fill_pt=True`.
     # Skip inactive PT staff who had 0 shifts in the last ~2 months (e.g. left but not yet marked resigned)
+    pt_offers_raw = []
+    seen_offer_keys = set()
+    for item in constraints.get("pt_available") or []:
+        emp = str(item.get("employee_no") or "").strip()
+        iso = str(item.get("work_date") or "").strip()[:10]
+        sc = str(item.get("shop_code") or "").strip()
+        stxt = normalize_shift_text(item.get("shift_text") or "")
+        if emp in by_emp and by_emp[emp]["is_pt"] and iso in iso_to_idx and sc in shop_rules and shift_hours(stxt) > 0:
+            if (emp, iso) not in hard_locked and (emp, iso) not in pt_blocked and (emp, iso) not in seen_offer_keys:
+                seen_offer_keys.add((emp, iso))
+                pt_offers_raw.append({"employee_no": emp, "work_date": iso, "shop_code": sc, "shift_text": stxt})
+
     active_pt_profiles = [
         p for p in pt_profiles
         if p.get("recent_work_days", 1) > 0
         or any((p["employee_no"], iso) in hard_locked for iso in ordered_isos)
+        or any(o["employee_no"] == p["employee_no"] for o in pt_offers_raw)
     ]
     pt_exact = set(str(e).strip() for e in (constraints.get("pt_exact_schedule") or []) if str(e).strip())
     auto_fill_pt = bool(constraints.get("auto_fill_pt", True))
     pt_days_used = defaultdict(int)
     for p in active_pt_profiles:
         emp = p["employee_no"]
-        home = p["home_shop"]
-        if home not in shop_rules:
-            continue
         for iso in ordered_isos:
             if (emp, iso) in assign and not is_leave_text(assign[(emp, iso)]["shift_text"]):
                 pt_days_used[emp] += 1
+
+    # 4a. Evaluate flexible `pt_available` offers day-by-day & shop-by-shop
+    pt_standby = defaultdict(list)  # (shop_code, iso) -> [offer, ...]
+    offers_by_shop_day = defaultdict(list)
+    for off in pt_offers_raw:
+        offers_by_shop_day[(off["shop_code"], off["work_date"])].append(off)
+
+    for (sc, iso), day_offers in sorted(offers_by_shop_day.items(), key=lambda kv: (kv[0][1], kv[0][0])):
+        dtype = day_types.get(iso, "Weekday")
+        rule = shop_rules[sc]
+        day_slots = _slots_for_day(rule, dtype)
+        pref_pt_slots = [sl for sl in day_slots if sl.get("prefer_pt")]
+        eff_min = max(
+            _min_for_day(rule, dtype),
+            1 + _required_pm_for_day(rule, dtype)
+            if not any(_slot_polarity(sl) == "LONG" for sl in day_slots)
+            else _min_for_day(rule, dtype),
+        )
+        already_pt = sum(
+            1 for (pe, pd), pe_row in assign.items()
+            if pd == iso and by_emp[pe]["is_pt"] and pe_row["shop_code"] == sc and not is_leave_text(pe_row["shift_text"])
+        )
+        home_fts = [p for p in ft_profiles if p["home_shop"] == sc]
+        home_locked_off = sum(
+            1 for p in home_fts
+            if (p["employee_no"], iso) in hard_locked and is_leave_text(assign[(p["employee_no"], iso)]["shift_text"])
+        )
+        home_want_rest = sum(
+            1 for p in home_fts
+            if float((p.get("balance") or {}).get("rest_remaining") or 0.0) >= 1.5
+        )
+        # Nice to use all helpful PT offers: cover PT-priority slots + locked FT leaves + up to 1 extra to unlock FT rest,
+        # while always keeping at least 1 FT slot (never stack 3 PTs onto a 3-person shop on the same day!)
+        base_cap = max(len(pref_pt_slots), 1) + (1 if (home_locked_off > 0 or home_want_rest >= 2) else 0)
+        max_pt_here = max(1, min(eff_min - 1, base_cap))
+        budget = max(0, max_pt_here - already_pt)
+
+        pref_times = {normalize_shift_text(sl["time"]) for sl in pref_pt_slots}
+        ranked = sorted(
+            day_offers,
+            key=lambda o: (
+                0 if o["shift_text"] in pref_times else 1,
+                -shift_hours(o["shift_text"]),
+                pt_days_used[o["employee_no"]],
+                o["employee_no"],
+            ),
+        )
+        for off in ranked:
+            emp = off["employee_no"]
+            if (emp, iso) in assign:
+                continue
+            if budget > 0:
+                _put(emp, iso, sc, off["shift_text"], note="pt-offer")
+                pt_days_used[emp] += 1
+                budget -= 1
+            else:
+                pt_standby[(sc, iso)].append(off)
+
+    # 4b. Habitual PT auto-fill (only when `auto_fill_pt=True` and PT not in `pt_exact`)
+    for p in active_pt_profiles:
+        emp = p["employee_no"]
+        home = p["home_shop"]
+        if home not in shop_rules:
+            continue
         if (not auto_fill_pt) or (emp in pt_exact):
-            # Only use explicitly entered/provided shifts for this PT; do not auto-guess extra days
+            standby_dates = {o["work_date"] for o in pt_offers_raw if o["employee_no"] == emp}
             for iso in ordered_isos:
-                if (emp, iso) not in assign:
+                if (emp, iso) not in assign and iso not in standby_dates:
                     pt_blocked.add((emp, iso))
             continue
 
@@ -844,10 +922,18 @@ def solve_retail_schedule(
                     still_open.append(sl)
             shop_open_slots[sc] = still_open
 
-        # Pass C: Try active PT staff ONLY for their own home shop or recent cross_shop_history
+        # Pass C: Try standby reported PT offers FIRST, then active PT staff for their own home shop or recent cross_shop_history
         for sc in shop_codes:
             still_open = []
             for sl in shop_open_slots[sc]:
+                standby_list = [o for o in pt_standby.get((sc, iso), []) if (o["employee_no"], iso) not in assign]
+                if standby_list:
+                    spol = _slot_polarity(sl)
+                    standby_list.sort(key=lambda o: (0 if shift_polarity(o["shift_text"]) == spol else 1, pt_days_used[o["employee_no"]]))
+                    picked_off = standby_list[0]
+                    _put(picked_off["employee_no"], iso, sc, picked_off["shift_text"], note="pt-offer")
+                    pt_days_used[picked_off["employee_no"]] += 1
+                    continue
                 pt_cands = []
                 for p in active_pt_profiles:
                     emp = p["employee_no"]
@@ -1760,6 +1846,24 @@ def solve_retail_schedule(
         elif len(rdays) == 0:
             rest_notes.append(f"{p['display_name']} 本週人手偏緊暫無排休（餘假自動結轉）")
 
+    pt_used_cnt = sum(1 for o in pt_offers_raw if (o["employee_no"], o["work_date"]) in assign)
+    pt_skipped_list = [
+        f"{by_emp[o['employee_no']]['display_name']} {o['work_date'][5:]} {shop_label(o['shop_code']) or o['shop_code']}（{o['shift_text']}）"
+        for o in pt_offers_raw
+        if (o["employee_no"], o["work_date"]) not in assign
+    ]
+    pt_usage_summary = ""
+    if pt_offers_raw:
+        if not pt_skipped_list:
+            pt_usage_summary = f"兼職報更已全數採用（{pt_used_cnt}/{len(pt_offers_raw)} 格），有效分擔班次並協助全職安排休假。"
+        else:
+            pt_usage_summary = (
+                f"兼職報更已彈性選用 {pt_used_cnt}/{len(pt_offers_raw)} 格（省回 {len(pt_skipped_list)} 格重疊／過剩班次："
+                + "、".join(pt_skipped_list[:5])
+                + ("…" if len(pt_skipped_list) > 5 else "")
+                + "）。"
+            )
+
     # Summary paragraph
     ph_days = [d["label"] for d in (holiday_ctx or {}).get("days", []) if d["day_type"] == "PH"]
     parts = [
@@ -1768,6 +1872,8 @@ def solve_retail_schedule(
         f"優先滿足各店每日開關舖及目標人手（跨店支援 {len(cross_notes)} 次）"
         + (f"，並安排了 {len(ot_comp_notes)} 次補鐘短更。" if ot_comp_notes else "；未補完嘅 OT 與餘假自動順延結轉。"),
     ]
+    if pt_usage_summary:
+        parts.append(pt_usage_summary)
     if constraints.get("notes_parsed_zh"):
         parts.append("已套用本週特別要求：" + "；".join(constraints["notes_parsed_zh"]) + "。")
 
@@ -1776,5 +1882,6 @@ def solve_retail_schedule(
         "ot_adjustments_summary": ot_comp_notes,
         "rest_balance_summary": rest_notes[:10],
         "cross_shop_summary": cross_notes[:12],
+        "pt_usage_summary": pt_usage_summary,
         "summary_zh": "".join(parts),
     }

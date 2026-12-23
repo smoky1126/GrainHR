@@ -12,6 +12,7 @@ from payroll.roster.ai_scheduler import (
     apply_ai_schedule,
     build_locked_cells,
     clear_roster_ai_job,
+    extract_pt_offers,
     get_roster_ai_job,
     submit_roster_ai_job,
 )
@@ -416,14 +417,21 @@ def render_retail_ai_panel(week_dates, pool_people, pool_shop_list, staff_df, pa
         elif existing_work_cnt > 0 and mode == "fill_blanks":
             st.warning(f"⚠️ 所選分店下星期已有 {existing_work_cnt} 格上班班次——「只補空白格」不會覆蓋舊班次。")
 
-        auto_pt = st.toggle(
-            "額外按歷史習慣自動補排未報更兼職（預設關閉＝先排全職，只用已報更的兼職）",
+        t1, t2 = st.columns(2)
+        flexible_pt = t1.toggle(
+            "彈性選用兼職報更（優先全用幫全職放假，重疊過剩才省回）",
+            value=True,
+            key=f"ai-flex-pt-{week_start.isoformat()}",
+            help="開啟後，兼職已報更會優先全部採用（填補晚更／免跨店／幫全職放假），只在同日過多兼職重疊且全職已充足時省回；關閉則強制鎖死每格兼職更。",
+        )
+        auto_pt = t2.toggle(
+            "額外按歷史習慣自動補排未報更兼職（預設關閉）",
             value=False,
             key=f"ai-auto-pt-{week_start.isoformat()}",
-            help="預設只會安排你已在表格或備註寫低的兼職更；打開後才會額外按歷史習慣自動預排其他兼職。",
+            help="預設只會使用你已在表格或備註寫低的兼職報更；打開後才會額外按歷史習慣自動預排其他兼職。",
         )
 
-        # Show exact locked manual PT shifts & leaves right inside the generation box so there is zero confusion!
+        # Show exact reported manual PT shifts & locked leaves right inside the generation box so there is zero confusion!
         by_emp_map = {p["employee_no"]: p for p in pool_people}
         pt_emp_set = {p["employee_no"] for p in pool_people if p.get("is_pt") and p["home_shop"] in set(picked_shops)}
         preview_locked = build_locked_cells(
@@ -431,8 +439,10 @@ def render_retail_ai_panel(week_dates, pool_people, pool_shop_list, staff_df, pa
             keep_existing_work=(mode == "fill_blanks"),
             keep_regular_rest=(mode != "fresh_all"),
             pt_emps=pt_emp_set,
+            flexible_pt=flexible_pt,
         )
-        if preview_locked:
+        preview_pt_offers = extract_pt_offers(existing_week, pt_emp_set) if flexible_pt else []
+        if preview_locked or preview_pt_offers:
             locked_pt_tags = []
             locked_leave_tags = []
             locked_ft_work_cnt = 0
@@ -448,15 +458,22 @@ def render_retail_ai_panel(week_dates, pool_people, pool_shop_list, staff_df, pa
                     locked_pt_tags.append(f"{pname} {iso[5:]}（週{wd_zh}）{sname} {stxt}")
                 else:
                     locked_ft_work_cnt += 1
+            for off in sorted(preview_pt_offers, key=lambda o: (o["work_date"], o["employee_no"])):
+                person = by_emp_map.get(off["employee_no"])
+                pname = person["display_name"] if person else off["employee_no"]
+                wd_zh = _WEEKDAYS_ZH[pd.Timestamp(off["work_date"]).weekday()]
+                sname = short_shop_name(off["shop_code"])
+                locked_pt_tags.append(f"{pname} {off['work_date'][5:]}（週{wd_zh}）{sname} {off['shift_text']}")
             parts = []
             if locked_pt_tags:
-                parts.append("👤 **已鎖定兼職更**：" + "、".join(locked_pt_tags[:12]) + (f" …共 {len(locked_pt_tags)} 格" if len(locked_pt_tags) > 12 else ""))
+                pt_hdr = "👤 **已報更兼職（優先採用、過剩可省回）**" if flexible_pt else "👤 **已鎖定兼職更**"
+                parts.append(f"{pt_hdr}：" + "、".join(locked_pt_tags[:12]) + (f" …共 {len(locked_pt_tags)} 格" if len(locked_pt_tags) > 12 else ""))
             if locked_leave_tags:
                 parts.append("🌴 **已鎖定假期**：" + "、".join(locked_leave_tags[:12]) + (f" …共 {len(locked_leave_tags)} 格" if len(locked_leave_tags) > 12 else ""))
             if locked_ft_work_cnt:
                 parts.append(f"📌 **已鎖定現有全職班次**：{locked_ft_work_cnt} 格")
             if parts:
-                st.info("🔒 **今次排班會自動保留以下項目（唔使重打）：**\n\n" + "\n\n".join(parts))
+                st.info("🔒 **今次排班已讀取以下項目（唔使重打）：**\n\n" + "\n\n".join(parts))
             if locked_pt_tags:
                 if st.button(
                     f"🧹 清除所選分店本週全部 {len(locked_pt_tags)} 格兼職更（重新填已報更兼職）",
@@ -483,6 +500,7 @@ def render_retail_ai_panel(week_dates, pool_people, pool_shop_list, staff_df, pa
                 keep_regular_rest=(mode != "fresh_all"),
                 selected_shops=list(picked_shops),
                 auto_fill_pt=auto_pt,
+                flexible_pt=flexible_pt,
             )
             st.session_state[task_key] = new_id
             st.rerun()
