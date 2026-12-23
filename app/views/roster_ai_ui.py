@@ -336,6 +336,13 @@ def render_roster_ai_panel(week_dates, pool_people, pool_shop_list, staff_df, *,
                 + f"）\n\n{res.get('summary_zh') or f'已完成{dept_short}下星期更表編排。'}"
             )
 
+            img_changes = res.get("image_changes_zh") or []
+            if img_changes:
+                st.info(
+                    "\n".join(f"- {ln}" for ln in img_changes),
+                    title=f"📸 AI 從圖片識別到的修改（共 {len(img_changes)} 項）",
+                )
+
             skipped_inactive = res.get("skipped_inactive") or []
             if skipped_inactive:
                 sk_lines = "、".join(f"**{x['display_name']}**（{x['reason']}）" for x in skipped_inactive)
@@ -548,6 +555,58 @@ def render_roster_ai_panel(week_dates, pool_people, pool_shop_list, staff_df, *,
                 st.caption(f"⏸️ 暫不自動排班：{inact_txt}（續約／復工後會自動恢復，或可直接在主表格手動排班）。")
 
         st.caption("💡 主表格手動填入的特別假期，以及下方特別要求都會自動記住，重新生成唔使重打。")
+
+        # Photo / marked-up roster import (e.g. printed or screenshot roster with red-pen edits from manager)
+        with st.container(border=True):
+            uploaded_imgs = st.file_uploader(
+                "📸 上載已標註更表圖片／PDF（可選 · 支援手寫紅筆修改、截圖或多張分店相片）",
+                type=["png", "jpg", "jpeg", "webp", "pdf"],
+                accept_multiple_files=True,
+                key=f"ai-ref-imgs-{pool_norm}-{week_start.isoformat()}",
+                help="把之前版本印出來或喺電話畫咗紅筆修改嘅更表上載，AI 會自動識別手寫改動並按你揀嘅模式更新更表。",
+            ) or []
+            img_mode = "rebalance"
+            if uploaded_imgs:
+                thumb_imgs = []
+                pdf_names = []
+                for uf in uploaded_imgs:
+                    uname = str(getattr(uf, "name", "") or "roster.jpg")
+                    umime = str(getattr(uf, "type", "") or "").lower()
+                    if umime == "application/pdf" or uname.lower().endswith(".pdf"):
+                        pdf_names.append(uname)
+                    else:
+                        thumb_imgs.append((uf.getvalue(), uname))
+                if thumb_imgs:
+                    with st.container(horizontal=True):
+                        for raw_b, uname in thumb_imgs[:4]:
+                            st.image(
+                                raw_b,
+                                caption=uname,
+                                alt=f"Uploaded marked-up roster image {uname}",
+                                width=200,
+                            )
+                    if len(thumb_imgs) > 4:
+                        st.caption(f"另有 {len(thumb_imgs) - 4} 張圖片已加入今次 AI 分析。")
+                if pdf_names:
+                    st.caption("📄 已上載 PDF：" + "、".join(pdf_names))
+
+                img_mode_opts = ("rebalance", "exact_image")
+                img_mode_labels = {
+                    "rebalance": "按圖片修改＋自動重排平衡（推薦）",
+                    "exact_image": "完全跟圖片版本匯入（連手寫修改，不自動重排）",
+                }
+                img_mode = st.segmented_control(
+                    "圖片修改模式",
+                    options=img_mode_opts,
+                    default="rebalance",
+                    format_func=lambda k: img_mode_labels[k],
+                    key=f"ai-img-mode-{pool_norm}-{week_start.isoformat()}",
+                ) or "rebalance"
+                if img_mode == "rebalance":
+                    st.caption("✅ AI 會鎖定圖片上的手寫／標註修改，再自動幫各店補位及平衡連休與人手。")
+                else:
+                    st.caption("📋 AI 會完整照圖片入面的版本（連同手寫修改）直接匯入更表，唔會自動重排其他格子，同時幫你檢查有無唔夠人或夜轉早。")
+
         notes_key = f"ai-notes-{pool_norm}-{week_start.isoformat()}"
         if notes_key not in st.session_state:
             st.session_state[notes_key] = load_week_note(note_storage_key)
@@ -694,20 +753,35 @@ def render_roster_ai_panel(week_dates, pool_people, pool_shop_list, staff_df, *,
                     st.toast(f"已清除本週 {removed} 格兼職更！可於主表格重新只填已報更的兼職。")
                     st.rerun()
 
+        go_label = (
+            f"📸 讀取 {len(uploaded_imgs)} 份圖片並開始 AI 修改更表"
+            if uploaded_imgs
+            else "✨ 開始 AI 智能排班"
+        )
         if st.button(
-            "✨ 開始 AI 智能排班",
+            go_label,
             type="primary",
             width="stretch",
             disabled=not picked_shops,
             key=f"ai-go-{pool_norm}-{week_start.isoformat()}",
         ):
             save_week_note(note_storage_key, notes)
+            ref_payload = [
+                {
+                    "bytes": uf.getvalue(),
+                    "filename": str(getattr(uf, "name", "") or "roster.jpg"),
+                    "mime_type": str(getattr(uf, "type", "") or ""),
+                }
+                for uf in uploaded_imgs
+            ]
             new_id = submit_roster_ai_job(
                 week_dates,
                 ai_people,
                 pool=pool_norm,
                 staff_df=staff_df,
                 user_instructions=notes,
+                reference_images=ref_payload or None,
+                image_mode=img_mode,
                 keep_existing_work=(mode == "fill_blanks"),
                 keep_regular_rest=(mode != "fresh_all"),
                 selected_shops=list(picked_shops),

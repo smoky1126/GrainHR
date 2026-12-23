@@ -304,11 +304,19 @@ def solve_production_schedule(
                 lock=True,
             )
 
-    # 2. Apply Mom's parsed constraints
+    # 2. Apply Mom's parsed constraints (including image-imported overrides)
+    for item in constraints.get("clear_cells") or []:
+        emp = str(item.get("employee_no") or "").strip()
+        iso = str(item.get("work_date") or "").strip()[:10]
+        if emp in by_emp and iso in iso_to_idx:
+            assign.pop((emp, iso), None)
+            hard_locked.discard((emp, iso))
+
     for item in constraints.get("force_off") or []:
         emp = str(item.get("employee_no") or "").strip()
         iso = str(item.get("work_date") or "").strip()[:10]
-        if emp in by_emp and iso in iso_to_idx and (emp, iso) not in hard_locked:
+        can_set = (emp, iso) not in hard_locked or bool(item.get("override"))
+        if emp in by_emp and iso in iso_to_idx and can_set:
             leave_txt = str(item.get("leave") or "休假").strip()
             if not is_leave_text(leave_txt):
                 leave_txt = "休假"
@@ -319,7 +327,8 @@ def solve_production_schedule(
         iso = str(item.get("work_date") or "").strip()[:10]
         sc = str(item.get("shop_code") or "").strip()
         stxt = normalize_shift_text(item.get("shift_text") or "")
-        if emp in by_emp and iso in iso_to_idx and sc in shop_rules and shift_hours(stxt) > 0 and (emp, iso) not in hard_locked:
+        can_set = (emp, iso) not in hard_locked or bool(item.get("override"))
+        if emp in by_emp and iso in iso_to_idx and sc in shop_rules and shift_hours(stxt) > 0 and can_set:
             _put(emp, iso, sc, stxt, lock=True)
 
     for item in constraints.get("extra_headcount") or []:

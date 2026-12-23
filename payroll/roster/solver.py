@@ -105,11 +105,23 @@ def _seed_locked_and_constraints(ctx, locked_cells):
                 lock=True,
             )
 
+    for item in constraints.get("clear_cells") or []:
+        emp = str(item.get("employee_no") or "").strip()
+        iso = str(item.get("work_date") or "").strip()[:10]
+        if emp in by_emp and iso in iso_to_idx:
+            ctx.assign.pop((emp, iso), None)
+            ctx.hard_locked.discard((emp, iso))
+            if by_emp[emp]["is_pt"]:
+                ctx.pt_blocked.add((emp, iso))
+
     for item in constraints.get("force_off") or []:
         emp = str(item.get("employee_no") or "").strip()
         iso = str(item.get("work_date") or "").strip()[:10]
-        if emp in by_emp and iso in iso_to_idx and (emp, iso) not in ctx.hard_locked:
+        can_set = (emp, iso) not in ctx.hard_locked or bool(item.get("override"))
+        if emp in by_emp and iso in iso_to_idx and can_set:
             if by_emp[emp]["is_pt"]:
+                ctx.assign.pop((emp, iso), None)
+                ctx.hard_locked.discard((emp, iso))
                 ctx.pt_blocked.add((emp, iso))
             else:
                 leave_txt = str(item.get("leave") or "休假").strip()
@@ -122,8 +134,14 @@ def _seed_locked_and_constraints(ctx, locked_cells):
         iso = str(item.get("work_date") or "").strip()[:10]
         sc = str(item.get("shop_code") or "").strip()
         stxt = normalize_shift_text(item.get("shift_text") or "")
-        if emp in by_emp and iso in iso_to_idx and sc in shop_rules and shift_hours(stxt) > 0 and (emp, iso) not in ctx.hard_locked:
-            ctx.put(emp, iso, sc, stxt, lock=True)
+        split_shop = str(item.get("split_shop") or "").strip()
+        split_end = str(item.get("split_end") or "").strip()
+        if split_shop and split_shop not in shop_rules:
+            split_shop, split_end = "", ""
+        can_set = (emp, iso) not in ctx.hard_locked or bool(item.get("override"))
+        if emp in by_emp and iso in iso_to_idx and sc in shop_rules and shift_hours(stxt, split_end) > 0 and can_set:
+            ctx.pt_blocked.discard((emp, iso))
+            ctx.put(emp, iso, sc, stxt, split_shop=split_shop, split_end=split_end, lock=True)
 
     for item in constraints.get("extra_headcount") or []:
         sc = str(item.get("shop_code") or "").strip()

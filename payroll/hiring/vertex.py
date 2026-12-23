@@ -119,13 +119,20 @@ def extract_docx_text(raw_bytes):
     return "\n".join(lines).strip()
 
 
-def prepare_inline_part(raw_bytes, filename, mime_type="", allowed_mimes=CV_ALLOWED_MIMES, max_bytes=MAX_DOC_BYTES):
+def prepare_inline_part(
+    raw_bytes,
+    filename,
+    mime_type="",
+    allowed_mimes=CV_ALLOWED_MIMES,
+    max_bytes=MAX_DOC_BYTES,
+    max_image_edge=MAX_IMAGE_EDGE,
+):
     """Validate and encode one uploaded file into a Vertex AI inlineData part (never touches disk)."""
     if not raw_bytes:
         raise ValueError(f"檔案 {filename} 是空的。")
     mime = normalize_mime(mime_type, filename)
     if mime in IMAGE_MIMES:
-        raw_bytes, mime = compress_image_bytes(raw_bytes, mime)
+        raw_bytes, mime = compress_image_bytes(raw_bytes, mime, max_edge=max_image_edge)
     if mime not in allowed_mimes:
         raise ValueError(f"不支援的檔案格式：{filename}（{mime or '未知'}）。")
     if len(raw_bytes) > max_bytes:

@@ -1074,6 +1074,117 @@ class TestRetailAIRoster(unittest.TestCase):
         b1_rests = [i for i, d in enumerate(week) if is_leave_text(ctx.assign[("B1", d.isoformat())]["shift_text"])]
         self.assertEqual(b1_rests, [5, 6])
 
+    def test_image_modification_rebalance_and_exact_import(self):
+        """Uploading a marked-up roster photo should pass inlineData to Gemini Vision and support
+        both `rebalance` (lock photo overrides + auto-rebalance) and `exact_image` (direct verbatim import)."""
+        from datetime import timedelta
+        from io import BytesIO
+        from PIL import Image
+        from payroll.roster.ai_scheduler import run_retail_ai_schedule
+        from payroll.roster.store import bulk_upsert_shifts
+
+        buf = BytesIO()
+        Image.new("RGB", (120, 80), color=(255, 250, 240)).save(buf, format="PNG")
+        png_bytes = buf.getvalue()
+
+        week = [date(2026, 12, 28) + timedelta(days=i) for i in range(7)]
+        sc = self.s1
+        rules = {
+            sc: {
+                "min_weekday": 2, "min_sat": 2, "min_sun": 2, "min_ph": 2,
+                "weekday_slots": [{"role": "am", "time": "08:15-17:45"}, {"role": "pm", "time": "11:45-21:15"}],
+                "sat_slots": [{"role": "am", "time": "08:15-17:45"}, {"role": "pm", "time": "11:45-21:15"}],
+                "sun_slots": [{"role": "am", "time": "08:15-17:45"}, {"role": "pm", "time": "11:45-21:15"}],
+                "ph_slots": [{"role": "am", "time": "08:15-17:45"}, {"role": "pm", "time": "11:45-21:15"}],
+            }
+        }
+        people = [
+            {"employee_no": "R101", "roster_name": "Alpha", "display_name": "Alpha", "pool": "retail", "home_shop": sc, "is_pt": False},
+            {"employee_no": "R102", "roster_name": "Beta", "display_name": "Beta", "pool": "retail", "home_shop": sc, "is_pt": False},
+            {"employee_no": "R103", "roster_name": "Gamma", "display_name": "Gamma", "pool": "retail", "home_shop": sc, "is_pt": False},
+            {"employee_no": "RPT9", "roster_name": "PartT", "display_name": "PartT", "pool": "retail", "home_shop": sc, "is_pt": True},
+        ]
+        # Seed existing PT shift that manager crosses out on the photo
+        bulk_upsert_shifts([{
+            "employee_no": "RPT9",
+            "roster_name": "PartT",
+            "pool": "retail",
+            "home_shop": sc,
+            "work_date": week[0].isoformat(),
+            "shop_code": sc,
+            "shift_text": "12:15-21:45",
+            "note": "",
+        }])
+
+        seen_parts = []
+
+        def fake_transport_rebalance(_url, _token, body):
+            parts = body["contents"][0]["parts"]
+            seen_parts.append(parts)
+            resp_json = {
+                "force_off": [{"employee_no": "R101", "work_date": week[2].isoformat(), "leave": "休假"}],
+                "force_shift": [{"employee_no": "R102", "work_date": week[2].isoformat(), "shop_code": sc, "shift_text": "08:15-17:45"}],
+                "clear_cells": [{"employee_no": "RPT9", "work_date": week[0].isoformat()}],
+                "image_changes_zh": ["Alpha 12-30 改為 休假", "Beta 12-30 改為 早更 08:15-17:45", "刪除 PartT 12-28 兼職更"],
+            }
+            return 200, {"candidates": [{"content": {"parts": [{"text": json.dumps(resp_json, ensure_ascii=False)}]}, "finishReason": "STOP"}]}
+
+        ref_img = [{"bytes": png_bytes, "filename": "marked_roster.png", "mime_type": "image/png"}]
+        res_reb = run_retail_ai_schedule(
+            week,
+            people,
+            reference_images=ref_img,
+            image_mode="rebalance",
+            keep_existing_work=False,
+            selected_shops=[sc],
+            shop_rules=rules,
+            enable_ai_review=False,
+            cfg={"project": "test-proj", "location": "global", "model": "gemini-helium"},
+            transport=fake_transport_rebalance,
+        )
+        # Verify multimodal inlineData image part was actually sent
+        self.assertTrue(any("inlineData" in p for p in seen_parts[0]), "Expected inlineData image part in Vertex AI call")
+        self.assertEqual(res_reb["image_mode"], "rebalance")
+        self.assertEqual(len(res_reb["image_changes_zh"]), 3)
+        by_ed = {(s["employee_no"], s["work_date"]): s for s in res_reb["shifts"]}
+        self.assertEqual(by_ed[("R101", week[2].isoformat())]["shift_text"], "休假")
+        self.assertEqual(by_ed[("R102", week[2].isoformat())]["shift_text"], "08:15-17:45")
+        self.assertNotIn(("RPT9", week[0].isoformat()), by_ed)
+        self.assertEqual(res_reb["critical_violations"], [])
+
+        # Now verify `exact_image` verbatim import mode
+        def fake_transport_exact(_url, _token, _body):
+            full = []
+            for d in week:
+                iso = d.isoformat()
+                full.append({"employee_no": "R101", "work_date": iso, "shop_code": sc, "shift_text": "休假" if d == week[1] else "08:15-17:45"})
+                full.append({"employee_no": "R102", "work_date": iso, "shop_code": sc, "shift_text": "休假" if d == week[3] else "11:45-21:15"})
+                full.append({"employee_no": "R103", "work_date": iso, "shop_code": sc, "shift_text": "休假" if d == week[0] else ("08:15-17:45" if d == week[1] else "11:45-21:15")})
+            resp_json = {
+                "full_shifts": full,
+                "clear_cells": [{"employee_no": "RPT9", "work_date": week[0].isoformat()}],
+                "image_changes_zh": ["完整匯入圖片版本（Alpha 週二休假、Beta 週四休假）"],
+            }
+            return 200, {"candidates": [{"content": {"parts": [{"text": json.dumps(resp_json, ensure_ascii=False)}]}, "finishReason": "STOP"}]}
+
+        res_ex = run_retail_ai_schedule(
+            week,
+            people,
+            reference_images=ref_img,
+            image_mode="exact_image",
+            selected_shops=[sc],
+            shop_rules=rules,
+            enable_ai_review=False,
+            cfg={"project": "test-proj", "location": "global", "model": "gemini-helium"},
+            transport=fake_transport_exact,
+        )
+        self.assertEqual(res_ex["image_mode"], "exact_image")
+        by_ex = {(s["employee_no"], s["work_date"]): s for s in res_ex["shifts"]}
+        self.assertEqual(by_ex[("R101", week[1].isoformat())]["shift_text"], "休假")
+        self.assertEqual(by_ex[("R102", week[3].isoformat())]["shift_text"], "休假")
+        self.assertNotIn(("RPT9", week[0].isoformat()), by_ex)
+        self.assertEqual(res_ex["critical_violations"], [])
+
 
 if __name__ == "__main__":
     unittest.main()
