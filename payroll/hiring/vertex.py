@@ -310,10 +310,11 @@ def call_vertex_ai(
     temperature=0.3,
     max_output_tokens=16384,
     thinking_budget=None,
+    thinking_level=None,
     cfg=None,
     transport=None,
 ):
-    """Call Vertex AI generateContent with automatic fallback on HTTP 404/429/5xx."""
+    """Call Vertex AI generateContent with automatic thinking-config compatibility & fallback on HTTP 404/429/5xx."""
     cfg = cfg or ai_config()
     project = cfg.get("project") or ""
     if not project:
@@ -327,29 +328,70 @@ def call_vertex_ai(
     token, _source = ("test-token", "test") if transport is not None else get_gcp_access_token(cfg)
     parts = [{"text": user_prompt}, *(list(inline_parts) if inline_parts else [])]
 
-    def _build_body(include_thinking):
+    def _build_body(t_level=None, t_budget=None, max_tok=None):
         gen_cfg = {
             "temperature": float(temperature),
-            "maxOutputTokens": int(max_output_tokens or 16384),
+            "maxOutputTokens": int(max_tok or max_output_tokens or 16384),
         }
         if expect_json:
             gen_cfg["responseMimeType"] = "application/json"
-        if include_thinking and thinking_budget is not None:
-            gen_cfg["thinkingConfig"] = {"thinkingBudget": int(thinking_budget)}
+        if t_level:
+            gen_cfg["thinkingConfig"] = {"thinkingLevel": str(t_level).upper()}
+        elif t_budget is not None:
+            gen_cfg["thinkingConfig"] = {"thinkingBudget": int(t_budget)}
         return {
             "systemInstruction": {"role": "system", "parts": [{"text": system_instruction}]},
             "contents": [{"role": "user", "parts": parts}],
             "generationConfig": gen_cfg,
         }
 
-    post_fn = transport or _post_vertex
-    body = _build_body(include_thinking=thinking_budget is not None)
-    status, payload = post_fn(vertex_endpoint(project, location, active_model), token, body)
+    def _extract_answer(pl):
+        cands = (pl or {}).get("candidates") or []
+        c0 = cands[0] if cands else {}
+        cparts = (c0.get("content") or {}).get("parts") or []
+        ans_parts = [p for p in cparts if not p.get("thought")]
+        text = "\n".join(str(p.get("text") or "") for p in (ans_parts or cparts)).strip()
+        fin = c0.get("finishReason") or "UNKNOWN"
+        usage = (pl or {}).get("usageMetadata") or {}
+        return text, fin, usage
 
-    # If a model rejects thinkingConfig with HTTP 400, retry cleanly without thinkingConfig
-    if status == 400 and thinking_budget is not None:
-        body = _build_body(include_thinking=False)
-        status, payload = post_fn(vertex_endpoint(project, location, active_model), token, body)
+    post_fn = transport or _post_vertex
+    url = vertex_endpoint(project, location, active_model)
+
+    # Prefer thinkingLevel (Gemini 3+) when requested, else thinkingBudget (Gemini 2.5+),
+    # with automatic clean downgrade on HTTP 400 so every model family works seamlessly.
+    if thinking_level:
+        body = _build_body(t_level=thinking_level)
+        status, payload = post_fn(url, token, body)
+        if status == 400 and thinking_budget is not None:
+            body = _build_body(t_budget=thinking_budget)
+            status, payload = post_fn(url, token, body)
+        if status == 400:
+            body = _build_body()
+            status, payload = post_fn(url, token, body)
+    else:
+        body = _build_body(t_budget=thinking_budget)
+        status, payload = post_fn(url, token, body)
+        if status == 400 and thinking_budget is not None:
+            body = _build_body(t_level="LOW")
+            status, payload = post_fn(url, token, body)
+        if status == 400:
+            body = _build_body()
+            status, payload = post_fn(url, token, body)
+
+    # If the model burned the entire output budget on internal thoughts (empty answer + MAX_TOKENS),
+    # automatically retry once with LOW thinking / capped budget and larger maxOutputTokens!
+    if status == 200:
+        raw_text, finish, usage = _extract_answer(payload)
+        if not raw_text and finish == "MAX_TOKENS":
+            retry_tok = max(int(max_output_tokens or 16384), 24576)
+            retry_body = _build_body(t_level="LOW", max_tok=retry_tok)
+            r_status, r_payload = post_fn(url, token, retry_body)
+            if r_status == 400:
+                retry_body = _build_body(t_budget=1024, max_tok=retry_tok)
+                r_status, r_payload = post_fn(url, token, retry_body)
+            if r_status == 200:
+                status, payload = r_status, r_payload
 
     if (
         status != 200
@@ -358,35 +400,30 @@ def call_vertex_ai(
         and status in {403, 404, 429, 500, 502, 503, 504}
     ):
         active_model = fallback_model
-        body = _build_body(include_thinking=False)
+        body = _build_body(t_level=thinking_level or "LOW")
         status, payload = post_fn(vertex_endpoint(project, location, active_model), token, body)
+        if status == 400:
+            body = _build_body()
+            status, payload = post_fn(vertex_endpoint(project, location, active_model), token, body)
 
     if status != 200:
         detail = payload.get("error") if isinstance(payload, dict) else str(payload)
         raise RuntimeError(f"Vertex AI HTTP {status}: {str(detail)[:360]}")
 
-    candidates = (payload or {}).get("candidates") or []
-    cand0 = candidates[0] if candidates else {}
-    content_parts = (cand0.get("content") or {}).get("parts") or []
-    # Skip model internal thought parts when extracting final JSON / text
-    answer_parts = [p for p in content_parts if not p.get("thought")]
-    raw_text = "\n".join(str(p.get("text") or "") for p in (answer_parts or content_parts)).strip()
+    raw_text, finish, usage = _extract_answer(payload)
     if not raw_text:
-        finish = cand0.get("finishReason") or "UNKNOWN"
-        usage = (payload or {}).get("usageMetadata") or {}
         thoughts = usage.get("thoughtsTokenCount")
         extra = f"（finishReason={finish}" + (f", thoughts={thoughts}" if thoughts else "") + "）"
         raise RuntimeError(f"Vertex AI 回傳空白內容{extra}，請稍後再試。")
 
     parsed = extract_json_from_text(raw_text) if expect_json else None
     if expect_json and not isinstance(parsed, dict):
-        finish = cand0.get("finishReason") or ""
-        suffix = f"（finishReason={finish}）" if finish else ""
+        suffix = f"（finishReason={finish}）" if finish and finish != "UNKNOWN" else ""
         raise RuntimeError(f"AI 回傳格式異常（無法解析 JSON）{suffix}，請重試。")
 
     return {
         "parsed": parsed,
         "raw_text": raw_text,
         "model": active_model,
-        "usage": (payload or {}).get("usageMetadata") or {},
+        "usage": usage,
     }
