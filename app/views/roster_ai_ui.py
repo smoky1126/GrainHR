@@ -259,7 +259,7 @@ def render_retail_ai_panel(week_dates, pool_people, pool_shop_list, staff_df, pa
             def _poll_running():
                 cur = get_roster_ai_job(task_id)
                 if not cur:
-                    st.rerun()
+                    st.rerun(scope="app")
                     return
                 if cur["status"] == "running":
                     elapsed = int(max(0, time.time() - cur["started_at"]))
@@ -268,9 +268,9 @@ def render_retail_ai_panel(week_dates, pool_people, pool_shop_list, staff_df, pa
                     if st.button("取消等待", key=f"ai-cancel-{task_id}"):
                         clear_roster_ai_job(task_id)
                         st.session_state.pop(task_key, None)
-                        st.rerun()
+                        st.rerun(scope="app")
                 else:
-                    st.rerun()
+                    st.rerun(scope="app")
 
             _poll_running()
             return
@@ -284,11 +284,18 @@ def render_retail_ai_panel(week_dates, pool_people, pool_shop_list, staff_df, pa
                 st.rerun()
             return
 
-        # Result preview & 1-click apply
+        # Result summary (auto-applied for normal runs; preview-first for Plan B simulations)
         if job and job["status"] == "done" and job.get("result"):
             res = job["result"]
+            auto_applied = bool(res.get("auto_applied"))
+            applied_cnt = int(res.get("applied_count") or 0)
+            hdr_badge = (
+                f"✅ 已自動套用到下方更表（共 {applied_cnt} 格）"
+                if auto_applied
+                else "📋 Plan B 預演完成（尚未覆蓋主更表）"
+            )
             st.success(
-                f"**🤖 排班總結**（引擎：`{res.get('model', '')}`"
+                f"**{hdr_badge}**（引擎：`{res.get('model', '')}`"
                 + (" · 已自動套用 AI 微調優化" if res.get("retried") else "")
                 + f"）\n\n{res.get('summary_zh') or '已完成全 5 店下星期更表編排。'}"
             )
@@ -357,10 +364,13 @@ def render_retail_ai_panel(week_dates, pool_people, pool_shop_list, staff_df, pa
             ]
             plan_tag = f" · Plan B（不計 {'、'.join(excl_names)}）" if excl_names else ""
             fname_plan = "_PlanB" if excl_names else ""
-            st.markdown(f"**📋 預覽已選 {len(preview_shops)} 店新更表{plan_tag}**")
-            _render_preview_table(res, week_dates, preview_people, preview_shops)
+            if not auto_applied:
+                st.markdown(f"**📋 預覽已選 {len(preview_shops)} 店新更表{plan_tag}**")
+                _render_preview_table(res, week_dates, preview_people, preview_shops)
+            else:
+                st.caption("👇 新更表已自動更新到下方主表格，可直接點擊任何一格微調，或按以下按鈕匯出單頁 PDF／圖片。")
 
-            # One-click Manager/Mom Review Exports (BEFORE applying!)
+            # One-click Manager/Mom Review Exports
             pv_codes = [c for c, _ in preview_shops]
             pv_notes = list(res.get("cross_shop_summary") or [])[:6]
             if excl_names:
@@ -376,7 +386,7 @@ def render_retail_ai_panel(week_dates, pool_people, pool_shop_list, staff_df, pa
                     week_dates,
                     res.get("shifts") or [],
                     pv_codes,
-                    title_override=f"零售全 {len(pv_codes)} 店 · {'Plan B 備案更表（不計 ' + '、'.join(excl_names) + '）' if excl_names else 'AI 更表草稿（待審閱）'}",
+                    title_override=f"零售全 {len(pv_codes)} 店 · {'Plan B 備案更表（不計 ' + '、'.join(excl_names) + '）' if excl_names else '每週更表總覽（審閱版）'}",
                     summary_notes=pv_notes,
                 ),
                 file_name=f"零售全{len(pv_codes)}店{fname_plan}_審閱總圖_{span_tag}.jpg",
@@ -392,7 +402,7 @@ def render_retail_ai_panel(week_dates, pool_people, pool_shop_list, staff_df, pa
                     week_dates,
                     res.get("shifts") or [],
                     pv_codes,
-                    title_override=f"零售全 {len(pv_codes)} 店 · {'Plan B 備案更表（不計 ' + '、'.join(excl_names) + '）' if excl_names else 'AI 更表草稿（待審閱）'}",
+                    title_override=f"零售全 {len(pv_codes)} 店 · {'Plan B 備案更表（不計 ' + '、'.join(excl_names) + '）' if excl_names else '每週更表總覽（審閱版）'}",
                     summary_notes=pv_notes,
                 ),
                 file_name=f"零售全{len(pv_codes)}店{fname_plan}_一頁總表_{span_tag}.pdf",
@@ -403,13 +413,20 @@ def render_retail_ai_panel(week_dates, pool_people, pool_shop_list, staff_df, pa
             )
 
             a1, a2 = st.columns([1.8, 1.0])
-            if a1.button("✅ 套用到下星期更表", type="primary", width="stretch", key=f"ai-apply-{task_id}"):
-                count = apply_ai_schedule(res)
-                clear_roster_ai_job(task_id)
-                st.session_state.pop(task_key, None)
-                st.session_state[panel_key] = False
-                st.toast(f"✅ 已套用 {count} 格 AI 更表！可直接點擊格子微調或下載圖片。")
-                st.rerun()
+            if auto_applied:
+                if a1.button("✅ 完成並收起面板", type="primary", width="stretch", key=f"ai-done-close-{task_id}"):
+                    clear_roster_ai_job(task_id)
+                    st.session_state.pop(task_key, None)
+                    st.session_state[panel_key] = False
+                    st.rerun()
+            else:
+                if a1.button("✅ 改用此 Plan B 套用到下星期更表", type="primary", width="stretch", key=f"ai-apply-{task_id}"):
+                    count = apply_ai_schedule(res)
+                    clear_roster_ai_job(task_id)
+                    st.session_state.pop(task_key, None)
+                    st.session_state[panel_key] = False
+                    st.toast(f"✅ 已套用 {count} 格 Plan B 更表！可直接點擊格子微調或下載圖片。")
+                    st.rerun()
             if a2.button("🔄 重新生成", width="stretch", key=f"ai-regen-{task_id}"):
                 clear_roster_ai_job(task_id)
                 st.session_state.pop(task_key, None)
@@ -555,6 +572,7 @@ def render_retail_ai_panel(week_dates, pool_people, pool_shop_list, staff_df, pa
                 exclude_employees=list(exclude_emps),
                 auto_fill_pt=False,
                 flexible_pt=flexible_pt,
+                auto_apply=(not exclude_emps),
             )
             st.session_state[task_key] = new_id
             st.rerun()

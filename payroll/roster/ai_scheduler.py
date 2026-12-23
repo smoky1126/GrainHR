@@ -1058,6 +1058,7 @@ def submit_roster_ai_job(
     exclude_employees=None,
     auto_fill_pt=False,
     flexible_pt=True,
+    auto_apply=True,
     shop_rules=None,
     cfg=None,
     transport=None,
@@ -1102,6 +1103,14 @@ def submit_roster_ai_job(
                 transport=transport,
                 progress_cb=_on_progress,
             )
+            if auto_apply and not (res.get("excluded_employees") or []):
+                _on_progress("正在自動套用到下星期更表…")
+                applied_cnt = apply_ai_schedule(res)
+                res["auto_applied"] = True
+                res["applied_count"] = int(applied_cnt)
+            else:
+                res["auto_applied"] = False
+                res["applied_count"] = 0
             with _LOCK:
                 if task_id in _JOBS:
                     _JOBS[task_id].update(status="done", stage="完成", result=res, error="", updated_at=time.time())
