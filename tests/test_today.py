@@ -112,7 +112,33 @@ def test_newest_roster_reads_the_file_time():
         raise SystemExit("the newest roster time was not read")
 
 
+def test_word_shifts_counted_as_expected():
+    from datetime import datetime
+    from payroll.attendance.today import board_status, expected
+
+    day = date(2026, 12, 23)
+    morning_in = {"Roster cell": "早上", "DAKA in": "6:55", "DAKA out": "", "Status": "無排班但有打卡"}
+    afternoon_not_started = {"Roster cell": "下午", "DAKA in": "", "DAKA out": "", "Status": ""}
+    shop_marker = {"Roster cell": "WC", "DAKA in": "", "DAKA out": "", "Status": ""}
+    now_10am = datetime(2026, 12, 23, 10, 0)
+    now_1pm = datetime(2026, 12, 23, 13, 0)
+
+    if not expected(morning_in) or missed(morning_in, day, now_10am):
+        raise SystemExit("morning word shift with punch should be expected and present")
+    if board_status(morning_in, day, now_10am) != "在工作":
+        raise SystemExit(f"expected 在工作, got {board_status(morning_in, day, now_10am)}")
+    if not expected(afternoon_not_started) or missed(afternoon_not_started, day, now_10am):
+        raise SystemExit("afternoon word shift should not be missed at 10am")
+    if board_status(afternoon_not_started, day, now_10am) != "未上班":
+        raise SystemExit(f"expected 未上班, got {board_status(afternoon_not_started, day, now_10am)}")
+    if not missed(afternoon_not_started, day, now_1pm):
+        raise SystemExit("afternoon word shift with no punch should be missed at 1pm")
+    if expected(shop_marker):
+        raise SystemExit("shop code marker should not be treated as a shift")
+
+
 if __name__ == "__main__":
     test_one_day()
     test_newest_roster_reads_the_file_time()
+    test_word_shifts_counted_as_expected()
     print("roster time ok")

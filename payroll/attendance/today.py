@@ -300,8 +300,33 @@ def load_day(day, punches=None, files=None):
     return evidence, missing
 
 
+# Production & cross-shop rosters sometimes mark a shift with a period word instead of HH:MM-HH:MM
+# (e.g. JD_Bread: "早上" + WC_Bread: "下午"). Treat these as expected working shifts on the live board.
+_SHIFT_WORD_STARTS = (
+    ("早上", 7 * 60),
+    ("上午", 7 * 60),
+    ("早更", 7 * 60),
+    ("全日", 7 * 60),
+    ("下午", 12 * 60),
+    ("中更", 12 * 60),
+    ("晚上", 15 * 60),
+    ("夜更", 15 * 60),
+)
+
+
+def _word_shift_start(cell):
+    kind, text = classify(cell)
+    if kind != "marker":
+        return None
+    for word, mins in _SHIFT_WORD_STARTS:
+        if word in text:
+            return mins
+    return None
+
+
 def expected(row):
-    return classify(row.get("Roster cell"))[0] == "shift"
+    cell = row.get("Roster cell")
+    return classify(cell)[0] == "shift" or _word_shift_start(cell) is not None
 
 
 def _clocked_in(row):
@@ -313,9 +338,10 @@ def _clocked_out(row):
 
 
 def _start_minutes(row):
-    match = SHIFT.search(_text(row.get("Roster cell")))
+    cell = _text(row.get("Roster cell"))
+    match = SHIFT.search(cell)
     if not match:
-        return None
+        return _word_shift_start(cell)
     start = match.group(0).split("-")[0].strip().replace("：", ":")
     parts = start.split(":")
     if len(parts) < 2 or not parts[0].isdigit() or not parts[1].isdigit():
