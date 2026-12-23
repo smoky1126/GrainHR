@@ -605,8 +605,7 @@ def format_whatsapp_shop_week(shop_code, week_dates, shifts):
         name = row.get("roster_name") or row["employee_no"]
         if shop == shop_code:
             tag = f"（→ {short_shop_token(split_shop)}-{row.get('split_end', '')}）" if split_shop else ""
-            loan = f" [支援]" if (row.get("home_shop") and row["home_shop"] != shop_code) else ""
-            by_date.setdefault(wd, []).append(f"  • {name}：{txt}{tag}{loan}")
+            by_date.setdefault(wd, []).append(f"  • {name}：{txt}{tag}")
         elif split_shop == shop_code:
             # Mid-day transfer arriving at this shop
             end_part = row.get("split_end") or ""

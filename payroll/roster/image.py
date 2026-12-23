@@ -183,7 +183,7 @@ def _classify_cell(row, focus_shop, home_shop):
                 sub = f"下午轉 {_short_shop(split_shop)}-{split_end}" if split_end else f"下午轉 {_short_shop(split_shop)}"
                 return _STYLE_SPLIT, pretty_time, sub, True
             if is_visitor:
-                return _STYLE_LOAN_IN, pretty_time, f"支援（原{_short_shop(home_shop)}）", True
+                return _STYLE_LOAN_IN, pretty_time, _visible_note(row), True
             return _STYLE_WORK, pretty_time, _visible_note(row), True
         if split_shop == focus_shop:
             parts = txt.split("-")
@@ -267,7 +267,7 @@ def _render_roster_week_image(
     ly = hy1 + 14
     lx = pad + 4
     lx = _draw_pill(draw, lx, ly, "正常上班", f_small, *_STYLE_WORK) + 12
-    lx = _draw_pill(draw, lx, ly, "他店支援", f_small, *_STYLE_LOAN_IN) + 12
+    lx = _draw_pill(draw, lx, ly, "跨店調動", f_small, *_STYLE_LOAN_IN) + 12
     lx = _draw_pill(draw, lx, ly, "調去他店 / 半日轉店", f_small, *_STYLE_LOAN_OUT) + 12
     lx = _draw_pill(draw, lx, ly, "休假", f_small, *_STYLE_REST) + 12
     _draw_pill(draw, lx, ly, "年假 / 勞工假", f_small, *_STYLE_AL)
@@ -321,7 +321,7 @@ def _render_roster_week_image(
             if person.get("is_pt"):
                 tags.append("兼職")
             if focus_shop and home and home != focus_shop:
-                tags.append(f"支援·原{_short_shop(home)}")
+                tags.append(f"原{_short_shop(home)}")
             elif not focus_shop and home:
                 tags.append(_short_shop(home))
 
@@ -502,7 +502,7 @@ def _render_all_shops_overview_image(
     ly = hy1 + 12
     lx = pad + 4
     lx = _draw_pill(draw, lx, ly, "正常上班", f_small, *_STYLE_WORK) + 12
-    lx = _draw_pill(draw, lx, ly, "他店支援", f_small, *_STYLE_LOAN_IN) + 12
+    lx = _draw_pill(draw, lx, ly, "跨店調動", f_small, *_STYLE_LOAN_IN) + 12
     lx = _draw_pill(draw, lx, ly, "調去他店 / 半日轉店", f_small, *_STYLE_LOAN_OUT) + 12
     lx = _draw_pill(draw, lx, ly, "休假", f_small, *_STYLE_REST) + 12
     _draw_pill(draw, lx, ly, "年假 / 勞工假", f_small, *_STYLE_AL)
@@ -574,7 +574,7 @@ def _render_all_shops_overview_image(
                 if person.get("is_pt"):
                     tags.append("兼職")
                 if home and home != sc:
-                    tags.append(f"支援·原{_short_shop(home)}")
+                    tags.append(f"原{_short_shop(home)}")
                 name_text = _full_display_name(person)
                 name_font = _fit_font(draw, name_text, name_col_w - 28, 22)
                 if tags:
@@ -608,12 +608,12 @@ def _render_all_shops_overview_image(
     if notes_clean:
         ny0, ny1 = ty, ty + notes_h - 10
         draw.rounded_rectangle([tx0, ny0, tx1, ny1], radius=12, fill="#FBF5EA", outline=_BORDER_STRONG, width=2)
-        draw.text((tx0 + 20, ny0 + 14), "本週跨店支援及重點備註（管理層審閱）", font=f_th, fill="#6A3E10")
+        draw.text((tx0 + 20, ny0 + 14), "本週跨店調動及重點備註（管理層審閱）", font=f_th, fill="#6A3E10")
         for idx_n, line in enumerate(notes_clean):
             draw.text((tx0 + 24, ny0 + 48 + idx_n * 28), f"• {line}", font=f_small, fill=_INK)
         ty = ny1 + 14
 
-    draw.text((pad + 4, ty + 4), "※ 管理層總覽版：此表包含全部所選分店及跨店支援，方便主管一頁核對；發給員工時建議按各分店獨立圖片發送。", font=f_small, fill=_MUTED)
+    draw.text((pad + 4, ty + 4), "※ 管理層總覽版：此表包含全部所選分店及跨店調動，方便主管一頁核對；發給員工時建議按各分店獨立圖片發送。", font=f_small, fill=_MUTED)
     return img
 
 

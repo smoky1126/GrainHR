@@ -186,7 +186,8 @@ class TestRosterStoreAndIO(unittest.TestCase):
         wk0 = month_weeks(2026, 12)[0]
         wa = format_whatsapp_shop_week(s2, wk0, shifts)
         self.assertIn("陳大文", wa)
-        self.assertIn("支援", wa)
+        self.assertIn("08:45-18:15", wa)
+        self.assertNotIn("支援", wa)
         self.assertIn("半日轉來", wa)
 
         # Staff-friendly JPEG poster renders cleanly (valid JPEG magic bytes)
