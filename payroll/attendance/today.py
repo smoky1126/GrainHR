@@ -379,9 +379,92 @@ def board_status(row, day, now=None):
     return _text(row.get("Status"))
 
 
-def for_board(frame, day, now=None):
+def _resigned_name_keys(day, staff_df=None):
+    """Return (exact_lower_set, zh_norm_set) of names belonging strictly to staff resigned before `day`.
+
+    Never includes any name shared with a currently active staff member.
+    """
+    try:
+        if staff_df is None:
+            from payroll.staff.staff import load_staff
+            staff_df = load_staff()
+    except Exception:
+        return set(), set()
+    if staff_df is None or getattr(staff_df, "empty", True):
+        return set(), set()
+
+    from payroll.core.coerce import as_date as _as_date
+    from payroll.core.settings import name_aliases
+
+    def _keys_for_row(rec):
+        exact = set()
+        zh = set()
+        for col in ("name_zh", "roster_hint", "name_en", "employee_no"):
+            val = _text(rec.get(col))
+            if not val:
+                continue
+            exact.add(val.lower())
+            cn = chinese(val)
+            if cn:
+                zh.add(cn)
+        return exact, zh
+
+    active_exact, active_zh = set(), set()
+    resigned_exact, resigned_zh = set(), set()
+    resigned_emps = set()
+    active_emps = set()
+
+    for _, rec in staff_df.iterrows():
+        emp = _text(rec.get("employee_no"))
+        status = _text(rec.get("status"))
+        leave_dt = _as_date(rec.get("leave_date"))
+        is_resigned = (leave_dt is not None and leave_dt < day) or ("離職" in status and leave_dt is None)
+        ex, zn = _keys_for_row(rec)
+        if is_resigned:
+            resigned_exact.update(ex)
+            resigned_zh.update(zn)
+            if emp:
+                resigned_emps.add(emp)
+        else:
+            active_exact.update(ex)
+            active_zh.update(zn)
+            if emp:
+                active_emps.add(emp)
+
+    # Also honor configured [name_aliases] pointing to a resigned employee_no or "已離職"
+    for alias, target in (name_aliases() or {}).items():
+        al = _text(alias)
+        tg = _text(target)
+        if not al:
+            continue
+        if tg == "已離職" or (tg in resigned_emps and tg not in active_emps):
+            resigned_exact.add(al.lower())
+            cn = chinese(al)
+            if cn:
+                resigned_zh.add(cn)
+
+    return resigned_exact - active_exact, resigned_zh - active_zh
+
+
+def _is_resigned_no_punch(row, resigned_exact, resigned_zh):
+    if _clocked_in(row) or _clocked_out(row):
+        return False
+    name = _text(row.get("Name"))
+    if not name:
+        return False
+    if name.lower() in resigned_exact:
+        return True
+    cn = chinese(name)
+    return bool(cn and cn in resigned_zh)
+
+
+def for_board(frame, day, now=None, *, staff_df=None):
     if frame is None or not len(frame):
         return frame
     shown = frame.copy()
+    resigned_exact, resigned_zh = _resigned_name_keys(day, staff_df=staff_df)
+    if resigned_exact or resigned_zh:
+        keep_mask = [not _is_resigned_no_punch(row, resigned_exact, resigned_zh) for _, row in shown.iterrows()]
+        shown = shown.loc[keep_mask].reset_index(drop=True)
     shown["Status"] = [board_status(row, day, now) for _, row in shown.iterrows()]
     return shown

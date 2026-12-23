@@ -137,8 +137,36 @@ def test_word_shifts_counted_as_expected():
         raise SystemExit("shop code marker should not be treated as a shift")
 
 
+def test_resigned_staff_hidden_when_no_punch():
+    import pandas as pd
+    from payroll.attendance.today import for_board
+
+    day = date(2026, 12, 23)
+    staff_df = pd.DataFrame([
+        {"employee_no": "A099", "name_zh": "陳離職", "roster_hint": "Former Staff", "name_en": "FORMER STAFF", "status": "已離職", "leave_date": "2026-12-15"},
+        {"employee_no": "A098", "name_zh": "張在職", "roster_hint": "Active Staff", "name_en": "ACTIVE STAFF", "status": "在職", "leave_date": ""},
+    ])
+    frame = pd.DataFrame([
+        {"Name": "Former Staff", "Roster cell": "09:00-18:00", "DAKA in": "", "DAKA out": "", "Status": "全天缺卡"},
+        {"Name": "Active Staff", "Roster cell": "09:00-18:00", "DAKA in": "", "DAKA out": "", "Status": "全天缺卡"},
+    ])
+    board = for_board(frame, day, staff_df=staff_df)
+    names = board["Name"].tolist()
+    if names != ["Active Staff"]:
+        raise SystemExit(f"resigned staff should be hidden when no punch: got {names}")
+
+    # If a resigned staff physically clocked in, keep their punch visible!
+    frame_punched = pd.DataFrame([
+        {"Name": "Former Staff", "Roster cell": "09:00-18:00", "DAKA in": "09:00", "DAKA out": "", "Status": "正常"},
+    ])
+    board_punched = for_board(frame_punched, day, staff_df=staff_df)
+    if board_punched["Name"].tolist() != ["Former Staff"]:
+        raise SystemExit("punched row should never be hidden")
+
+
 if __name__ == "__main__":
     test_one_day()
     test_newest_roster_reads_the_file_time()
     test_word_shifts_counted_as_expected()
+    test_resigned_staff_hidden_when_no_punch()
     print("roster time ok")
