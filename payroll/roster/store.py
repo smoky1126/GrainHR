@@ -16,7 +16,7 @@ import re
 import sqlite3
 
 from payroll.core.config import HOUR_STANDARD, home
-from payroll.core.settings import actor, locations, roster_rules_config
+from payroll.core.settings import actor, locations, roster_avoid_pairs_config, roster_rules_config
 
 LEAVE_CODES = ("休假", "年假", "病假", "勞工假", "生日假", "無薪假", "病假 (AM)", "病假 (PM)")
 
@@ -786,3 +786,74 @@ def save_week_note(week_start, notes, *, who=""):
         db.commit()
     finally:
         db.close()
+
+
+_AVOID_PAIRS_KEY = "__avoid_pairs__"
+
+
+def load_avoid_pairs(pool="retail"):
+    """Return merged list of (emp_a, emp_b) soft-avoidance pairs from company.toml + local roster.db."""
+    seen = set()
+    out = []
+    for a, b in roster_avoid_pairs_config():
+        key = tuple(sorted((a, b)))
+        if key not in seen:
+            seen.add(key)
+            out.append(key)
+    db = _connect()
+    try:
+        row = db.execute(
+            "SELECT rules_json FROM roster_rules WHERE pool = ? AND shop_code = ?",
+            (pool, _AVOID_PAIRS_KEY),
+        ).fetchone()
+    finally:
+        db.close()
+    if row and row["rules_json"]:
+        try:
+            saved = json.loads(row["rules_json"])
+        except Exception:
+            saved = []
+        if isinstance(saved, list):
+            for pair in saved:
+                if isinstance(pair, (list, tuple)) and len(pair) == 2:
+                    a, b = str(pair[0]).strip(), str(pair[1]).strip()
+                    if a and b and a != b:
+                        key = tuple(sorted((a, b)))
+                        if key not in seen:
+                            seen.add(key)
+                            out.append(key)
+    return out
+
+
+def save_avoid_pairs(pool, pairs, *, who=""):
+    """Persist custom soft-avoidance pairs in local roster.db (never overwrites company.toml)."""
+    cleaned = []
+    seen = set()
+    for pair in pairs or []:
+        if isinstance(pair, (list, tuple)) and len(pair) == 2:
+            a, b = str(pair[0]).strip(), str(pair[1]).strip()
+            if a and b and a != b:
+                key = tuple(sorted((a, b)))
+                if key not in seen:
+                    seen.add(key)
+                    cleaned.append([key[0], key[1]])
+    now = _now()
+    user = who or actor() or "user"
+    db = _connect()
+    try:
+        db.execute(
+            """
+            INSERT INTO roster_rules(pool, shop_code, rules_json, updated_at, updated_by)
+            VALUES(?, ?, ?, ?, ?)
+            ON CONFLICT(pool, shop_code) DO UPDATE SET
+                rules_json = excluded.rules_json,
+                updated_at = excluded.updated_at,
+                updated_by = excluded.updated_by
+            """,
+            (pool, _AVOID_PAIRS_KEY, json.dumps(cleaned, ensure_ascii=False), now, user),
+        )
+        db.commit()
+    finally:
+        db.close()
+    snapshot_if_due()
+    return [tuple(x) for x in cleaned]

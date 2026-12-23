@@ -274,6 +274,28 @@ def solve_retail_schedule(
     ft_profiles = [p for p in staff_profiles if not p["is_pt"]]
     pt_profiles = [p for p in staff_profiles if p["is_pt"]]
     constraints = constraints or {}
+    # Soft-avoidance pairs: prefer not pairing (emp_a, emp_b) at the same shop/day unless manpower requires it
+    avoid_map = defaultdict(set)
+    for pair in constraints.get("avoid_pairs") or []:
+        if isinstance(pair, (list, tuple)) and len(pair) == 2:
+            a_e, b_e = str(pair[0]).strip(), str(pair[1]).strip()
+            if a_e and b_e and a_e != b_e:
+                avoid_map[a_e].add(b_e)
+                avoid_map[b_e].add(a_e)
+
+    def _avoid_partners_at(emp_q, sc_q, iso_q):
+        """Return list of (partner_emp, partner_polarity) currently working at (sc_q, iso_q)."""
+        partners = avoid_map.get(emp_q)
+        if not partners:
+            return []
+        hits = []
+        for p_id in partners:
+            pe = assign.get((p_id, iso_q))
+            if not pe or is_leave_text(pe["shift_text"]):
+                continue
+            if pe["shop_code"] == sc_q or pe.get("split_shop") == sc_q:
+                hits.append((p_id, shift_polarity(pe["shift_text"], pe.get("split_end") or "")))
+        return hits
 
     assign = {}
     hard_locked = set()
@@ -598,6 +620,17 @@ def solve_retail_schedule(
             # Avoid resting on days where shop has extra headcount requested
             if extra_need.get((home, iso), 0) > 0:
                 score += 5.0
+            # Soft avoid-pair staggering: slightly prefer resting on a day when an avoid-partner is NOT resting
+            # (keeps them apart on more days of the week!)
+            if avoid_map.get(emp):
+                partner_resting_here = any(
+                    (pid, iso) in assign and is_leave_text(assign[(pid, iso)]["shift_text"])
+                    for pid in avoid_map[emp]
+                )
+                if partner_resting_here:
+                    score += 2.5
+                else:
+                    score -= 1.0
             candidates.append((score, idx, iso))
 
         if candidates:
@@ -790,6 +823,12 @@ def solve_retail_schedule(
                     score += home_still_needs * 4.0
                     home_ft_size = sum(1 for x in ft_profiles if x["home_shop"] == p["home_shop"])
                     score -= home_ft_size * 0.8
+                    # Bonus to route away from an avoid-partner already working at home today!
+                    if _avoid_partners_at(emp, p["home_shop"], iso):
+                        score -= 2.5
+                # Soft avoid-pair penalty: avoid pairing avoid_pairs at the same shop/day unless manpower requires it!
+                for _pid, p_pol in _avoid_partners_at(emp, sc, iso):
+                    score += 8.0 if (slot_pol == p_pol or slot_pol == "LONG" or p_pol == "LONG") else 4.0
                 # Prefer staff with fewer shifts worked so far & lower rest_remaining
                 score += ft_work_count[emp] * 0.4
                 rem = float((p.get("balance") or {}).get("rest_remaining") or 0.0)
@@ -2347,6 +2386,7 @@ def solve_retail_schedule(
                 ) else 1
                 cand_k = (
                     0 if rc_rm == 0 else 1,
+                    0 if _avoid_partners_at(emp_rm, sc_q, iso_q) else 1,
                     1 if is_ml else 0,
                     1 if p_rm.get("leave_date") else 0,
                     rc_rm,
@@ -2453,7 +2493,33 @@ def solve_retail_schedule(
         if not fair_moved:
             break
 
-    for _round in range(3):
+    def _avoid_pair_penalty():
+        if not avoid_map:
+            return 0
+        pen = 0
+        for d_iso in ordered_isos:
+            for a_e, partners in avoid_map.items():
+                ea = assign.get((a_e, d_iso))
+                if not ea or is_leave_text(ea["shift_text"]):
+                    continue
+                pa = shift_polarity(ea["shift_text"], ea.get("split_end") or "")
+                for b_e in partners:
+                    if b_e <= a_e:
+                        continue
+                    eb = assign.get((b_e, d_iso))
+                    if not eb or is_leave_text(eb["shift_text"]):
+                        continue
+                    same_shop = (
+                        ea["shop_code"] == eb["shop_code"]
+                        or (ea.get("split_shop") and ea["split_shop"] == eb["shop_code"])
+                        or (eb.get("split_shop") and eb["split_shop"] == ea["shop_code"])
+                    )
+                    if same_shop:
+                        pb = shift_polarity(eb["shift_text"], eb.get("split_end") or "")
+                        pen += 2 if (pa == pb or pa == "LONG" or pb == "LONG") else 1
+        return pen
+
+    for _round in range(4):
         improved = False
         for i_a in range(len(ft_profiles)):
             emp_a = ft_profiles[i_a]["employee_no"]
@@ -2505,6 +2571,7 @@ def solve_retail_schedule(
 
                         before_adj = _rest_adj_score(emp_a) + _rest_adj_score(emp_b)
                         before_max = max(_max_streak_for(emp_a), _max_streak_for(emp_b))
+                        before_avoid = _avoid_pair_penalty()
 
                         # Tentatively swap BOTH d1 and d2 between emp_a and emp_b (preserves exact rest counts & shop coverage!)
                         saved_a1, saved_b1 = dict(ea1), dict(eb1)
@@ -2522,16 +2589,19 @@ def solve_retail_schedule(
                         _put(emp_b, iso2, saved_a2["shop_code"], saved_a2["shift_text"], split_shop=saved_a2["split_shop"], split_end=saved_a2["split_end"])
                         after_adj = _rest_adj_score(emp_a) + _rest_adj_score(emp_b)
                         after_max = max(_max_streak_for(emp_a), _max_streak_for(emp_b))
+                        after_avoid = _avoid_pair_penalty()
 
+                        better_rest = after_adj > before_adj and after_avoid <= before_avoid
+                        better_avoid = after_adj >= before_adj and after_avoid < before_avoid
                         if (
-                            after_adj > before_adj
+                            (better_rest or better_avoid)
                             and after_max <= max(6, before_max)
                             and not _has_continuity_flip(emp_a)
                             and not _has_continuity_flip(emp_b)
                         ):
                             improved = True
                             break
-                        # Revert if swap didn't cleanly improve consecutive days off
+                        # Revert if swap didn't cleanly improve consecutive days off or avoid-pair separation
                         assign[(emp_a, iso1)] = saved_a1
                         assign[(emp_b, iso1)] = saved_b1
                         assign[(emp_a, iso2)] = saved_a2
@@ -2540,6 +2610,42 @@ def solve_retail_schedule(
                         break
         if not improved:
             break
+
+    # 6b2. Avoid-Pair Same-Day Shift Swap: if an avoid-pair is still working the SAME polarity (side-by-side)
+    #      at the same shop on a day, try swapping one partner's shift with an opposite-polarity teammate at that shop!
+    if avoid_map:
+        for iso_c in ordered_isos:
+            for sc_c in shop_codes:
+                day_ft = [
+                    e for (oe, od), e in assign.items()
+                    if od == iso_c and e["shop_code"] == sc_c and not e.get("split_shop")
+                    and not is_leave_text(e["shift_text"]) and not by_emp[oe]["is_pt"]
+                    and (oe, iso_c) not in hard_locked
+                ]
+                if len(day_ft) < 2:
+                    continue
+                for ia in range(len(day_ft)):
+                    ea = day_ft[ia]
+                    emp_a = ea["employee_no"]
+                    if not _avoid_partners_at(emp_a, sc_c, iso_c):
+                        continue
+                    for ib in range(len(day_ft)):
+                        if ia == ib:
+                            continue
+                        eb = day_ft[ib]
+                        emp_b = eb["employee_no"]
+                        if emp_b in avoid_map.get(emp_a, set()):
+                            continue
+                        ta, tb = ea["shift_text"], eb["shift_text"]
+                        if shift_polarity(ta) == shift_polarity(tb):
+                            continue
+                        if not _newcomer_polarity_allowed(by_emp[emp_a], shift_polarity(tb)) or not _newcomer_polarity_allowed(by_emp[emp_b], shift_polarity(ta)):
+                            continue
+                        before_av = _avoid_pair_penalty()
+                        ea["shift_text"], eb["shift_text"] = tb, ta
+                        if _avoid_pair_penalty() < before_av and not _has_continuity_flip(emp_a) and not _has_continuity_flip(emp_b):
+                            break
+                        ea["shift_text"], eb["shift_text"] = ta, tb
 
     # 6c. OT-Balance Same-Day Shift Swap Polish:
     #     For any (shop, date) with >=2 non-locked, non-split FT teammates working different-length shifts

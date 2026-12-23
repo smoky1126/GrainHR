@@ -245,9 +245,17 @@ def active_staff_roster(staff_df=None, *, ref_year=None, ref_month=None, lookbac
                 continue
             same_pool = Counter({s: w for s, w in cnt.items() if pool_for_shop(s) == p["pool"]})
             chosen_counter = same_pool if same_pool else cnt
-            top_shop, _ = chosen_counter.most_common(1)[0]
-            if top_shop:
+            top_shop, top_w = chosen_counter.most_common(1)[0]
+            total_w = sum(chosen_counter.values()) or 1
+            major_shops = [s for s, w in chosen_counter.most_common() if (w / total_w) >= 0.15]
+            is_floater = len(major_shops) >= 3 and (top_w / total_w) < 0.60
+            if is_floater and p["home_shop"] in major_shops:
+                # True multi-shop floater (e.g. WC/HKU/JD rover): keep their configured staff.db base shop
+                pass
+            elif top_shop:
                 p["home_shop"] = top_shop
+            p["is_floater"] = is_floater
+            if top_shop:
                 p["pool"] = pool_for_shop(top_shop) or p["pool"]
                 p["usual_shops"] = [s for s, _ in chosen_counter.most_common(3)]
 

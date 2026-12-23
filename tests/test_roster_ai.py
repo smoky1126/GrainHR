@@ -684,6 +684,25 @@ class TestRetailAIRoster(unittest.TestCase):
         self.assertIn("Plan B", auto_res["plan_b"]["summary_zh"])
         self.assertFalse(any(s["employee_no"] == "R002" for s in auto_res["plan_b"]["shifts"]))
 
+        # Avoid-pair soft rule persistence + solver separation
+        from payroll.roster.store import load_avoid_pairs, save_avoid_pairs
+
+        save_avoid_pairs("retail", [("VET1", "VET2")])
+        self.assertIn(("VET1", "VET2"), load_avoid_pairs("retail"))
+        res_av = solve_retail_schedule(
+            week_dates=week,
+            staff_profiles=profiles,
+            locked_cells={},
+            shop_rules=rules,
+            holiday_ctx=week_holiday_context(week),
+            constraints={"avoid_pairs": [("VET1", "VET2")]},
+        )
+        # Every day still meets staffing targets (never understaffs for soft rule!)
+        for d in week:
+            iso = d.isoformat()
+            s1_cnt = sum(1 for s in res_av["shifts"] if s["work_date"] == iso and s["shop_code"] == self.s1 and not is_leave_text(s["shift_text"]))
+            self.assertGreaterEqual(s1_cnt, 3)
+
     def test_roster_ui_renders_ai_button_for_hr_and_admin(self):
         from streamlit.testing.v1 import AppTest
 

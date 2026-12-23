@@ -26,6 +26,7 @@ from payroll.roster.store import (
     bulk_upsert_shifts,
     clear_week_shifts,
     is_leave_text,
+    load_avoid_pairs,
     load_shifts,
     load_shop_rules,
     normalize_shift_text,
@@ -524,6 +525,7 @@ Return STRICT JSON ONLY:
   "pt_exact_schedule": ["RPT013"],
   "extra_headcount": [{"shop_code": "S1_Retail", "work_date": "2027-01-01", "delta": 1}],
   "prefer_extra_off": ["R015"],
+  "avoid_pairs": [["R001", "R002"]],
   "notes_parsed_zh": ["簡短確認已讀懂的特別要求"]
 }
 Rules:
@@ -890,6 +892,16 @@ def run_retail_ai_schedule(
     _stage("步驟 2/3：Python 引擎高速計算所選分店最佳排班（人手優先 → 連更輪換 → 跨店支援 → 公平雙休／補鐘）…")
     constraints = dict(constraints or {})
     constraints["auto_fill_pt"] = bool(auto_fill_pt)
+    merged_avoid = list(load_avoid_pairs("retail"))
+    for pair in constraints.get("avoid_pairs") or []:
+        if isinstance(pair, (list, tuple)) and len(pair) == 2:
+            a, b = str(pair[0]).strip(), str(pair[1]).strip()
+            if a and b and a != b:
+                key = tuple(sorted((a, b)))
+                if key not in merged_avoid:
+                    merged_avoid.append(key)
+    if merged_avoid:
+        constraints["avoid_pairs"] = merged_avoid
     if grid_pt_offers:
         merged_offers = list(constraints.get("pt_available") or [])
         merged_offers.extend(grid_pt_offers)

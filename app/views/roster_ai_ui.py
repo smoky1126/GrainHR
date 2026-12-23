@@ -22,10 +22,12 @@ from payroll.roster.store import (
     bulk_save_ot_adjustments,
     clear_week_shifts,
     is_leave_text,
+    load_avoid_pairs,
     load_shifts,
     load_shop_rules,
     load_week_note,
     normalize_shift_text,
+    save_avoid_pairs,
     save_shop_rule,
     save_week_note,
     shift_polarity,
@@ -540,6 +542,46 @@ def render_retail_ai_panel(week_dates, pool_people, pool_shop_list, staff_df, pa
             key=f"ai-flex-pt-{week_start.isoformat()}",
             help="系統只會使用你已在表格或備註填寫的已報更兼職，絕不會幫未報更的兼職自動排班。開啟彈性選用時，已報更兼職會優先全數採用，只在同日多餘重疊時才省回；關閉則強制鎖定每格已填兼職更。",
         )
+
+        # Persistent Avoid-Pairing soft rules (saved locally in roster.db; never affects store staffing minimums)
+        cur_avoid = load_avoid_pairs("retail")
+        by_emp_all = {p["employee_no"]: p for p in pool_people}
+        avoid_label = (
+            f"🤝 避免同場配對（已設定 {len(cur_avoid)} 組 · 非必要盡量不同店／不同更）"
+            if cur_avoid
+            else "🤝 避免同場配對（可選 · 設定盡量唔好排埋一齊嘅同事）"
+        )
+        with st.expander(avoid_label, expanded=False):
+            st.caption("屬於軟性規矩：人手容許時系統會盡量錯開兩位同事嘅休假／跨店／早夜更；如當日人手真係緊缺仍會優先確保夠人開舖。")
+            if cur_avoid:
+                for p_idx, (ea, eb) in enumerate(cur_avoid):
+                    na = by_emp_all[ea]["display_name"] if ea in by_emp_all else ea
+                    nb = by_emp_all[eb]["display_name"] if eb in by_emp_all else eb
+                    ac1, ac2 = st.columns([4, 1], vertical_alignment="center")
+                    ac1.markdown(f"- **{na}** × **{nb}**")
+                    if ac2.button("移除", key=f"avoid-rm-{p_idx}-{ea}-{eb}"):
+                        next_pairs = [pair for i_p, pair in enumerate(cur_avoid) if i_p != p_idx]
+                        save_avoid_pairs("retail", next_pairs)
+                        st.rerun()
+            ft_opts = [p["employee_no"] for p in pool_people if not p.get("is_pt")]
+            if len(ft_opts) >= 2:
+                ap1, ap2, ap3 = st.columns([2, 2, 1], vertical_alignment="bottom")
+                pick_a = ap1.selectbox(
+                    "同事 A",
+                    options=ft_opts,
+                    format_func=lambda e: f"{by_emp_all[e]['display_name']}（{short_shop_name(by_emp_all[e]['home_shop'])}）",
+                    key=f"avoid-a-{week_start.isoformat()}",
+                )
+                pick_b = ap2.selectbox(
+                    "同事 B",
+                    options=[e for e in ft_opts if e != pick_a],
+                    format_func=lambda e: f"{by_emp_all[e]['display_name']}（{short_shop_name(by_emp_all[e]['home_shop'])}）",
+                    key=f"avoid-b-{week_start.isoformat()}",
+                )
+                if ap3.button("➕ 加入", width="stretch", key=f"avoid-add-{week_start.isoformat()}"):
+                    save_avoid_pairs("retail", [*cur_avoid, (pick_a, pick_b)])
+                    st.toast("已儲存避免同場配對規則！")
+                    st.rerun()
 
         # Show exact reported manual PT shifts & locked leaves right inside the generation box so there is zero confusion!
         by_emp_map = {p["employee_no"]: p for p in pool_people}

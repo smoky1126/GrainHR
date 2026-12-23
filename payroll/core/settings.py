@@ -205,6 +205,22 @@ def roster_travel_config():
     return out
 
 
+def roster_avoid_pairs_config():
+    """Optional list of [emp_a, emp_b] pairs to avoid pairing on the same shop/shift from company.toml [roster_preferences]."""
+    raw = (load().get("roster_preferences") or {}).get("avoid_pairs") or []
+    out = []
+    seen = set()
+    for pair in raw:
+        if isinstance(pair, (list, tuple)) and len(pair) == 2:
+            a, b = str(pair[0]).strip(), str(pair[1]).strip()
+            if a and b and a != b:
+                key = tuple(sorted((a, b)))
+                if key not in seen:
+                    seen.add(key)
+                    out.append(key)
+    return out
+
+
 def match_tokens():
     return [str(token) for token in (load().get("match") or {}).get("second_company") or [] if str(token)]
 
