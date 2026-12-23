@@ -25,7 +25,11 @@ from payroll.core.config import parse_month
 from payroll.core.settings import shop_label
 from payroll.roster.ai_scheduler import get_roster_ai_job
 from payroll.roster.history import compute_retail_balances
-from payroll.roster.image import render_roster_week_jpeg
+from payroll.roster.image import (
+    render_all_shops_overview_jpeg,
+    render_all_shops_overview_pdf,
+    render_roster_week_jpeg,
+)
 from payroll.roster.io import (
     active_staff_roster,
     build_shop_workbook_bytes,
@@ -454,20 +458,38 @@ def page_roster():
     if b2.button("➕ 調他店同事／自訂時間", width="stretch", key=f"mom-special-{pool}-{focus_shop or 'all'}"):
         _special_shift_dialog(pool, week_dates, pool_people, pool_shop_list, focus_shop)
 
-    jpeg_title = f"{shop_label(focus_shop) or focus_shop} · 每週更表" if focus_shop else f"{pool_labels[pool].split(' ')[-1]} · 每週更表總覽"
-    jpeg_fname = f"{(shop_label(focus_shop) or focus_shop) if focus_shop else pool}_更表_{week_dates[0].month}月{week_dates[0].day}日-{week_dates[-1].month}月{week_dates[-1].day}日.jpg"
+    jpeg_title = f"{shop_label(focus_shop) or focus_shop} · 每週更表" if focus_shop else f"{pool_labels[pool].split(' ')[-1]} · 全 {len(shop_codes)} 店每週更表總覽"
+    span_str = f"{week_dates[0].month}月{week_dates[0].day}日-{week_dates[-1].month}月{week_dates[-1].day}日"
+    jpeg_fname = f"{(shop_label(focus_shop) or focus_shop) if focus_shop else (pool + '_全店總覽')}_更表_{span_str}.jpg"
 
     def _make_jpeg():
-        return render_roster_week_jpeg(
-            shown_people,
+        if focus_shop or len(shop_codes) <= 1:
+            return render_roster_week_jpeg(
+                shown_people,
+                week_dates,
+                week_shifts,
+                focus_shop=focus_shop,
+                title_override=jpeg_title,
+            )
+        return render_all_shops_overview_jpeg(
+            pool_people,
             week_dates,
             week_shifts,
-            focus_shop=focus_shop,
+            shop_codes,
             title_override=jpeg_title,
         )
 
+    def _make_pdf():
+        return render_all_shops_overview_pdf(
+            pool_people,
+            week_dates,
+            week_shifts,
+            shop_codes,
+            title_override=f"{pool_labels[pool].split(' ')[-1]} · 全 {len(shop_codes)} 店每週更表總覽",
+        )
+
     b3.download_button(
-        "🖼️ 下載更表圖片 (JPEG)",
+        "🖼️ 下載更表圖片 (JPEG)" if focus_shop else "🖼️ 全店總覽圖 (JPEG)",
         data=_make_jpeg,
         file_name=jpeg_fname,
         mime="image/jpeg",
@@ -477,13 +499,47 @@ def page_roster():
     )
 
     wa_toggle_key = f"mom-wa-open-{pool}"
-    if b4.button("👁️ 預覽／文字版", width="stretch", key=f"mom-wa-btn-{pool}"):
+    if b4.button("👁️ 預覽／匯出", width="stretch", key=f"mom-wa-btn-{pool}"):
         st.session_state[wa_toggle_key] = not st.session_state.get(wa_toggle_key, False)
         st.rerun()
 
     if st.session_state.get(wa_toggle_key, False):
         with st.container(border=True):
-            st.caption("👇 這是發給同事看的高清 JPEG 圖片預覽（手機上可直接長按圖片儲存或轉發 WhatsApp）：")
+            if len(shop_codes) > 1:
+                x1, x2 = st.columns(2)
+                x1.download_button(
+                    f"📄 下載全 {len(shop_codes)} 店總覽＋分店詳表 (PDF · 審閱／列印)",
+                    data=_make_pdf,
+                    file_name=f"{pool}_全{len(shop_codes)}店_更表_{span_str}.pdf",
+                    mime="application/pdf",
+                    width="stretch",
+                    on_click="ignore",
+                    key=f"mom-dl-pdf-{pool}-{monday.isoformat()}",
+                )
+                def _make_shop_jpegs_zip():
+                    zbuf = BytesIO()
+                    with zipfile.ZipFile(zbuf, "w", zipfile.ZIP_DEFLATED) as zf:
+                        for sc in shop_codes:
+                            loaned = {
+                                r["employee_no"] for r in week_shifts
+                                if r.get("shift_text") and not is_leave_text(r["shift_text"])
+                                and (r.get("shop_code") == sc or r.get("split_shop") == sc)
+                            }
+                            sp = [p for p in pool_people if p["home_shop"] == sc or p["employee_no"] in loaned]
+                            sp.sort(key=lambda p: (0 if p["home_shop"] == sc else 1, p["is_pt"], p["employee_no"]))
+                            img_bytes = render_roster_week_jpeg(sp, week_dates, week_shifts, focus_shop=sc)
+                            zf.writestr(f"{shop_label(sc) or sc}_更表_{span_str}.jpg", img_bytes)
+                    return zbuf.getvalue()
+                x2.download_button(
+                    f"📦 打包各分店獨立圖片 (ZIP · 發員工群組)",
+                    data=_make_shop_jpegs_zip,
+                    file_name=f"{pool}_各分店圖片_{span_str}.zip",
+                    mime="application/zip",
+                    width="stretch",
+                    on_click="ignore",
+                    key=f"mom-dl-zipjpg-{pool}-{monday.isoformat()}",
+                )
+            st.caption("👇 高清更表圖片預覽（手機上可直接長按圖片儲存或轉發 WhatsApp）：")
             st.image(_make_jpeg(), width="stretch", alt=jpeg_title)
             wa_shop = focus_shop or st.selectbox(
                 "或複製文字版給 WhatsApp（選擇分店）",

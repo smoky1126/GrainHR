@@ -130,7 +130,7 @@ def _classify_cell(row, focus_shop, home_shop):
     return _STYLE_WORK, pretty_time, s_name, True
 
 
-def render_roster_week_jpeg(
+def _render_roster_week_image(
     people,
     week_dates,
     shifts,
@@ -139,7 +139,7 @@ def render_roster_week_jpeg(
     title_override="",
     updated_text="",
 ):
-    """Render a crisp, mobile-readable JPEG weekly roster poster for staff WhatsApp groups."""
+    """Build a crisp, mobile-readable PIL Image weekly roster poster for staff WhatsApp groups."""
     valid_dates = [d for d in week_dates if d is not None]
     if not valid_dates:
         raise ValueError("沒有有效的日期可匯出。")
@@ -298,7 +298,305 @@ def render_roster_week_jpeg(
     # 6. Friendly Staff Notice Footer
     note_txt = "※ 請各位同事核對上班分店及時間；如有疑問或需要調更，請盡快通知主管。"
     draw.text((pad + 4, ty_end + 18), note_txt, font=f_small, fill=_MUTED)
+    return img
 
+
+def render_roster_week_jpeg(
+    people,
+    week_dates,
+    shifts,
+    *,
+    focus_shop=None,
+    title_override="",
+    updated_text="",
+):
+    """Render a crisp, mobile-readable JPEG weekly roster poster for staff WhatsApp groups."""
+    img = _render_roster_week_image(
+        people,
+        week_dates,
+        shifts,
+        focus_shop=focus_shop,
+        title_override=title_override,
+        updated_text=updated_text,
+    )
     buf = BytesIO()
     img.save(buf, format="JPEG", quality=92, optimize=True)
+    return buf.getvalue()
+
+
+def _shop_roster_people(people, shifts, shop_code):
+    """Return ordered list of home staff + visiting/split staff for one shop."""
+    week_worked_pt = {
+        r["employee_no"]
+        for r in shifts
+        if r.get("shift_text") and not is_leave_text(r["shift_text"])
+        and (r.get("shop_code") == shop_code or r.get("split_shop") == shop_code)
+    }
+    loaned_in = {
+        r["employee_no"]
+        for r in shifts
+        if r.get("shift_text") and not is_leave_text(r["shift_text"])
+        and (r.get("shop_code") == shop_code or r.get("split_shop") == shop_code)
+    }
+    selected = [
+        p for p in people
+        if (p.get("home_shop") == shop_code and (not p.get("is_pt") or p["employee_no"] in week_worked_pt))
+        or (p.get("home_shop") != shop_code and p["employee_no"] in loaned_in)
+    ]
+    selected.sort(key=lambda p: (0 if p.get("home_shop") == shop_code else 1, bool(p.get("is_pt")), p["employee_no"]))
+    return selected
+
+
+def _render_all_shops_overview_image(
+    people,
+    week_dates,
+    shifts,
+    shop_codes,
+    *,
+    title_override="",
+    summary_notes=None,
+    updated_text="",
+):
+    """Render ONE combined high-res poster showing ALL selected shops grouped neatly for Mom/manager review."""
+    valid_dates = [d for d in week_dates if d is not None]
+    if not valid_dates:
+        raise ValueError("沒有有效的日期可匯出。")
+
+    codes = [c for c in shop_codes if c]
+    if not codes:
+        return _render_roster_week_image(people, valid_dates, shifts, focus_shop=None, title_override=title_override, updated_text=updated_text)
+
+    title = title_override or f"零售全 {len(codes)} 店 · 每週更表總覽（審閱版）"
+    date_span = f"{valid_dates[0].year}年{valid_dates[0].month}月{valid_dates[0].day}日（一）至 {valid_dates[-1].month}月{valid_dates[-1].day}日（日）"
+    stamp = updated_text or f"更新時間：{datetime.now():%Y-%m-%d %H:%M}"
+
+    by_key = {(r["employee_no"], r["work_date"]): r for r in shifts}
+    sections = []
+    for sc in codes:
+        sp = _shop_roster_people(people, shifts, sc)
+        sections.append((sc, sp))
+
+    notes_clean = [str(x).strip() for x in (summary_notes or []) if str(x).strip()][:10]
+
+    pad = 36
+    name_col_w = 264
+    day_col_w = 186
+    table_w = name_col_w + day_col_w * 7
+    width = table_w + pad * 2
+
+    header_h = 116
+    legend_h = 52
+    th_h = 70
+    shop_hdr_h = 52
+    row_h = 78
+    section_gap = 18
+    notes_h = (52 + len(notes_clean) * 28 + 20) if notes_clean else 0
+    bottom_h = 46
+
+    total_sections_h = sum(shop_hdr_h + max(1, len(sp)) * row_h + section_gap for _sc, sp in sections)
+    height = pad + header_h + legend_h + th_h + total_sections_h + notes_h + bottom_h + pad
+
+    img = Image.new("RGB", (width, height), _BG)
+    draw = ImageDraw.Draw(img)
+
+    f_title = _load_font(34)
+    f_sub = _load_font(21)
+    f_small = _load_font(17)
+    f_th = _load_font(20)
+    f_th_date = _load_font(17)
+    f_shop = _load_font(22)
+    f_name = _load_font(22)
+    f_tag = _load_font(14)
+    f_cell = _load_font(20)
+    f_cell_sub = _load_font(14)
+
+    # 1. Header Banner
+    hx0, hy0, hx1, hy1 = pad, pad, width - pad, pad + header_h
+    draw.rounded_rectangle([hx0, hy0, hx1, hy1], radius=18, fill=_HEADER_BG, outline=_BORDER_STRONG, width=2)
+    draw.text((hx0 + 26, hy0 + 18), title, font=f_title, fill=_INK, stroke_width=1, stroke_fill=_INK)
+    draw.text((hx0 + 26, hy0 + 70), date_span, font=f_sub, fill="#554B40")
+    sw, _sh = _text_size(draw, stamp, f_small)
+    draw.text((hx1 - sw - 26, hy0 + 74), stamp, font=f_small, fill=_MUTED)
+
+    # 2. Color Legend Strip
+    ly = hy1 + 12
+    lx = pad + 4
+    lx = _draw_pill(draw, lx, ly, "正常上班", f_small, *_STYLE_WORK) + 12
+    lx = _draw_pill(draw, lx, ly, "他店支援", f_small, *_STYLE_LOAN_IN) + 12
+    lx = _draw_pill(draw, lx, ly, "調去他店 / 半日轉店", f_small, *_STYLE_LOAN_OUT) + 12
+    lx = _draw_pill(draw, lx, ly, "休假", f_small, *_STYLE_REST) + 12
+    _draw_pill(draw, lx, ly, "年假 / 病假", f_small, *_STYLE_AL)
+
+    # 3. Shared Weekday Header Bar
+    tx0 = pad
+    ty = hy1 + legend_h
+    tx1 = tx0 + table_w
+    draw.rounded_rectangle([tx0, ty, tx1, ty + th_h], radius=12, fill=_TH_BG, outline=_BORDER_STRONG, width=2)
+    _draw_centered(draw, (tx0, ty, tx0 + name_col_w, ty + th_h), "分店 / 同事", f_th, _INK, stroke_width=1)
+    for i, d in enumerate(valid_dates[:7]):
+        cx0 = tx0 + name_col_w + i * day_col_w
+        cx1 = cx0 + day_col_w
+        bg = _TH_WKND_BG if i >= 5 else _TH_BG
+        draw.rectangle([cx0 + 1, ty + 2, cx1 - 2, ty + th_h - 2], fill=bg)
+        draw.line([cx0, ty, cx0, ty + th_h], fill=_BORDER, width=1)
+        _draw_centered(draw, (cx0, ty + 6, cx1, ty + 38), _WEEKDAYS_ZH[i], f_th, "#8A460B" if i >= 5 else _INK, stroke_width=1)
+        _draw_centered(draw, (cx0, ty + 38, cx1, ty + th_h - 4), f"{d.month}/{d.day}", f_th_date, _MUTED)
+    draw.rounded_rectangle([tx0, ty, tx1, ty + th_h], radius=12, outline=_BORDER_STRONG, width=2)
+    ty += th_h + 10
+
+    # 4. Per-shop stacked cards
+    for sc, sp in sections:
+        rows_cnt = max(1, len(sp))
+        sec_h = shop_hdr_h + rows_cnt * row_h
+        sy0, sy1 = ty, ty + sec_h
+        draw.rounded_rectangle([tx0, sy0, tx1, sy1], radius=12, fill=_WHITE, outline=_BORDER_STRONG, width=2)
+
+        # Compute daily headcount for this shop first so we display it right on the shop header bar!
+        shop_counts = [0] * 7
+        for p in sp:
+            for i, d in enumerate(valid_dates[:7]):
+                srow = by_key.get((p["employee_no"], d.isoformat()))
+                _, _, _, is_w = _classify_cell(srow, sc, p["home_shop"])
+                if is_w:
+                    shop_counts[i] += 1
+
+        # Shop Header Bar
+        draw.rectangle([tx0 + 2, sy0 + 2, tx1 - 2, sy0 + shop_hdr_h], fill="#EFE4D2")
+        s_title = f"🏪 {shop_label(sc) or sc}"
+        draw.text((tx0 + 18, sy0 + 12), s_title, font=f_shop, fill=_INK, stroke_width=1, stroke_fill=_INK)
+        for i in range(7):
+            cx0 = tx0 + name_col_w + i * day_col_w
+            cx1 = cx0 + day_col_w
+            draw.line([cx0, sy0, cx0, sy1], fill=_BORDER, width=1)
+            cnt = shop_counts[i]
+            col = "#18593B" if cnt >= 2 else ("#9A5610" if cnt == 1 else "#A82C2C")
+            _draw_centered(draw, (cx0, sy0, cx1, sy0 + shop_hdr_h), f"{cnt} 人", f_th, col, stroke_width=1)
+        draw.line([tx0, sy0 + shop_hdr_h, tx1, sy0 + shop_hdr_h], fill=_BORDER_STRONG, width=2)
+
+        # Staff Rows
+        if not sp:
+            _draw_centered(draw, (tx0, sy0 + shop_hdr_h, tx1, sy1), "本週暫無排班", f_small, _MUTED)
+        else:
+            for r_idx, person in enumerate(sp):
+                ry0 = sy0 + shop_hdr_h + r_idx * row_h
+                ry1 = ry0 + row_h
+                emp = person["employee_no"]
+                home = person["home_shop"]
+                name_bg = "#FDFBF8" if r_idx % 2 == 0 else "#F8F4ED"
+                draw.rectangle([tx0 + 2, ry0, tx0 + name_col_w, ry1 - 1], fill=name_bg)
+
+                tags = []
+                if person.get("is_pt"):
+                    tags.append("兼職")
+                if home and home != sc:
+                    tags.append(f"支援·原{_short_shop(home)}")
+                name_text = person.get("display_name") or person.get("roster_name") or emp
+                if len(name_text) > 13:
+                    name_text = name_text[:12] + "…"
+                if tags:
+                    draw.text((tx0 + 16, ry0 + 12), name_text, font=f_name, fill=_INK, stroke_width=1, stroke_fill=_INK)
+                    _draw_pill(draw, tx0 + 16, ry0 + 44, " · ".join(tags), f_tag, "#EFEAE1", "#DCD4C7", "#5B5248", pad_x=7, pad_y=2)
+                else:
+                    draw.text((tx0 + 16, ry0 + 24), name_text, font=f_name, fill=_INK, stroke_width=1, stroke_fill=_INK)
+
+                for i, d in enumerate(valid_dates[:7]):
+                    cx0 = tx0 + name_col_w + i * day_col_w
+                    cx1 = cx0 + day_col_w
+                    srow = by_key.get((emp, d.isoformat()))
+                    style, main_line, sub_line, _is_w = _classify_cell(srow, sc, home)
+                    c_bg, c_bd, c_fg = style
+                    m = 5
+                    draw.rounded_rectangle([cx0 + m, ry0 + m, cx1 - m, ry1 - m], radius=9, fill=c_bg, outline=c_bd, width=2)
+                    if sub_line:
+                        if len(sub_line) > 13:
+                            sub_line = sub_line[:12] + "…"
+                        _draw_centered(draw, (cx0 + m, ry0 + 9, cx1 - m, ry0 + 42), main_line, f_cell, c_fg, stroke_width=1)
+                        _draw_centered(draw, (cx0 + m, ry0 + 42, cx1 - m, ry1 - 8), sub_line, f_cell_sub, c_fg)
+                    else:
+                        sw_flag = 1 if main_line != "—" else 0
+                        _draw_centered(draw, (cx0 + m, ry0 + m, cx1 - m, ry1 - m), main_line, f_cell, c_fg, stroke_width=sw_flag)
+                draw.line([tx0, ry1, tx1, ry1], fill=_BORDER, width=1)
+
+        draw.rounded_rectangle([tx0, sy0, tx1, sy1], radius=12, outline=_BORDER_STRONG, width=2)
+        ty = sy1 + section_gap
+
+    # 5. Optional Cross-Shop / Manager Summary Box
+    if notes_clean:
+        ny0, ny1 = ty, ty + notes_h - 10
+        draw.rounded_rectangle([tx0, ny0, tx1, ny1], radius=12, fill="#FBF5EA", outline=_BORDER_STRONG, width=2)
+        draw.text((tx0 + 20, ny0 + 14), "🔄 本週跨店支援及重點備註（管理層審閱）", font=f_th, fill="#6A3E10", stroke_width=1, stroke_fill="#6A3E10")
+        for idx_n, line in enumerate(notes_clean):
+            draw.text((tx0 + 24, ny0 + 48 + idx_n * 28), f"• {line}", font=f_small, fill=_INK)
+        ty = ny1 + 14
+
+    draw.text((pad + 4, ty + 4), "※ 管理層總覽版：此圖包含所有所選分店及跨店支援，方便主管一次過核對；發給員工時建議按各分店獨立圖片發送。", font=f_small, fill=_MUTED)
+    return img
+
+
+def render_all_shops_overview_jpeg(
+    people,
+    week_dates,
+    shifts,
+    shop_codes,
+    *,
+    title_override="",
+    summary_notes=None,
+    updated_text="",
+):
+    """Render 1 crisp WhatsApp-friendly JPEG containing ALL selected stores grouped neatly for Mom's review."""
+    img = _render_all_shops_overview_image(
+        people,
+        week_dates,
+        shifts,
+        shop_codes,
+        title_override=title_override,
+        summary_notes=summary_notes,
+        updated_text=updated_text,
+    )
+    buf = BytesIO()
+    img.save(buf, format="JPEG", quality=92, optimize=True)
+    return buf.getvalue()
+
+
+def render_all_shops_overview_pdf(
+    people,
+    week_dates,
+    shifts,
+    shop_codes,
+    *,
+    title_override="",
+    summary_notes=None,
+    updated_text="",
+):
+    """Render a multi-page printable PDF: Page 1 = All-Stores Overview, Pages 2+ = Each Store's clean sheet."""
+    pages = [
+        _render_all_shops_overview_image(
+            people,
+            week_dates,
+            shifts,
+            shop_codes,
+            title_override=title_override,
+            summary_notes=summary_notes,
+            updated_text=updated_text,
+        ).convert("RGB")
+    ]
+    for sc in shop_codes:
+        sp = _shop_roster_people(people, shifts, sc)
+        pages.append(
+            _render_roster_week_image(
+                sp,
+                week_dates,
+                shifts,
+                focus_shop=sc,
+                updated_text=updated_text,
+            ).convert("RGB")
+        )
+    buf = BytesIO()
+    pages[0].save(
+        buf,
+        format="PDF",
+        resolution=150.0,
+        save_all=True,
+        append_images=pages[1:],
+    )
     return buf.getvalue()

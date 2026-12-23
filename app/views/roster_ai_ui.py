@@ -17,6 +17,7 @@ from payroll.roster.ai_scheduler import (
     submit_roster_ai_job,
 )
 from payroll.roster.history import compute_retail_balances, week_holiday_context
+from payroll.roster.image import render_all_shops_overview_jpeg, render_all_shops_overview_pdf
 from payroll.roster.store import (
     bulk_save_ot_adjustments,
     clear_week_shifts,
@@ -355,6 +356,46 @@ def render_retail_ai_panel(week_dates, pool_people, pool_shop_list, staff_df, pa
             )
             st.markdown(f"**📋 預覽已選 {len(preview_shops)} 店新更表**")
             _render_preview_table(res, week_dates, preview_people, preview_shops)
+
+            # One-click Manager/Mom Review Exports (BEFORE applying!)
+            pv_codes = [c for c, _ in preview_shops]
+            pv_notes = list(res.get("cross_shop_summary") or [])[:6]
+            if res.get("pt_usage_summary"):
+                pv_notes.insert(0, res["pt_usage_summary"])
+            span_tag = f"{week_dates[0].month}月{week_dates[0].day}日-{week_dates[-1].month}月{week_dates[-1].day}日"
+            e1, e2 = st.columns(2)
+            e1.download_button(
+                f"🖼️ 下載全 {len(pv_codes)} 店審閱總圖 (JPEG · 俾媽媽 WhatsApp 睇)",
+                data=lambda: render_all_shops_overview_jpeg(
+                    pool_people,
+                    week_dates,
+                    res.get("shifts") or [],
+                    pv_codes,
+                    title_override=f"零售全 {len(pv_codes)} 店 · AI 更表草稿（待審閱）",
+                    summary_notes=pv_notes,
+                ),
+                file_name=f"零售全{len(pv_codes)}店_審閱總圖_{span_tag}.jpg",
+                mime="image/jpeg",
+                width="stretch",
+                on_click="ignore",
+                key=f"ai-dl-jpg-{task_id}",
+            )
+            e2.download_button(
+                f"📄 下載全 {len(pv_codes)} 店＋分店詳表 (PDF · 適合 iPad／列印)",
+                data=lambda: render_all_shops_overview_pdf(
+                    pool_people,
+                    week_dates,
+                    res.get("shifts") or [],
+                    pv_codes,
+                    title_override=f"零售全 {len(pv_codes)} 店 · AI 更表草稿（待審閱）",
+                    summary_notes=pv_notes,
+                ),
+                file_name=f"零售全{len(pv_codes)}店_審閱更表_{span_tag}.pdf",
+                mime="application/pdf",
+                width="stretch",
+                on_click="ignore",
+                key=f"ai-dl-pdf-{task_id}",
+            )
 
             a1, a2 = st.columns([1.8, 1.0])
             if a1.button("✅ 套用到下星期更表", type="primary", width="stretch", key=f"ai-apply-{task_id}"):

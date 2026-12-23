@@ -1533,6 +1533,49 @@ def solve_retail_schedule(
                         planned_rest[chosen].discard(iso)
                         _put(chosen, iso, sc, target_time)
                         ft_work_count[chosen] += 1
+                        filled = True
+                if not filled and mpol == "PM":
+                    # Try 3 & Try 4 (Self-healing 2nd-closer guarantee, e.g. on PH/locked-leave days!):
+                    # Build this shop's full-day LONG shift (e.g. TKS 08:30-21:15, TW 07:45-21:45 / 08:45-21:45, WC 09:15-20:45).
+                    long_slot = next((sl for sl in day_slots if _slot_polarity(sl) == "LONG"), None)
+                    if long_slot:
+                        long_time = normalize_shift_text(long_slot["time"])
+                    else:
+                        am_s = next((normalize_shift_text(sl["time"]).split("-")[0] for sl in day_slots if _slot_polarity(sl) == "AM" and "-" in normalize_shift_text(sl["time"])), "08:30")
+                        pm_e = normalize_shift_text(target_time).split("-")[1] if "-" in normalize_shift_text(target_time) else "21:15"
+                        long_time = f"{am_s}-{pm_e}"
+                    # Try 3: Recall a resting home FT or strict traveler onto LONG (compatible with AM streaks!)
+                    long_cands = (
+                        _eligible_ft(sc, "LONG", allow_cross=False, allow_recall_rest=True, max_streak=6, slot_time=long_time)
+                        or _eligible_ft(sc, "LONG", allow_cross=True, require_travel_history=True, allow_recall_rest=True, max_streak=6, slot_time=long_time)
+                        or _eligible_ft(sc, "LONG", allow_cross=False, allow_recall_rest=True, max_streak=7, slot_time=long_time)
+                        or _eligible_ft(sc, "LONG", allow_cross=True, require_travel_history=True, allow_recall_rest=True, max_streak=7, slot_time=long_time)
+                    )
+                    if long_cands:
+                        chosen = long_cands[0][1]
+                        planned_rest[chosen].discard(iso)
+                        _put(chosen, iso, sc, long_time)
+                        ft_work_count[chosen] += 1
+                        filled = True
+                    else:
+                        # Try 4: Extend an existing non-locked AM opener at `sc` to closing time (full-day LONG,
+                        # just like TW 07:45-21:45 when only 2 staff are available on a locked-leave day!)
+                        pm_end_t = normalize_shift_text(target_time).split("-")[1] if "-" in normalize_shift_text(target_time) else "21:15"
+                        am_workers_here = [
+                            e for (oe, od), e in assign.items()
+                            if od == iso and e["shop_code"] == sc and not e.get("split_shop")
+                            and not is_leave_text(e["shift_text"]) and (oe, iso) not in hard_locked
+                            and not by_emp[oe]["is_pt"]
+                            and shift_polarity(e["shift_text"], "") == "AM"
+                            and "-" in normalize_shift_text(e["shift_text"])
+                        ]
+                        am_workers_here.sort(key=lambda e: _refresh_ot_live(e["employee_no"]))
+                        if am_workers_here:
+                            ext = am_workers_here[0]
+                            st_t = normalize_shift_text(ext["shift_text"]).split("-")[0]
+                            ext["shift_text"] = f"{st_t}-{pm_end_t}"
+                            _refresh_ot_live(ext["employee_no"])
+                            filled = True
 
     # 6b. Polish: Turn scattered 2-day rest (e.g. Mon+Wed / Tue+Thu ping-pong) into
     #     consecutive double days off (Mon+Tue / Wed+Thu) by swapping identical-shop/polarity days
