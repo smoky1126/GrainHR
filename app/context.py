@@ -24,36 +24,34 @@ def _month_label(key):
     return f"{year}年{int(month)}月 · {state}"
 
 def choose_month():
-    """One month box. The last choice is kept, including after a browser refresh."""
+    """One month box: always opens on the current active month (newest-first list),
+    keeping manual picks within the current browser session."""
     if DEMO:
         st.sidebar.caption("示範月份：2026年10月")
         return "2026-10"
-    from payroll.core.settings import actor
-    from app.state import chosen_month, month_choices, remember_month, saved_month
+    from app.state import month_choices
     options, suggested = month_choices()
     if not options:
         return suggested
-    who = actor()
+    ordered = list(reversed(options))
     current = st.session_state.get("payroll-month")
-    if current not in options:
-        st.session_state["payroll-month"] = chosen_month(options, suggested, saved_month(who))
+    if current not in ordered:
+        st.session_state["payroll-month"] = suggested if suggested in ordered else ordered[0]
     choice = st.sidebar.selectbox(
-        "月份", options, format_func=_month_label, key="payroll-month",
-        persist_state="session", bind="query-params",
+        "月份", ordered, format_func=_month_label, key="payroll-month",
     )
-    remember_month(who, choice)
     return choice
 
 def _month_key(show):
     del show
     if DEMO:
         return "2026-10"
-    from payroll.core.settings import actor
-    from app.state import chosen_month, month_choices, saved_month
+    from app.state import month_choices
     options, suggested = month_choices()
     session = st.session_state.get("payroll-month")
-    remembered = session if session in options else saved_month(actor())
-    return chosen_month(options, suggested, remembered)
+    if session in options:
+        return session
+    return suggested
 
 def _file_stamp(path):
     try:
