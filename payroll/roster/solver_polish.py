@@ -1,0 +1,629 @@
+"""Consecutive-rest polish, avoid-pair separation, OT compensation, and summary builder (Steps 6b-8)."""
+
+from datetime import date
+
+from payroll.core.settings import shop_label
+from payroll.roster.solver_helpers import (
+    _WEEKDAY_ZH,
+    _can_work_polarity,
+    _ft_time_for_slot,
+    _newcomer_polarity_allowed,
+    _slot_polarity,
+    _slots_for_day,
+    _travel_polarity_allowed,
+)
+from payroll.roster.store import (
+    is_leave_text,
+    normalize_shift_text,
+    shift_ot_delta,
+    shift_polarity,
+)
+
+
+def polish_consecutive_rest_and_avoid_pairs(ctx):
+    """Steps 6b, 6b-cross, and 6b2: snap scattered rest days into consecutive pairs & reduce same-shift avoid overlaps."""
+    assign = ctx.assign
+    by_emp = ctx.by_emp
+    shop_rules = ctx.shop_rules
+    ordered_isos = ctx.ordered_isos
+    hard_locked = ctx.hard_locked
+    ft_profiles = ctx.ft_profiles
+
+    # Step 6b: Same-shop coworker 2-day rest/work swap
+    for _round in range(4):
+        improved = False
+        for i_a in range(len(ft_profiles)):
+            emp_a = ft_profiles[i_a]["employee_no"]
+            for i_b in range(i_a + 1, len(ft_profiles)):
+                emp_b = ft_profiles[i_b]["employee_no"]
+                if ft_profiles[i_a]["home_shop"] != ft_profiles[i_b]["home_shop"]:
+                    continue
+                for d1 in range(len(ordered_isos)):
+                    iso1 = ordered_isos[d1]
+                    if (emp_a, iso1) in hard_locked or (emp_b, iso1) in hard_locked:
+                        continue
+                    ea1, eb1 = assign.get((emp_a, iso1)), assign.get((emp_b, iso1))
+                    if not ea1 or not eb1:
+                        continue
+                    if is_leave_text(ea1["shift_text"]) == is_leave_text(eb1["shift_text"]):
+                        continue
+                    for d2 in range(d1 + 1, len(ordered_isos)):
+                        iso2 = ordered_isos[d2]
+                        if (emp_a, iso2) in hard_locked or (emp_b, iso2) in hard_locked:
+                            continue
+                        ea2, eb2 = assign.get((emp_a, iso2)), assign.get((emp_b, iso2))
+                        if not ea2 or not eb2:
+                            continue
+                        if is_leave_text(ea2["shift_text"]) == is_leave_text(eb2["shift_text"]):
+                            continue
+                        if is_leave_text(ea1["shift_text"]) == is_leave_text(ea2["shift_text"]):
+                            continue
+                        w1 = eb1 if is_leave_text(ea1["shift_text"]) else ea1
+                        w2 = eb2 if is_leave_text(ea2["shift_text"]) else ea2
+                        if w1.get("split_shop") or w2.get("split_shop"):
+                            continue
+
+                        def _can_take_swapped_shift(emp_dst, shift_row):
+                            if is_leave_text(shift_row["shift_text"]):
+                                return True
+                            p_dst = by_emp[emp_dst]
+                            sc_s = shift_row["shop_code"]
+                            spol_s = shift_polarity(shift_row["shift_text"], "")
+                            if not _newcomer_polarity_allowed(p_dst, spol_s):
+                                return False
+                            if sc_s != p_dst["home_shop"]:
+                                if sc_s not in (p_dst.get("cross_shop_history") or []):
+                                    return False
+                                if not _travel_polarity_allowed(p_dst, sc_s, spol_s):
+                                    return False
+                            return True
+
+                        before_adj = ctx.rest_adj_score(emp_a) + ctx.rest_adj_score(emp_b)
+                        before_max = max(ctx.max_streak_for(emp_a), ctx.max_streak_for(emp_b))
+                        before_avoid = ctx.avoid_pair_penalty()
+
+                        saved_a1, saved_b1 = dict(ea1), dict(eb1)
+                        saved_a2, saved_b2 = dict(ea2), dict(eb2)
+                        if not (
+                            _can_take_swapped_shift(emp_a, saved_b1)
+                            and _can_take_swapped_shift(emp_b, saved_a1)
+                            and _can_take_swapped_shift(emp_a, saved_b2)
+                            and _can_take_swapped_shift(emp_b, saved_a2)
+                        ):
+                            continue
+                        ctx.put(emp_a, iso1, saved_b1["shop_code"], saved_b1["shift_text"], split_shop=saved_b1["split_shop"], split_end=saved_b1["split_end"])
+                        ctx.put(emp_b, iso1, saved_a1["shop_code"], saved_a1["shift_text"], split_shop=saved_a1["split_shop"], split_end=saved_a1["split_end"])
+                        ctx.put(emp_a, iso2, saved_b2["shop_code"], saved_b2["shift_text"], split_shop=saved_b2["split_shop"], split_end=saved_b2["split_end"])
+                        ctx.put(emp_b, iso2, saved_a2["shop_code"], saved_a2["shift_text"], split_shop=saved_a2["split_shop"], split_end=saved_a2["split_end"])
+                        after_adj = ctx.rest_adj_score(emp_a) + ctx.rest_adj_score(emp_b)
+                        after_max = max(ctx.max_streak_for(emp_a), ctx.max_streak_for(emp_b))
+                        after_avoid = ctx.avoid_pair_penalty()
+
+                        better_rest = after_adj > before_adj and after_avoid <= before_avoid
+                        better_avoid = after_adj >= before_adj and after_avoid < before_avoid
+                        if (
+                            (better_rest or better_avoid)
+                            and after_max <= max(6, before_max)
+                            and not ctx.has_continuity_flip(emp_a)
+                            and not ctx.has_continuity_flip(emp_b)
+                        ):
+                            improved = True
+                            break
+                        assign[(emp_a, iso1)] = saved_a1
+                        assign[(emp_b, iso1)] = saved_b1
+                        assign[(emp_a, iso2)] = saved_a2
+                        assign[(emp_b, iso2)] = saved_b2
+                    if improved:
+                        break
+        if not improved:
+            break
+
+    # Step 6b-cross: Traveler-assisted consecutive-rest snapper
+    for _cross_r in range(6):
+        snapped = False
+        for p_sc in ft_profiles:
+            emp = p_sc["employee_no"]
+            home_sc = p_sc["home_shop"]
+            r_idxs = [
+                i for i, d_iso in enumerate(ordered_isos)
+                if (emp, d_iso) in assign and is_leave_text(assign[(emp, d_iso)]["shift_text"])
+            ]
+            if len(r_idxs) < 2 or ctx.rest_adj_score(emp) >= len(r_idxs) - 1:
+                continue
+
+            isolated_r = [
+                i for i in r_idxs
+                if (emp, ordered_isos[i]) not in hard_locked
+                and "休假" in assign[(emp, ordered_isos[i])]["shift_text"]
+                and (i - 1 not in r_idxs) and (i + 1 not in r_idxs)
+            ]
+            adj_work = [
+                i for i in range(len(ordered_isos))
+                if i not in r_idxs
+                and ((i - 1 in r_idxs) or (i + 1 in r_idxs))
+                and (emp, ordered_isos[i]) not in hard_locked
+                and (emp, ordered_isos[i]) in assign
+                and assign[(emp, ordered_isos[i])]["shop_code"] == home_sc
+                and not assign[(emp, ordered_isos[i])].get("split_shop")
+            ]
+            for i_old in isolated_r:
+                iso_old = ordered_isos[i_old]
+                visitors_old = [
+                    (ve, dict(vr))
+                    for (ve, vd), vr in list(assign.items())
+                    if vd == iso_old and ve != emp and not by_emp[ve]["is_pt"]
+                    and (ve, iso_old) not in hard_locked and not is_leave_text(vr["shift_text"])
+                    and vr["shop_code"] == home_sc and not vr.get("split_shop")
+                    and by_emp[ve]["home_shop"] != home_sc
+                ]
+                for i_adj in adj_work:
+                    if abs(i_adj - i_old) == 0:
+                        continue
+                    iso_adj = ordered_isos[i_adj]
+                    saved_emp_old = dict(assign[(emp, iso_old)])
+                    saved_emp_adj = dict(assign[(emp, iso_adj)])
+                    adj_pol = shift_polarity(saved_emp_adj["shift_text"], "")
+
+                    for tr_emp, saved_tr_old in visitors_old:
+                        if (tr_emp, iso_adj) in hard_locked:
+                            continue
+                        tr_p = by_emp[tr_emp]
+                        tr_adj_row = assign.get((tr_emp, iso_adj))
+                        if not tr_adj_row or tr_adj_row.get("split_shop"):
+                            continue
+                        old_pol = shift_polarity(saved_tr_old["shift_text"], "")
+                        if not _newcomer_polarity_allowed(p_sc, old_pol):
+                            continue
+                        if not _newcomer_polarity_allowed(tr_p, adj_pol) or not _travel_polarity_allowed(tr_p, home_sc, adj_pol):
+                            continue
+                        saved_tr_adj = dict(tr_adj_row)
+
+                        # Case 1: tr_emp was resting on iso_adj
+                        if is_leave_text(saved_tr_adj["shift_text"]) and "休假" in saved_tr_adj["shift_text"]:
+                            before_total_adj = ctx.rest_adj_score(emp) + ctx.rest_adj_score(tr_emp)
+                            ctx.put(emp, iso_old, home_sc, saved_tr_old["shift_text"])
+                            ctx.put(emp, iso_adj, home_sc, "休假")
+                            ctx.put(tr_emp, iso_old, tr_p["home_shop"], "休假")
+                            ctx.put(tr_emp, iso_adj, home_sc, saved_emp_adj["shift_text"])
+                            ok_c1 = (
+                                ctx.rest_adj_score(emp) + ctx.rest_adj_score(tr_emp) > before_total_adj
+                                and ctx.max_streak_for(emp) <= 6 and not ctx.has_continuity_flip(emp)
+                                and ctx.max_streak_for(tr_emp) <= 6 and not ctx.has_continuity_flip(tr_emp)
+                                and ctx.shop_day_ok(home_sc, iso_old) and ctx.shop_day_ok(home_sc, iso_adj)
+                            )
+                            if ok_c1:
+                                snapped = True
+                                break
+                            assign[(emp, iso_old)] = saved_emp_old
+                            assign[(emp, iso_adj)] = saved_emp_adj
+                            assign[(tr_emp, iso_old)] = saved_tr_old
+                            assign[(tr_emp, iso_adj)] = saved_tr_adj
+                            continue
+
+                        # Case 2: tr_emp was working at `other_sc` (!= home_sc) on `iso_adj`
+                        other_sc = saved_tr_adj["shop_code"]
+                        if other_sc == home_sc:
+                            continue
+                        other_pol = shift_polarity(saved_tr_adj["shift_text"], "")
+                        other_dt_old = ctx.day_types.get(iso_old, "Weekday")
+                        other_slots_old = _slots_for_day(shop_rules[other_sc], other_dt_old)
+                        cand_other_t = next(
+                            (_ft_time_for_slot(shop_rules[other_sc], other_dt_old, sl)
+                             for sl in other_slots_old if _slot_polarity(sl) == other_pol),
+                            saved_tr_adj["shift_text"],
+                        )
+                        ctx.put(emp, iso_old, home_sc, saved_tr_old["shift_text"])
+                        ctx.put(emp, iso_adj, home_sc, "休假")
+                        ctx.put(tr_emp, iso_old, other_sc, cand_other_t)
+                        ctx.put(tr_emp, iso_adj, home_sc, saved_emp_adj["shift_text"])
+                        ok_c2a = (
+                            ctx.max_streak_for(emp) <= 6 and not ctx.has_continuity_flip(emp)
+                            and ctx.max_streak_for(tr_emp) <= 6 and not ctx.has_continuity_flip(tr_emp)
+                            and ctx.shop_day_ok(home_sc, iso_old) and ctx.shop_day_ok(home_sc, iso_adj)
+                            and ctx.shop_day_ok(other_sc, iso_old) and ctx.shop_day_ok(other_sc, iso_adj)
+                            and ctx.day_shop_stats(other_sc, iso_old)[0] <= ctx.day_shop_stats(other_sc, iso_old)[1] + 1
+                        )
+                        if ok_c2a:
+                            snapped = True
+                            break
+                        assign[(emp, iso_old)] = saved_emp_old
+                        assign[(emp, iso_adj)] = saved_emp_adj
+                        assign[(tr_emp, iso_old)] = saved_tr_old
+                        assign[(tr_emp, iso_adj)] = saved_tr_adj
+
+                        # Case 2b: Pair with a resting teammate `m_emp` at `other_sc` on `iso_adj`
+                        for (m_emp, m_d), m_row in list(assign.items()):
+                            if m_d != iso_adj or m_emp in {emp, tr_emp} or by_emp[m_emp]["is_pt"]:
+                                continue
+                            if (m_emp, iso_adj) in hard_locked or (m_emp, iso_old) in hard_locked:
+                                continue
+                            if not is_leave_text(m_row["shift_text"]) or "休假" not in m_row["shift_text"]:
+                                continue
+                            m_old_row = assign.get((m_emp, iso_old))
+                            if not m_old_row or is_leave_text(m_old_row["shift_text"]) or m_old_row["shop_code"] != other_sc or m_old_row.get("split_shop"):
+                                continue
+                            mp = by_emp[m_emp]
+                            if not _newcomer_polarity_allowed(mp, other_pol):
+                                continue
+                            m_old_pol = shift_polarity(m_old_row["shift_text"], "")
+                            if not _newcomer_polarity_allowed(tr_p, m_old_pol) or not _travel_polarity_allowed(tr_p, other_sc, m_old_pol):
+                                continue
+                            saved_m_old = dict(m_old_row)
+                            saved_m_adj = dict(m_row)
+                            m_r_idxs = [
+                                i for i, d_iso in enumerate(ordered_isos)
+                                if (m_emp, d_iso) in assign and is_leave_text(assign[(m_emp, d_iso)]["shift_text"])
+                            ]
+                            if len(m_r_idxs) >= 3 and not ((i_adj - 1 in m_r_idxs) and (i_adj + 1 in m_r_idxs)):
+                                ctx.put(emp, iso_old, home_sc, saved_tr_old["shift_text"])
+                                ctx.put(emp, iso_adj, home_sc, "休假")
+                                ctx.put(tr_emp, iso_adj, home_sc, saved_emp_adj["shift_text"])
+                                ctx.put(m_emp, iso_adj, other_sc, saved_tr_adj["shift_text"])
+                                tr_rc_now = ctx.cur_rest_days_count(tr_emp)
+                                tr_bal = tr_p.get("balance") or {}
+                                tr_rem = float(tr_bal.get("rest_remaining") or 0.0)
+                                tr_is_ml = tr_bal.get("scheme") == "rent"
+                                saved_rv = None
+                                ret_vis = None
+                                if tr_rc_now < 2 and not tr_p.get("is_recent_newcomer") and (tr_rem - tr_rc_now) >= (2.0 if tr_is_ml else 1.0):
+                                    ctx.put(tr_emp, iso_old, tr_p["home_shop"], "休假")
+                                else:
+                                    ret_vis = next(
+                                        (
+                                            (ve, dict(vr))
+                                            for (ve, vd), vr in list(assign.items())
+                                            if vd == iso_old and ve not in {emp, tr_emp, m_emp}
+                                            and not by_emp[ve]["is_pt"] and (ve, iso_old) not in hard_locked
+                                            and not is_leave_text(vr["shift_text"]) and vr["shop_code"] == other_sc
+                                            and not vr.get("split_shop") and by_emp[ve]["home_shop"] != other_sc
+                                            and by_emp[ve]["home_shop"] in shop_rules
+                                        ),
+                                        None,
+                                    )
+                                    if ret_vis is not None:
+                                        rv_emp, saved_rv = ret_vis
+                                        rv_home = by_emp[rv_emp]["home_shop"]
+                                        rv_pol = shift_polarity(saved_rv["shift_text"], "")
+                                        rv_dt = ctx.day_types.get(iso_old, "Weekday")
+                                        rv_slots = _slots_for_day(shop_rules[rv_home], rv_dt)
+                                        rv_t = next(
+                                            (_ft_time_for_slot(shop_rules[rv_home], rv_dt, sl) for sl in rv_slots if _slot_polarity(sl) == rv_pol),
+                                            saved_rv["shift_text"],
+                                        )
+                                        ctx.put(tr_emp, iso_old, other_sc, saved_rv["shift_text"])
+                                        ctx.put(rv_emp, iso_old, rv_home, rv_t)
+                                        if ctx.max_streak_for(rv_emp) > 6 or ctx.has_continuity_flip(rv_emp):
+                                            assign[(rv_emp, iso_old)] = saved_rv
+                                            saved_rv = None
+                                            ctx.put(tr_emp, iso_old, other_sc, saved_m_old["shift_text"])
+                                    else:
+                                        ctx.put(tr_emp, iso_old, other_sc, saved_m_old["shift_text"])
+                                ok_edge = (
+                                    ctx.max_streak_for(emp) <= 6 and not ctx.has_continuity_flip(emp)
+                                    and ctx.max_streak_for(tr_emp) <= 6 and not ctx.has_continuity_flip(tr_emp)
+                                    and ctx.max_streak_for(m_emp) <= 6 and not ctx.has_continuity_flip(m_emp)
+                                    and ctx.shop_day_ok(home_sc, iso_old) and ctx.shop_day_ok(home_sc, iso_adj)
+                                    and ctx.shop_day_ok(other_sc, iso_old) and ctx.shop_day_ok(other_sc, iso_adj)
+                                    and ctx.day_shop_stats(other_sc, iso_old)[0] <= ctx.day_shop_stats(other_sc, iso_old)[1] + 1
+                                )
+                                if ok_edge:
+                                    snapped = True
+                                    break
+                                if saved_rv is not None and ret_vis is not None:
+                                    assign[(ret_vis[0], iso_old)] = saved_rv
+                                assign[(emp, iso_old)] = saved_emp_old
+                                assign[(emp, iso_adj)] = saved_emp_adj
+                                assign[(tr_emp, iso_old)] = saved_tr_old
+                                assign[(tr_emp, iso_adj)] = saved_tr_adj
+                                assign[(m_emp, iso_old)] = saved_m_old
+                                assign[(m_emp, iso_adj)] = saved_m_adj
+                            before_m_adj = ctx.rest_adj_score(emp) + ctx.rest_adj_score(m_emp)
+                            ctx.put(emp, iso_old, home_sc, saved_tr_old["shift_text"])
+                            ctx.put(emp, iso_adj, home_sc, "休假")
+                            ctx.put(tr_emp, iso_old, other_sc, saved_m_old["shift_text"])
+                            ctx.put(tr_emp, iso_adj, home_sc, saved_emp_adj["shift_text"])
+                            ctx.put(m_emp, iso_old, mp["home_shop"], "休假")
+                            ctx.put(m_emp, iso_adj, other_sc, saved_tr_adj["shift_text"])
+                            ok_c2b = (
+                                ctx.rest_adj_score(emp) + ctx.rest_adj_score(m_emp) > before_m_adj
+                                and ctx.max_streak_for(emp) <= 6 and not ctx.has_continuity_flip(emp)
+                                and ctx.max_streak_for(tr_emp) <= 6 and not ctx.has_continuity_flip(tr_emp)
+                                and ctx.max_streak_for(m_emp) <= 6 and not ctx.has_continuity_flip(m_emp)
+                                and ctx.shop_day_ok(home_sc, iso_old) and ctx.shop_day_ok(home_sc, iso_adj)
+                                and ctx.shop_day_ok(other_sc, iso_old) and ctx.shop_day_ok(other_sc, iso_adj)
+                            )
+                            if ok_c2b:
+                                snapped = True
+                                break
+                            assign[(emp, iso_old)] = saved_emp_old
+                            assign[(emp, iso_adj)] = saved_emp_adj
+                            assign[(tr_emp, iso_old)] = saved_tr_old
+                            assign[(tr_emp, iso_adj)] = saved_tr_adj
+                            assign[(m_emp, iso_old)] = saved_m_old
+                            assign[(m_emp, iso_adj)] = saved_m_adj
+                        if snapped:
+                            break
+                    if snapped:
+                        break
+                if snapped:
+                    break
+            if snapped:
+                break
+        if not snapped:
+            break
+
+    # Step 6b2: Avoid-pair same-day shift swap (separate side-by-side same-shift overlap into opposite AM/PM)
+    if ctx.avoid_map:
+        for iso_c in ordered_isos:
+            for sc_c in ctx.shop_codes:
+                day_ft = [
+                    e for (oe, od), e in assign.items()
+                    if od == iso_c and e["shop_code"] == sc_c and not e.get("split_shop")
+                    and not is_leave_text(e["shift_text"]) and not by_emp[oe]["is_pt"]
+                    and (oe, iso_c) not in hard_locked
+                ]
+                if len(day_ft) < 2:
+                    continue
+                for ia in range(len(day_ft)):
+                    ea = day_ft[ia]
+                    emp_a = ea["employee_no"]
+                    if not ctx.avoid_partners_at(emp_a, sc_c, iso_c, shift_polarity(ea["shift_text"])):
+                        continue
+                    for ib in range(len(day_ft)):
+                        if ia == ib:
+                            continue
+                        eb = day_ft[ib]
+                        emp_b = eb["employee_no"]
+                        if emp_b in ctx.avoid_map.get(emp_a, set()):
+                            continue
+                        ta, tb = ea["shift_text"], eb["shift_text"]
+                        if shift_polarity(ta) == shift_polarity(tb):
+                            continue
+                        if not _newcomer_polarity_allowed(by_emp[emp_a], shift_polarity(tb)) or not _newcomer_polarity_allowed(by_emp[emp_b], shift_polarity(ta)):
+                            continue
+                        before_av = ctx.avoid_pair_penalty()
+                        ea["shift_text"], eb["shift_text"] = tb, ta
+                        if ctx.avoid_pair_penalty() < before_av and not ctx.has_continuity_flip(emp_a) and not ctx.has_continuity_flip(emp_b):
+                            break
+                        ea["shift_text"], eb["shift_text"] = ta, tb
+
+
+def polish_ot_and_comp_shifts(ctx):
+    """Steps 6c & 7: Balance OT across teammates and schedule opportunistic comp shifts on quieter days."""
+    assign = ctx.assign
+    by_emp = ctx.by_emp
+    shop_rules = ctx.shop_rules
+    ordered_isos = ctx.ordered_isos
+    hard_locked = ctx.hard_locked
+    ft_profiles = ctx.ft_profiles
+
+    def _week_ot_map():
+        m = {p["employee_no"]: float((p.get("balance") or {}).get("ot_balance") or 0.0) for p in ft_profiles}
+        for (e_id, _d), row in assign.items():
+            if e_id in m and not is_leave_text(row["shift_text"]):
+                m[e_id] = round(
+                    m[e_id]
+                    + shift_ot_delta(
+                        row["shift_text"],
+                        shop_code=row["shop_code"],
+                        split_end=row.get("split_end") or "",
+                        rules_by_shop=shop_rules,
+                    ),
+                    2,
+                )
+        return m
+
+    def _run_ot_swap_polish():
+        for _ot_round in range(3):
+            ot_swapped = False
+            ot_now = _week_ot_map()
+            for iso_c in ordered_isos:
+                for sc in ctx.shop_codes:
+                    day_ft = [
+                        e for (oe, od), e in assign.items()
+                        if od == iso_c and e["shop_code"] == sc and not e.get("split_shop")
+                        and not is_leave_text(e["shift_text"]) and not by_emp[oe]["is_pt"]
+                        and (oe, iso_c) not in hard_locked
+                    ]
+                    if len(day_ft) < 2:
+                        continue
+                    for ia in range(len(day_ft)):
+                        for ib in range(ia + 1, len(day_ft)):
+                            ea, eb = day_ft[ia], day_ft[ib]
+                            ta, tb = ea["shift_text"], eb["shift_text"]
+                            if normalize_shift_text(ta) == normalize_shift_text(tb):
+                                continue
+                            da = shift_ot_delta(ta, shop_code=sc, rules_by_shop=shop_rules)
+                            db = shift_ot_delta(tb, shop_code=sc, rules_by_shop=shop_rules)
+                            if abs(da - db) < 0.5:
+                                continue
+                            emp_a, emp_b = ea["employee_no"], eb["employee_no"]
+                            if not _newcomer_polarity_allowed(by_emp[emp_a], shift_polarity(tb)) or not _newcomer_polarity_allowed(by_emp[emp_b], shift_polarity(ta)):
+                                continue
+                            before_obj = (ot_now[emp_a] ** 2) + (ot_now[emp_b] ** 2)
+                            new_a = round(ot_now[emp_a] - da + db, 2)
+                            new_b = round(ot_now[emp_b] - db + da, 2)
+                            after_obj = (new_a ** 2) + (new_b ** 2)
+                            if after_obj >= before_obj - 0.5:
+                                continue
+                            ea["shift_text"], eb["shift_text"] = tb, ta
+                            if not ctx.has_continuity_flip(emp_a) and not ctx.has_continuity_flip(emp_b):
+                                ot_now[emp_a], ot_now[emp_b] = new_a, new_b
+                                ot_swapped = True
+                            else:
+                                ea["shift_text"], eb["shift_text"] = ta, tb
+            if not ot_swapped:
+                break
+
+    _run_ot_swap_polish()
+
+    # Step 7: Opportunistic OT compensation shifts
+    ot_running = {
+        p["employee_no"]: float((p.get("balance") or {}).get("ot_balance") or 0.0)
+        for p in ft_profiles
+    }
+    for (emp, iso), entry in assign.items():
+        if emp in ot_running and not is_leave_text(entry["shift_text"]):
+            ot_running[emp] = round(
+                ot_running[emp]
+                + shift_ot_delta(
+                    entry["shift_text"],
+                    shop_code=entry["shop_code"],
+                    split_end=entry.get("split_end") or "",
+                    rules_by_shop=shop_rules,
+                ),
+                2,
+            )
+
+    ot_comp_notes = []
+    for p in sorted(ft_profiles, key=lambda x: -ot_running.get(x["employee_no"], 0.0)):
+        emp = p["employee_no"]
+        if ot_running.get(emp, 0.0) < 1.0:
+            continue
+        work_days = []
+        for idx, iso in enumerate(ordered_isos):
+            if (emp, iso) in hard_locked:
+                continue
+            entry = assign.get((emp, iso))
+            if not entry or is_leave_text(entry["shift_text"]):
+                continue
+            dtype = ctx.day_types.get(iso, "Weekday")
+            prio = 0 if dtype in {"Sun", "PH"} else (1 if dtype == "Sat" else 2)
+            work_days.append((prio, idx, iso, entry))
+        work_days.sort()
+
+        comp_used = 0
+        max_comp = 3 if ot_running[emp] >= 3.0 else 2
+        for _prio, idx, iso, entry in work_days:
+            if ot_running[emp] < 1.0 or comp_used >= max_comp:
+                break
+            if entry.get("split_shop"):
+                continue
+            sc = entry["shop_code"]
+            rule = shop_rules.get(sc) or {}
+            comp_slots = rule.get("comp_shifts") or []
+            if not comp_slots:
+                continue
+            orig_time = normalize_shift_text(entry["shift_text"])
+            cur_pol = shift_polarity(orig_time)
+            cur_delta = shift_ot_delta(orig_time, shop_code=sc, rules_by_shop=shop_rules)
+            if cur_delta < 0 or "-" not in orig_time:
+                continue
+            orig_start, orig_end = orig_time.split("-", 1)
+            pm_normal_peers = sum(
+                1 for (oe, od), oe_row in assign.items()
+                if od == iso and oe != emp and oe_row["shop_code"] == sc and not oe_row.get("split_shop")
+                and not is_leave_text(oe_row["shift_text"])
+                and shift_polarity(oe_row["shift_text"]) in {"PM", "LONG"}
+                and shift_ot_delta(oe_row["shift_text"], shop_code=sc, rules_by_shop=shop_rules) >= -0.25
+            )
+            best_cs = None
+            for cs in comp_slots:
+                ctime = normalize_shift_text(cs.get("time") or "")
+                if "-" not in ctime:
+                    continue
+                c_start, c_end = ctime.split("-", 1)
+                cpol = shift_polarity(ctime)
+                cdelta = shift_ot_delta(ctime, shop_code=sc, rules_by_shop=shop_rules)
+                if cdelta >= 0 or cpol != cur_pol:
+                    continue
+                if cpol == "AM" and c_start != orig_start:
+                    continue
+                if cpol == "PM" and (c_end != orig_end or pm_normal_peers < 1):
+                    continue
+                if not _can_work_polarity(emp, idx, cpol, ordered_isos, assign, p.get("prev_streak_end"), max_streak=7):
+                    continue
+                new_ot = round(ot_running[emp] + (cdelta - cur_delta), 2)
+                if new_ot < -0.25:
+                    continue
+                cand_key = (abs(new_ot), -abs(cdelta))
+                if best_cs is None or cand_key < best_cs[0]:
+                    best_cs = (cand_key, ctime, cdelta)
+            if best_cs is not None:
+                _ck, ctime, cdelta = best_cs
+                old_time = entry["shift_text"]
+                entry["shift_text"] = ctime
+                saved_h = round(-(cdelta - cur_delta), 2)
+                ot_running[emp] = round(ot_running[emp] - saved_h, 2)
+                comp_used += 1
+                ot_comp_notes.append(
+                    f"{p['display_name']} {iso[5:]} 改排 {ctime}（原 {old_time}，補鐘 -{saved_h:g}h，預計結餘 {ot_running[emp]:+g}h）"
+                )
+
+    _run_ot_swap_polish()
+    return ot_comp_notes
+
+
+def build_schedule_summaries(ctx, ot_comp_notes):
+    """Step 8: Build plain-Chinese operational summaries and return the final solver result dict."""
+    assign = ctx.assign
+    by_emp = ctx.by_emp
+    shifts = sorted(assign.values(), key=lambda s: (s["work_date"], s["shop_code"], s["employee_no"]))
+
+    cross_notes = []
+    for s in shifts:
+        if is_leave_text(s["shift_text"]):
+            continue
+        p = by_emp[s["employee_no"]]
+        if s.get("split_shop"):
+            src_lbl = shop_label(s["shop_code"]) or s["shop_code"]
+            dst_lbl = shop_label(s["split_shop"]) or s["split_shop"]
+            cross_notes.append(
+                f"⚡半日轉店：{p['display_name']} {s['work_date'][5:]} {src_lbl} {s['shift_text']} → {dst_lbl} -{s.get('split_end') or ''}"
+            )
+        elif s["home_shop"] and s["shop_code"] != s["home_shop"]:
+            cross_notes.append(
+                f"{p['display_name']} {s['work_date'][5:]} 調去 {shop_label(s['shop_code']) or s['shop_code']}（{s['shift_text']}）"
+            )
+
+    rest_notes = []
+    for p in ctx.ft_profiles:
+        emp = p["employee_no"]
+        rdays = sorted(
+            s["work_date"] for s in shifts
+            if s["employee_no"] == emp and is_leave_text(s["shift_text"])
+        )
+        if len(rdays) >= 2:
+            dlist = "、".join(f"{d[5:]}（週{_WEEKDAY_ZH[date.fromisoformat(d).weekday()]}）" for d in rdays)
+            rest_notes.append(f"{p['display_name']} 安排 {len(rdays)} 日休假：{dlist}")
+        elif len(rdays) == 0:
+            rest_notes.append(f"{p['display_name']} 本週人手偏緊暫無排休（餘假自動結轉）")
+
+    pt_used_cnt = sum(1 for o in ctx.pt_offers_raw if (o["employee_no"], o["work_date"]) in assign)
+    pt_skipped_list = [
+        f"{by_emp[o['employee_no']]['display_name']} {o['work_date'][5:]} {shop_label(o['shop_code']) or o['shop_code']}（{o['shift_text']}）"
+        for o in ctx.pt_offers_raw
+        if (o["employee_no"], o["work_date"]) not in assign
+    ]
+    pt_usage_summary = ""
+    if ctx.pt_offers_raw:
+        if not pt_skipped_list:
+            pt_usage_summary = f"兼職報更已全數採用（{pt_used_cnt}/{len(ctx.pt_offers_raw)} 格），有效分擔班次並協助全職安排休假。"
+        else:
+            pt_usage_summary = (
+                f"兼職報更已彈性選用 {pt_used_cnt}/{len(ctx.pt_offers_raw)} 格（省回 {len(pt_skipped_list)} 格重疊／過剩班次："
+                + "、".join(pt_skipped_list[:5])
+                + ("…" if len(pt_skipped_list) > 5 else "")
+                + "）。"
+            )
+
+    ph_days = [d["label"] for d in (ctx.holiday_ctx or {}).get("days", []) if d["day_type"] == "PH"]
+    parts = [
+        f"已完成全 {len(ctx.shop_codes)} 間零售分店下星期排班（共 {len(shifts)} 格）"
+        + (f"，已配合{'、'.join(ph_days)}假期人手配置。" if ph_days else "。"),
+        f"優先滿足各店每日開關舖及目標人手（跨店支援 {len(cross_notes)} 次）"
+        + (f"，並安排了 {len(ot_comp_notes)} 次補鐘短更。" if ot_comp_notes else "；未補完嘅 OT 與餘假自動順延結轉。"),
+    ]
+    if pt_usage_summary:
+        parts.append(pt_usage_summary)
+    if ctx.constraints.get("notes_parsed_zh"):
+        parts.append("已套用本週特別要求：" + "；".join(ctx.constraints["notes_parsed_zh"]) + "。")
+
+    return {
+        "shifts": shifts,
+        "ot_adjustments_summary": ot_comp_notes,
+        "rest_balance_summary": rest_notes[:10],
+        "cross_shop_summary": cross_notes[:12],
+        "pt_usage_summary": pt_usage_summary,
+        "summary_zh": "".join(parts),
+    }

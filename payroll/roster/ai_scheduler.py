@@ -41,41 +41,6 @@ _LOCK = threading.Lock()
 _JOBS = {}
 _JOB_TTL_SECONDS = 1800
 
-SYSTEM_INSTRUCTION = """You are an expert Hong Kong retail bakery workforce scheduler.
-You schedule ALL retail shops simultaneously for a 7-day week (Monday to Sunday).
-
-HARD RULES (NEVER VIOLATE):
-1. ZERO DOUBLE-BOOKING: Each employee_no appears AT MOST ONCE per work_date across all shops.
-2. NEVER ALTER LOCKED CELLS: Every entry in `locked_cells` (pre-filled leaves, holiday requests, or kept shifts) MUST be output verbatim (exact same employee_no, work_date, shop_code, shift_text).
-3. SHIFT CONTINUITY WITHIN WORK STREAKS: Within consecutive working days (including continuing from `prev_streak_end` on Sunday), prefer staying on Morning (AM, start < 10:30) or Night (PM, start >= 10:30). Transitioning Morning -> Night (AM -> PM) on consecutive days IS permitted (~18h rest), but NEVER switch Night -> Morning (PM -> AM) without at least 1 rest/leave day in between! (Full-day shifts >= 11h are compatible with either side.)
-4. VALID CODES ONLY: Only use shop_codes listed in `shop_rules`, valid HH:MM-HH:MM times, or leave codes ("休假", "年假", "病假", "勞工假", "生日假", "無薪假"). Do NOT invent new employee_no values.
-5. STORE OPERATION & MANPOWER FIRST (PRIORITY 1): Every shop MUST meet its configured weekday/Sat/Sun/PH target manpower (`min_weekday`, `min_sat`, `min_sun`, `min_ph`) with at least 1 AM opener and 1 PM closer every single day. To balance manpower across all 5 retail shops, actively use:
-   - **Full-day cross-shop substitutions** (`shop_code` set to the shop needing cover, preferring staff with `cross_shop_history`),
-   - **Half-day / mid-day split transfers** (`shift_text` = first shop's time e.g. `09:45-13:00`, `split_shop` = second shop code, `split_end` = final end time e.g. `21:45`), and
-   - **Part-time (PT) staff** on their usual shops/weekdays.
-   NEVER understaff a shop to clear OT or leftover rest days — anything that cannot fit this week rolls over automatically.
-
-STRONG PREFERENCES (FOLLOW THIS EXACT ORDER ONCE STORE MANPOWER IS SATISFIED):
-1. EVERY FT STAFF GETS REST (PRIORITY 2): When total manpower is sufficient, ideally ensure EVERY FT staff member gets at least 1 rest day this week (and avoid >6 consecutive workdays). Keep each staff's `stable_rest_weekdays` stable unless locked requests or store coverage require shifting.
-2. SURPLUS CAPACITY -> OT COMPENSATION & EXTRA DAYS OFF (PRIORITY 3): Once every shop's daily manpower target is fully satisfied:
-   - First look for opportunities to schedule **OT compensation shifts** (`comp_shifts`, early-off or late-start on quieter days) for FT staff with positive `ot_balance` (> 0h). Note: shifts with `ot_delta_overrides = 0.0` (e.g. extra lunch break) do NOT add OT.
-   - Where extra/surplus FT staff exist beyond required store manpower, grant **additional days off** (double day off = 2 rest days, or triple day off = 3 rest days when a staff member has a large `rest_remaining` balance AND manpower easily covers all 5 shops). If staffing is tight, simply roll remaining OT and unused rest days forward to future weeks/months.
-3. WEEKLY AM <-> PM ROTATION: For FT staff, if `last_week_polarity` is "AM", prefer scheduling them on "PM" this week (after a rest day if needed to preserve streak continuity!), and vice versa.
-4. PART-TIME (PT) HABITS: Schedule PT staff on their usual shop, typical weekdays, and typical shifts unless user instructions state they are unavailable.
-5. MOM'S WEEKLY INSTRUCTIONS: Honor any special notes in `user_instructions` with top priority (second only to zero double-booking and locked cells).
-
-OUTPUT STRICT JSON ONLY (no markdown prose outside JSON; omit `split_shop`, `split_end`, `note` when empty to keep JSON compact):
-{
-  "shifts": [
-    {"employee_no": "R001", "work_date": "2026-12-28", "shop_code": "S1_Retail", "shift_text": "08:15-17:45"}
-  ],
-  "ot_adjustments_summary": ["短句說明今星期誰有補鐘／加班（繁體中文）"],
-  "rest_balance_summary": ["短句說明今星期休假分配重點（繁體中文）"],
-  "cross_shop_summary": ["短句說明誰被調去邊間分店支援（繁體中文）"],
-  "warnings": ["如有任何無法完全滿足的軟性條件，用簡潔繁體中文提醒"],
-  "summary_zh": "2-4 句親切清晰的白話廣東話／繁體中文總結，令負責排更嘅人一眼睇明今星期安排重點。"
-}"""
-
 
 def _expected_min_headcount(rule, day_type):
     if day_type == "PH":
@@ -147,78 +112,6 @@ def extract_pt_offers(existing_shifts, pt_emps):
             "shift_text": txt,
         })
     return offers
-
-
-def build_retail_schedule_prompt(
-    *,
-    week_dates,
-    shop_rules,
-    staff_profiles,
-    locked_cells,
-    holiday_ctx,
-    user_instructions="",
-    repair_violations=None,
-    previous_draft=None,
-):
-    """Build compact, deterministic JSON-grounded prompt for Vertex AI."""
-    compact_staff = []
-    for p in staff_profiles:
-        bal = p.get("balance") or {}
-        entry = {
-            "employee_no": p["employee_no"],
-            "name": p["display_name"],
-            "is_pt": p["is_pt"],
-            "home_shop": p["home_shop"],
-            "cross_shop_history": p["cross_shop_history"],
-            "last_week_polarity": p["last_week_polarity"],
-            "prev_streak_end": p["prev_streak_end"],
-        }
-        if p["is_pt"]:
-            entry["pt_typical_weekdays"] = p["pt_typical_weekdays"]
-            entry["pt_typical_shifts"] = p["pt_typical_shifts"]
-            entry["pt_avg_days_per_week"] = p["pt_avg_days_per_week"]
-        else:
-            entry["stable_rest_weekdays"] = p["stable_rest_weekdays"]
-            entry["rest_remaining_this_month"] = bal.get("rest_remaining")
-            if bal.get("rest_next_month_pool"):
-                entry["next_month_rest_pool"] = bal["rest_next_month_pool"]
-            entry["ot_balance_hours"] = bal.get("ot_balance", 0.0)
-        compact_staff.append(entry)
-
-    compact_rules = {}
-    for code, rule in shop_rules.items():
-        clean = dict(rule)
-        clean.pop("source", None)
-        clean["label"] = shop_label(code) or code
-        compact_rules[code] = clean
-
-    payload = {
-        "target_week": holiday_ctx["days"],
-        "shop_rules": compact_rules,
-        "active_retail_staff": compact_staff,
-        "locked_cells": list(locked_cells.values()),
-        "user_instructions": str(user_instructions or "").strip(),
-    }
-    if holiday_ctx.get("historical_holiday_benchmarks"):
-        payload["historical_holiday_benchmarks"] = holiday_ctx["historical_holiday_benchmarks"]
-
-    prompt = (
-        "Generate a complete 7-day retail roster for ALL shops in `shop_rules` covering every date in `target_week`.\n"
-        "Include every active FT employee on all 7 days (either a working shift or a rest/leave code like '休假').\n"
-        "Include PT employees on the days they are scheduled to work.\n\n"
-        "INPUT DATA (JSON):\n"
-        + json.dumps(payload, ensure_ascii=False, indent=2)
-    )
-
-    if repair_violations:
-        prompt += (
-            "\n\nIMPORTANT — YOUR PREVIOUS DRAFT VIOLATED HARD RULES. FIX EVERY SINGLE VIOLATION BELOW:\n"
-            + "\n".join(f"- {v}" for v in repair_violations)
-        )
-        if previous_draft:
-            prompt += "\n\nPREVIOUS DRAFT SHIFTS TO REPAIR:\n" + json.dumps(previous_draft, ensure_ascii=False)
-
-    return prompt
 
 
 def validate_schedule(
