@@ -2086,6 +2086,32 @@ def solve_retail_schedule(
             if (emp_q, d_iso) in assign and is_leave_text(assign[(emp_q, d_iso)]["shift_text"])
         )
 
+    def _all_shops_smooth():
+        """True ONLY when EVERY store meets its daily headcount & open/close targets across all 7 days."""
+        for sc_chk in shop_codes:
+            for iso_chk in ordered_isos:
+                w_c, m_c, a_c, p_c, rpm_c = _day_shop_stats(sc_chk, iso_chk)
+                if w_c < m_c or a_c < 1 or p_c < rpm_c:
+                    return False
+        return True
+
+    def _can_grant_third_rest():
+        """Fairness gate: only allow a 3rd automatic rest day when ALL stores have smooth manpower all week
+        AND no staying local colleague with ample remaining rest is still stuck at <= 1 rest day."""
+        if not _all_shops_smooth():
+            return False
+        for p_chk in ft_profiles:
+            if p_chk.get("is_recent_newcomer") or p_chk.get("leave_date"):
+                continue
+            b_chk = p_chk.get("balance") or {}
+            if b_chk.get("scheme") == "rent":
+                continue
+            rc_chk = _cur_rest_days_count(p_chk["employee_no"])
+            rem_chk = float(b_chk.get("rest_remaining") or 0.0)
+            if rc_chk < 2 and (rem_chk - rc_chk) >= 1.5:
+                return False
+        return True
+
     for _rebal_round in range(12):
         overstaffed = []
         for sc_q in shop_codes:
@@ -2120,8 +2146,9 @@ def solve_retail_schedule(
                 and not is_leave_text(e_w["shift_text"]) and (emp_w, iso_q) not in hard_locked
                 and not by_emp[emp_w]["is_pt"]
             ]
+            allow_third_now = _can_grant_third_rest()
             best_1a = None
-            for rest_cap_tier in (2, 3):
+            for rest_cap_tier in ((2, 3) if allow_third_now else (2,)):
                 for emp_rm in day_workers_q:
                     p_rm = by_emp[emp_rm]
                     cand_ts = []
@@ -2365,7 +2392,10 @@ def solve_retail_schedule(
                     # Departing staff capped at max 2 auto rest days/week (give 3rd day to staying colleagues!)
                     eligible_off = (rc_rm < 2 and (rem_rm - rc_rm) >= 1.0)
                 else:
-                    eligible_off = (rc_rm < 3 and (rem_rm - rc_rm) >= 1.0)
+                    # Only grant a 3rd auto rest day when ALL stores have smooth manpower & fair rest across shops
+                    # (or on severe >= +2 overstaffing like 5/3 where no cross-shop/shift move can absorb the 5th person)
+                    max_rc_here = 3 if (allow_third_now or excess >= 2) else 2
+                    eligible_off = (rc_rm < max_rc_here and (rem_rm - rc_rm) >= 1.0)
                 if not eligible_off:
                     continue
                 handoff_mate = None

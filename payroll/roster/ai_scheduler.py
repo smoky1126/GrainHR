@@ -539,7 +539,7 @@ Your job is to evaluate whether the schedule is OPTIMAL in real-world operations
 PRIORITY HIERARCHY TO JUDGE BY:
 1. Store manpower & opening/closing coverage first (every shop meets weekday/Sat/Sun/PH targets; full-day or half-day cross-shop subs are welcome).
 2. Shift continuity (Morning -> Night / AM -> PM is allowed with ~18h rest, but NEVER flip Night -> Morning / PM -> AM mid-streak without a rest day!) & fair weekly rest (ideally >=1 rest day per FT staff, grouping double rest days consecutively whenever possible).
-3. Once manpower is satisfied: smooth OT compensation (keeping exact opening/closing hours), fair double days off (max 2 auto rest days/week spread evenly across local staff — give priority to colleagues who did NOT have double rest days or annual leave last week, avoid giving recent newcomers (<1 month employed) double days off, and avoid giving one person 3 days off), and weekly AM<->PM rotation.
+3. Once manpower is satisfied: smooth OT compensation (keeping exact opening/closing hours), fair consecutive double days off (max 2 auto rest days/week spread evenly across local staff — give priority to colleagues who did NOT have double rest days or annual leave last week, avoid giving recent newcomers (<1 month employed) double days off, and ONLY grant 3 days off when ALL stores smoothly meet daily manpower targets and other local staff are not stuck at 1 rest day), and weekly AM<->PM rotation.
 
 HARD RULES FOR ANY `recommended_tweaks`:
 - NEVER modify any cell listed in `locked_cells`.
