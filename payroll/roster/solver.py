@@ -168,12 +168,13 @@ def _pick_weekly_polarities(ft_profiles, shop_rules):
     for shop, members in by_shop.items():
         rule = shop_rules.get(shop) or {}
         wd_slots = _slots_for_day(rule, "Weekday")
-        want_am = sum(1 for s in wd_slots if _slot_polarity(s) == "AM" and not s.get("prefer_pt"))
-        want_pm = sum(1 for s in wd_slots if _slot_polarity(s) == "PM" and not s.get("prefer_pt"))
+        want_am = max(1, sum(1 for s in wd_slots if _slot_polarity(s) == "AM" and not s.get("prefer_pt")))
+        # Count ALL required closing (PM/LONG) slots (including evening PT slots like TW 15:45-21:45 / TKS 08:30-21:15)
+        # so 3-FT shops (1 AM + 2 PM) assign 1 AM + 2 PM — NEVER 2 AM + 1 PM!
+        want_pm = _required_pm_for_day(rule, "Weekday")
         total_slots = max(1, want_am + want_pm)
-        # Desired AM headcount among this shop's FT roster
-        desired_am = max(1, round(len(members) * want_am / total_slots)) if len(members) >= 2 else 1
-        desired_am = min(desired_am, max(1, len(members) - 1)) if len(members) >= 2 else 1
+        desired_am = max(1, int((len(members) * want_am) // total_slots)) if len(members) >= 2 else 1
+        desired_am = min(desired_am, want_am, max(1, len(members) - 1)) if len(members) >= 2 else 1
 
         # Score each member: higher = stronger preference to be AM this week (worked PM last week!)
         scored = []
@@ -1381,15 +1382,27 @@ def solve_retail_schedule(
             if subbed_for_holiday:
                 continue
 
-            # Otherwise assign them a helpful shift at their home shop (respecting target_pol & streak continuity!)
+            # Otherwise assign them a helpful shift at their home shop (respecting target_pol, max AM cap & continuity!)
+            # NEVER stack a 2nd morning shift onto a 1-AM shop (e.g. TW / JD / TKS / HKU, or WC on Sat/Sun/PH)!
             home_slots = _slots_for_day(shop_rules.get(home, {}), dtype)
+            max_am_home = max(1, sum(1 for sl in home_slots if _slot_polarity(sl) == "AM"))
+            cur_am_home = sum(
+                1 for (_oe, _od), _oe_r in assign.items()
+                if _od == iso and _oe_r["shop_code"] == home and not is_leave_text(_oe_r["shift_text"])
+                and shift_polarity(_oe_r["shift_text"], "" if _oe_r.get("split_shop") else (_oe_r.get("split_end") or "")) == "AM"
+            )
             want_pol = target_pol.get(emp, "AM")
-            ordered_home = sorted(home_slots, key=lambda sl: 0 if _slot_polarity(sl) == want_pol else 1)
+            candidate_home_slots = [
+                sl for sl in home_slots
+                if not (_slot_polarity(sl) == "AM" and cur_am_home >= max_am_home)
+            ]
+            ordered_home = sorted(candidate_home_slots, key=lambda sl: 0 if _slot_polarity(sl) == want_pol else 1)
             picked_time = ""
             for sl in ordered_home:
                 spol = _slot_polarity(sl)
+                ft_t = _ft_time_for_slot(shop_rules.get(home, {}), dtype, sl)
                 if _can_work_polarity(emp, idx, spol, ordered_isos, assign, p.get("prev_streak_end"), max_streak=6):
-                    picked_time = sl["time"]
+                    picked_time = ft_t
                     break
             if picked_time:
                 _put(emp, iso, home, picked_time)
