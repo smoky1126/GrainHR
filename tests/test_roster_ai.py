@@ -658,19 +658,21 @@ class TestRetailAIRoster(unittest.TestCase):
         ]
         self.assertEqual(tr1_s2_am, [], f"PM-only visitor must never open AM at s2, got {tr1_s2_am}")
 
-        # Plan B: excluding R002 removes them cleanly without touching staff_df
+        # Auto Plan B: when a staff member joined < 30 days ago, run_retail_ai_schedule automatically builds res["plan_b"]!
         people, staff_df = self._sample_people_and_staff()
-        plan_b = run_retail_ai_schedule(
+        staff_df_new = staff_df.copy()
+        staff_df_new.loc[staff_df_new["employee_no"] == "R002", "join_date"] = "2026-12-10"
+        auto_res = run_retail_ai_schedule(
             week,
             people[:3],
-            staff_df=staff_df,
-            exclude_employees=["R002"],
+            staff_df=staff_df_new,
             shop_rules={self.s1: rules[self.s1], self.s2: rules[self.s2]},
             enable_ai_review=False,
         )
-        self.assertEqual(plan_b["excluded_employees"], ["R002"])
-        self.assertIn("Plan B", plan_b["summary_zh"])
-        self.assertFalse(any(s["employee_no"] == "R002" for s in plan_b["shifts"]))
+        self.assertIsNotNone(auto_res["plan_b"])
+        self.assertEqual(auto_res["plan_b"]["excluded_employees"], ["R002"])
+        self.assertIn("Plan B", auto_res["plan_b"]["summary_zh"])
+        self.assertFalse(any(s["employee_no"] == "R002" for s in auto_res["plan_b"]["shifts"]))
 
     def test_roster_ui_renders_ai_button_for_hr_and_admin(self):
         from streamlit.testing.v1 import AppTest

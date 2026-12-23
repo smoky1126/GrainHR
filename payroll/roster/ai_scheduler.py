@@ -978,6 +978,48 @@ def run_retail_ai_schedule(
         else ""
     )
 
+    # Auto-build an instant Plan B whenever any recent newcomer (< 1 month employed by join_date) is in scope!
+    # Zero extra AI API latency (~50ms deterministic solver) so Mom & Andrew get Plan A + Plan B in one click.
+    auto_plan_b = None
+    if not excluded_set:
+        newcomer_profiles = [p for p in profiles if not p["is_pt"] and p.get("is_recent_newcomer")]
+        newcomer_set = {p["employee_no"] for p in newcomer_profiles}
+        if newcomer_set and len([p for p in profiles if not p["is_pt"] and p["employee_no"] not in newcomer_set]) >= 1:
+            pb_profiles = [p for p in profiles if p["employee_no"] not in newcomer_set]
+            pb_locked = {k: v for k, v in locked_cells.items() if k[0] not in newcomer_set}
+            pb_solved = solve_retail_schedule(
+                week_dates=week_dates,
+                staff_profiles=pb_profiles,
+                locked_cells=pb_locked,
+                shop_rules=shop_rules,
+                holiday_ctx=holiday_ctx,
+                constraints=constraints,
+            )
+            pb_shifts = _enforce_locked_cells(pb_solved["shifts"], pb_locked, pb_profiles)
+            pb_val = validate_schedule(
+                pb_shifts,
+                week_dates=week_dates,
+                staff_profiles=pb_profiles,
+                locked_cells=pb_locked,
+                shop_rules=shop_rules,
+                holiday_ctx=holiday_ctx,
+            )
+            pb_names = [p["display_name"] for p in newcomer_profiles]
+            auto_plan_b = {
+                "week_start": week_dates[0].isoformat(),
+                "week_end": week_dates[-1].isoformat(),
+                "selected_shops": list(shop_rules.keys()),
+                "selected_employees": apply_selected_emps,
+                "excluded_employees": sorted(newcomer_set),
+                "excluded_names": pb_names,
+                "shifts": pb_shifts,
+                "summary_zh": f"【Plan B 備案：不計未滿一個月新人 {'、'.join(pb_names)}】" + (pb_solved.get("summary_zh") or ""),
+                "cross_shop_summary": pb_solved.get("cross_shop_summary") or [],
+                "pt_usage_summary": pb_solved.get("pt_usage_summary") or "",
+                "critical_violations": pb_val["critical"],
+                "warnings": pb_val["warnings"],
+            }
+
     return {
         "week_start": week_dates[0].isoformat(),
         "week_end": week_dates[-1].isoformat(),
@@ -986,6 +1028,7 @@ def run_retail_ai_schedule(
         "excluded_employees": sorted(excluded_set),
         "excluded_names": excluded_names,
         "shifts": final_shifts,
+        "plan_b": auto_plan_b,
         "locked_count": len(locked_cells),
         "model": model_label,
         "retried": bool(applied_tweaks),

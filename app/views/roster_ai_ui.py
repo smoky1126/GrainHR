@@ -431,6 +431,60 @@ def render_retail_ai_panel(week_dates, pool_people, pool_shop_list, staff_df, pa
                 clear_roster_ai_job(task_id)
                 st.session_state.pop(task_key, None)
                 st.rerun()
+
+            # Auto-generated Plan B card whenever < 1 month newcomers are detected by join_date
+            plan_b = res.get("plan_b")
+            if isinstance(plan_b, dict) and plan_b.get("shifts"):
+                pb_excl_set = set(plan_b.get("excluded_employees") or [])
+                pb_excl_names = plan_b.get("excluded_names") or []
+                pb_people = [
+                    p for p in pool_people
+                    if p["employee_no"] not in pb_excl_set and (not sel_shops or p["home_shop"] in set(sel_shops))
+                ]
+                pb_notes = [f"Plan B 備案：假設未滿一個月新人 {'、'.join(pb_excl_names)} 未返工"] + list(plan_b.get("cross_shop_summary") or [])[:5]
+                with st.container(border=True):
+                    st.markdown(f"**🛡️ 自動備案 Plan B（系統偵測到入職未滿一個月新人：{'、'.join(pb_excl_names)}）**")
+                    st.caption("萬一新同事下星期未能繼續返工，已同時為你預排好無新人備案（不影響員工資料）：")
+                    p1, p2, p3 = st.columns(3)
+                    p1.download_button(
+                        f"📄 下載 Plan B 一頁總表 (PDF)",
+                        data=lambda: render_all_shops_overview_pdf(
+                            pb_people,
+                            week_dates,
+                            plan_b["shifts"],
+                            pv_codes,
+                            title_override=f"零售全 {len(pv_codes)} 店 · Plan B 備案（不計 {'、'.join(pb_excl_names)}）",
+                            summary_notes=pb_notes,
+                        ),
+                        file_name=f"零售全{len(pv_codes)}店_PlanB_一頁總表_{span_tag}.pdf",
+                        mime="application/pdf",
+                        width="stretch",
+                        on_click="ignore",
+                        key=f"ai-pb-pdf-{task_id}",
+                    )
+                    p2.download_button(
+                        f"🖼️ 下載 Plan B 審閱總圖 (JPEG)",
+                        data=lambda: render_all_shops_overview_jpeg(
+                            pb_people,
+                            week_dates,
+                            plan_b["shifts"],
+                            pv_codes,
+                            title_override=f"零售全 {len(pv_codes)} 店 · Plan B 備案（不計 {'、'.join(pb_excl_names)}）",
+                            summary_notes=pb_notes,
+                        ),
+                        file_name=f"零售全{len(pv_codes)}店_PlanB_審閱總圖_{span_tag}.jpg",
+                        mime="image/jpeg",
+                        width="stretch",
+                        on_click="ignore",
+                        key=f"ai-pb-jpg-{task_id}",
+                    )
+                    if p3.button("🔄 一鍵改用 Plan B", width="stretch", key=f"ai-pb-apply-{task_id}"):
+                        pb_cnt = apply_ai_schedule(plan_b)
+                        clear_roster_ai_job(task_id)
+                        st.session_state.pop(task_key, None)
+                        st.session_state[panel_key] = False
+                        st.toast(f"✅ 已切換套用 Plan B 更表（共 {pb_cnt} 格，不計 {'、'.join(pb_excl_names)}）！")
+                        st.rerun()
             return
 
         # Input step (before running AI)
@@ -443,20 +497,6 @@ def render_retail_ai_panel(week_dates, pool_people, pool_shop_list, staff_df, pa
             selection_mode="multi",
             key=f"ai-shops-{week_start.isoformat()}",
         ) or []
-
-        by_emp_all = {p["employee_no"]: p for p in pool_people}
-        ft_in_picked = [
-            p for p in pool_people
-            if not p.get("is_pt") and p["home_shop"] in set(picked_shops)
-        ]
-        exclude_emps = st.multiselect(
-            "🔀 暫時排除個別同事（試排 Plan B／未確定是否繼續返工，不會改動員工資料）",
-            options=[p["employee_no"] for p in ft_in_picked],
-            default=[],
-            format_func=lambda e: f"{by_emp_all[e]['display_name']}（{short_shop_name(by_emp_all[e]['home_shop'])}）",
-            key=f"ai-exclude-{week_start.isoformat()}",
-            help="例如未確定新同事下星期會否繼續返工，可在此先剔除佢嚟試排 Plan B 並匯出 Plan B PDF；留空即正常排 Plan A。",
-        )
 
         st.caption("💡 主表格手動填入的兼職更與特別假期，以及下方特別要求都會自動記住，重新生成唔使重打。")
         notes_key = f"ai-notes-{week_start.isoformat()}"
@@ -569,10 +609,9 @@ def render_retail_ai_panel(week_dates, pool_people, pool_shop_list, staff_df, pa
                 keep_existing_work=(mode == "fill_blanks"),
                 keep_regular_rest=(mode != "fresh_all"),
                 selected_shops=list(picked_shops),
-                exclude_employees=list(exclude_emps),
                 auto_fill_pt=False,
                 flexible_pt=flexible_pt,
-                auto_apply=(not exclude_emps),
+                auto_apply=True,
             )
             st.session_state[task_key] = new_id
             st.rerun()
