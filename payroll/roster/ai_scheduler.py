@@ -46,7 +46,7 @@ You schedule ALL retail shops simultaneously for a 7-day week (Monday to Sunday)
 HARD RULES (NEVER VIOLATE):
 1. ZERO DOUBLE-BOOKING: Each employee_no appears AT MOST ONCE per work_date across all shops.
 2. NEVER ALTER LOCKED CELLS: Every entry in `locked_cells` (pre-filled leaves, holiday requests, or kept shifts) MUST be output verbatim (exact same employee_no, work_date, shop_code, shift_text).
-3. SHIFT CONTINUITY WITHIN WORK STREAKS: Within consecutive working days (including continuing from `prev_streak_end` on Sunday), an employee MUST stay on Morning (AM, start < 10:30) OR Night (PM, start >= 10:30). NEVER switch AM -> PM or PM -> AM without at least 1 rest/leave day in between! (Full-day shifts >= 11h are compatible with either side.)
+3. SHIFT CONTINUITY WITHIN WORK STREAKS: Within consecutive working days (including continuing from `prev_streak_end` on Sunday), prefer staying on Morning (AM, start < 10:30) or Night (PM, start >= 10:30). Transitioning Morning -> Night (AM -> PM) on consecutive days IS permitted (~18h rest), but NEVER switch Night -> Morning (PM -> AM) without at least 1 rest/leave day in between! (Full-day shifts >= 11h are compatible with either side.)
 4. VALID CODES ONLY: Only use shop_codes listed in `shop_rules`, valid HH:MM-HH:MM times, or leave codes ("休假", "年假", "病假", "勞工假", "生日假", "無薪假"). Do NOT invent new employee_no values.
 5. STORE OPERATION & MANPOWER FIRST (PRIORITY 1): Every shop MUST meet its configured weekday/Sat/Sun/PH target manpower (`min_weekday`, `min_sat`, `min_sun`, `min_ph`) with at least 1 AM opener and 1 PM closer every single day. To balance manpower across all 5 retail shops, actively use:
    - **Full-day cross-shop substitutions** (`shop_code` set to the shop needing cover, preferring staff with `cross_shop_history`),
@@ -373,11 +373,12 @@ def validate_schedule(
             pol = shift_polarity(txt, row.get("split_end") or "")
             if pol in {"AM", "PM"}:
                 wk_pols[pol] += 1
-                if streak_days > 0 and cur_pol in {"AM", "PM"} and pol != cur_pol:
+                # AM -> PM is allowed (~18h rest); ONLY PM -> AM without a rest day is forbidden (too tiring)!
+                if streak_days > 0 and cur_pol == "PM" and pol == "AM":
                     # Only flag if not caused by a locked shift override
                     if (emp, iso) not in (locked_cells or {}):
                         critical.append(
-                            f"違反早／夜連更規則：{person['display_name']}（{emp}）連續返工未經休假，在 {iso} 由 {cur_pol} 轉為 {pol}（{txt}）。"
+                            f"違反夜轉早連更規則：{person['display_name']}（{emp}）連續返工未經休假，在 {iso} 由夜更（PM）轉為早更（AM，{txt}），休息時間不足。"
                         )
                 cur_pol = pol
 
@@ -535,7 +536,7 @@ Your job is to evaluate whether the schedule is OPTIMAL in real-world operations
 
 PRIORITY HIERARCHY TO JUDGE BY:
 1. Store manpower & opening/closing coverage first (every shop meets weekday/Sat/Sun/PH targets; full-day or half-day cross-shop subs are welcome).
-2. Shift continuity (NEVER flip AM<->PM mid-streak without a rest day) & fair weekly rest (ideally >=1 rest day per FT staff).
+2. Shift continuity (Morning -> Night / AM -> PM is allowed with ~18h rest, but NEVER flip Night -> Morning / PM -> AM mid-streak without a rest day!) & fair weekly rest (ideally >=1 rest day per FT staff, grouping double rest days consecutively whenever possible).
 3. Once manpower is satisfied: smooth OT compensation (keeping exact opening/closing hours), fair double days off (max 2 auto rest days/week spread evenly across local staff — give priority to colleagues who did NOT have double rest days or annual leave last week, avoid giving recent newcomers (<1 month employed) double days off, and avoid giving one person 3 days off), and weekly AM<->PM rotation.
 
 HARD RULES FOR ANY `recommended_tweaks`:

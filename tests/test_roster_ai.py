@@ -282,9 +282,9 @@ class TestRetailAIRoster(unittest.TestCase):
         )
 
         bad_draft = [
-            # Cross-week Sun PM -> Mon AM flip (critical!)
+            # Cross-week Sun PM -> Mon AM flip (critical! PM -> AM without rest is forbidden)
             {"employee_no": "R001", "work_date": "2026-12-28", "shop_code": self.s1, "shift_text": "07:45-17:15"},
-            # Mid-streak AM -> PM flip on Tue (critical!)
+            # Mid-streak AM -> PM on Tue IS allowed (18h turnaround), while double-booking R001 is critical!
             {"employee_no": "R001", "work_date": "2026-12-29", "shop_code": self.s1, "shift_text": "11:45-21:15"},
             # Double booking R001 on 2026-12-29 (critical!)
             {"employee_no": "R001", "work_date": "2026-12-29", "shop_code": self.s1, "shift_text": "08:00-17:30"},
@@ -295,8 +295,18 @@ class TestRetailAIRoster(unittest.TestCase):
         joined = "\n".join(val["critical"])
         self.assertIn("重複排班", joined)
         self.assertIn("改動了已鎖定班格", joined)
-        self.assertIn("早／夜連更", joined)
+        self.assertIn("夜轉早連更", joined)
         self.assertIn("空店警告", joined)
+
+        # Explicitly verify AM -> PM without rest is ALLOWED (zero continuity violation!)
+        am_to_pm = [
+            {"employee_no": "R002", "work_date": "2026-12-28", "shop_code": self.s1, "shift_text": "07:45-17:15"},
+            {"employee_no": "R002", "work_date": "2026-12-29", "shop_code": self.s1, "shift_text": "年假"},
+            {"employee_no": "R002", "work_date": "2026-12-30", "shop_code": self.s1, "shift_text": "07:45-17:15"},
+            {"employee_no": "R002", "work_date": "2026-12-31", "shop_code": self.s1, "shift_text": "12:00-21:45"},
+        ]
+        val_ok = validate_schedule(am_to_pm, week_dates=week, staff_profiles=profiles, locked_cells=locked, shop_rules=rules)
+        self.assertFalse(any("連更" in c for c in val_ok["critical"]), f"AM->PM must be allowed, got {val_ok['critical']}")
 
     def test_end_to_end_hybrid_solver_and_cantonese_note_parser(self):
         self._seed_balances_and_pay_table()
