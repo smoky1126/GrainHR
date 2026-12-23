@@ -742,11 +742,13 @@ def solve_retail_schedule(
                 rem = float((p.get("balance") or {}).get("rest_remaining") or 0.0)
                 score += rem * 0.15
                 # Last-week rest fairness: colleagues who already had double rest or annual leave last week
-                # are slightly preferred to WORK first so teammates who had fewer offs get priority for extra rest!
+                # (or recent newcomers < 1 month employed) are preferred to WORK first so eligible teammates get extra rest!
                 pw_tier = int(p.get("prev_week_fairness_tier") or 0)
                 pw_offs = int(p.get("prev_week_off_days") or 0)
                 if not allow_recall_rest and not allow_cross:
                     score -= pw_tier * 0.75 + min(pw_offs, 4) * 0.2
+                    if p.get("is_recent_newcomer"):
+                        score -= 4.0
                 # OT-aware shift distribution:
                 # - Long/OT-generating shifts (e.g. WC 09:15-20:45 +2h, TKS 08:30-21:15 +3.25h) go to LOWEST OT staff first!
                 # - Short/comp shifts (e.g. TKS 13:00-21:15 -1.25h, JD 09:45-17:00 -2.25h) go to HIGHEST positive OT staff first!
@@ -764,9 +766,11 @@ def solve_retail_schedule(
                 # Stronger boost for colleagues who did NOT get double rest / annual leave last week!
                 prev_day_iso = ordered_isos[idx - 1] if idx > 0 else ""
                 is_ml = (p.get("balance") or {}).get("scheme") == "rent"
+                is_newcomer = bool(p.get("is_recent_newcomer"))
                 if (
                     not allow_recall_rest
                     and not is_ml
+                    and not is_newcomer
                     and prev_day_iso
                     and prev_day_iso in planned_rest[emp]
                     and len(planned_rest[emp]) == 1
@@ -1250,10 +1254,14 @@ def solve_retail_schedule(
             is_mainland = bal.get("scheme") == "rent"
             already_rest = len(planned_rest[emp])
             rem_after = rem - already_rest
+            is_newcomer = bool(p.get("is_recent_newcomer"))
             my_fair_key = (int(p.get("prev_week_fairness_tier") or 0), int(p.get("prev_week_off_days") or 0))
-            # Cap automatic rest at 2 days/week for local staff (NEVER push rest balance negative on auto 2nd rest!);
+            # Cap automatic rest at 1 day/week for recent newcomers (< 1 month employed) and at 2 days/week
+            # for local staff (NEVER push rest balance negative on auto 2nd rest!);
             # Mainland staff (4 base rest days/mo) stay at 1 day/week unless rem_after >= 2.0.
-            if is_mainland:
+            if is_newcomer:
+                allow_extra_off = (already_rest == 0)
+            elif is_mainland:
                 allow_extra_off = (already_rest == 0) or (already_rest == 1 and rem_after >= 2.0)
             else:
                 allow_extra_off = (already_rest == 0) or (already_rest == 1 and rem_after >= 1.0)
@@ -1283,9 +1291,12 @@ def solve_retail_schedule(
                     t_rem = float(t_bal.get("rest_remaining") or 0.0)
                     t_rest_cnt = len(planned_rest[t_emp])
                     t_rem_after = t_rem - t_rest_cnt
+                    t_is_newcomer = bool(tp.get("is_recent_newcomer"))
                     if t_is_ml and not is_mainland:
                         continue
-                    can_take = (t_rest_cnt == 0) or (t_rest_cnt == 1 and (t_rem_after >= (2.0 if t_is_ml else 1.0)))
+                    can_take = (t_rest_cnt == 0) or (
+                        t_rest_cnt == 1 and not t_is_newcomer and (t_rem_after >= (2.0 if t_is_ml else 1.0))
+                    )
                     if not can_take:
                         continue
                     t_fair_key = (int(tp.get("prev_week_fairness_tier") or 0), int(tp.get("prev_week_off_days") or 0))
@@ -1330,10 +1341,11 @@ def solve_retail_schedule(
                 t_is_mainland = t_bal.get("scheme") == "rent"
                 t_rest_cnt = len(planned_rest[t_emp])
                 t_rem_after = t_rem - t_rest_cnt
+                t_is_newcomer = bool(tp.get("is_recent_newcomer"))
                 can_rest_target = (
                     (t_rest_cnt == 0)
-                    or (t_rest_cnt == 1 and not t_is_mainland and t_rem_after >= 1.0)
-                    or (t_rest_cnt == 1 and t_is_mainland and t_rem_after >= 2.0 and t_rem > rem)
+                    or (t_rest_cnt == 1 and not t_is_newcomer and not t_is_mainland and t_rem_after >= 1.0)
+                    or (t_rest_cnt == 1 and not t_is_newcomer and t_is_mainland and t_rem_after >= 2.0 and t_rem > rem)
                 )
                 if not can_rest_target:
                     continue

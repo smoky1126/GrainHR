@@ -617,6 +617,18 @@ def build_staff_profiles(people, week_dates, *, staff_df=None, rules_by_shop=Non
         rules_by_shop=rules_by_shop,
     )
 
+    if staff_df is None:
+        staff_df = load_staff()
+    staff_join_by_emp = {}
+    if staff_df is not None and not getattr(staff_df, "empty", True):
+        for _, rec in staff_df.iterrows():
+            eno = _text(rec.get("employee_no"))
+            if not eno:
+                continue
+            jd = _as_date(rec.get("join_date"))
+            if jd is not None:
+                staff_join_by_emp[eno] = jd
+
     by_emp = defaultdict(dict)
     for (emp, iso), row in historical_shifts.items():
         if iso <= prev_day.isoformat():
@@ -773,12 +785,16 @@ def build_staff_profiles(people, week_dates, *, staff_df=None, rules_by_shop=Non
             cursor -= timedelta(days=1)
 
         bal = balances.get(emp, {})
+        join_dt = staff_join_by_emp.get(emp)
+        is_recent_newcomer = bool(join_dt is not None and (week_start - join_dt).days < 30)
         profiles.append(
             {
                 "employee_no": emp,
                 "display_name": person["display_name"],
                 "roster_name": person["roster_name"],
                 "is_pt": bool(person.get("is_pt")),
+                "join_date": join_dt.isoformat() if join_dt else "",
+                "is_recent_newcomer": is_recent_newcomer,
                 "leave_date": str(person.get("leave_date") or "").strip(),
                 "home_shop": home,
                 "cross_shop_history": cross_shops,

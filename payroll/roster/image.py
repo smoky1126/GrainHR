@@ -44,12 +44,22 @@ def _short_shop(code):
     return lbl
 
 
-def _load_font(size):
-    candidates = [
-        BUNDLED_CJK_FONT,
-        Path(r"C:\Windows\Fonts\msjh.ttc"),
-        Path("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc"),
-    ]
+def _load_font(size, *, bold=False):
+    if bold:
+        candidates = [
+            Path(r"C:\Windows\Fonts\msjhbd.ttc"),
+            Path("/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc"),
+            Path("/usr/share/fonts/truetype/noto/NotoSansCJK-Bold.ttc"),
+            BUNDLED_CJK_FONT,
+            Path(r"C:\Windows\Fonts\msjh.ttc"),
+            Path("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc"),
+        ]
+    else:
+        candidates = [
+            BUNDLED_CJK_FONT,
+            Path(r"C:\Windows\Fonts\msjh.ttc"),
+            Path("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc"),
+        ]
     for path in candidates:
         try:
             if path and Path(path).is_file():
@@ -59,25 +69,56 @@ def _load_font(size):
     return ImageFont.load_default()
 
 
+def _short_display_name(person, all_people=None):
+    """Short, easy-to-read roster nickname (e.g. 'Sherry', 'Eudora', 'Annie', '劉海洋') instead of full legal name."""
+    import re
+
+    def _raw_nick(p):
+        hint = str(p.get("roster_hint") or "").strip()
+        zh = str(p.get("name_zh") or "").strip()
+        if hint:
+            # Handle slash forms like "婷/Yuki" or "熙/Jeremy"
+            if "/" in hint:
+                parts = [x.strip() for x in hint.split("/") if x.strip()]
+                eng = next((x for x in parts if x.isascii() and len(x) >= 2), "")
+                return eng or parts[-1]
+            # Handle mixed Chinese + English like "彭燕 Annie" or "甄丹丹 Olivia"
+            m_en = re.search(r"([A-Za-z][A-Za-z\-]{1,14})$", hint)
+            if m_en and any(ord(ch) > 127 for ch in hint):
+                return m_en.group(1)
+            return hint
+        return zh or str(p.get("name_en") or p.get("roster_name") or p.get("employee_no") or "").strip()
+
+    nick = _raw_nick(person)
+    if all_people:
+        # If two staff in the same poster share the same short nickname (e.g. two Kellys), keep surname + nickname
+        dups = sum(1 for other in all_people if other.get("employee_no") != person.get("employee_no") and _raw_nick(other).lower() == nick.lower())
+        if dups > 0:
+            zh = str(person.get("name_zh") or "").strip()
+            if zh and zh != nick:
+                return f"{zh[0]}·{nick}"
+    return nick
+
+
 def _text_size(draw, text, font, stroke_width=0):
-    box = draw.textbbox((0, 0), str(text), font=font, stroke_width=stroke_width)
+    box = draw.textbbox((0, 0), str(text), font=font)
     return box[2] - box[0], box[3] - box[1]
 
 
 def _draw_centered(draw, box, text, font, fill, *, stroke_width=0):
     x0, y0, x1, y1 = box
-    w, h = _text_size(draw, text, font, stroke_width=stroke_width)
+    w, h = _text_size(draw, text, font)
     x = x0 + (x1 - x0 - w) / 2
     y = y0 + (y1 - y0 - h) / 2 - 2
-    draw.text((x, y), str(text), font=font, fill=fill, stroke_width=stroke_width, stroke_fill=fill)
+    draw.text((x, y), str(text), font=font, fill=fill)
 
 
 def _draw_pill(draw, x, y, text, font, bg, border, fg, *, pad_x=12, pad_y=5, stroke_width=0):
-    w, h = _text_size(draw, text, font, stroke_width=stroke_width)
+    w, h = _text_size(draw, text, font)
     x1 = x + w + pad_x * 2
     y1 = y + h + pad_y * 2
     draw.rounded_rectangle([x, y, x1, y1], radius=10, fill=bg, outline=border, width=2)
-    draw.text((x + pad_x, y + pad_y - 2), str(text), font=font, fill=fg, stroke_width=stroke_width, stroke_fill=fg)
+    draw.text((x + pad_x, y + pad_y - 2), str(text), font=font, fill=fg)
     return x1
 
 
@@ -169,21 +210,21 @@ def _render_roster_week_image(
     img = Image.new("RGB", (width, height), _BG)
     draw = ImageDraw.Draw(img)
 
-    f_title = _load_font(36)
+    f_title = _load_font(34, bold=True)
     f_sub = _load_font(22)
     f_small = _load_font(17)
-    f_th = _load_font(21)
+    f_th = _load_font(21, bold=True)
     f_th_date = _load_font(18)
     f_name = _load_font(24)
     f_tag = _load_font(15)
     f_cell = _load_font(21)
     f_cell_sub = _load_font(15)
-    f_foot = _load_font(21)
+    f_foot = _load_font(21, bold=True)
 
     # 1. Header Banner
     hx0, hy0, hx1, hy1 = pad, pad, width - pad, pad + header_h
     draw.rounded_rectangle([hx0, hy0, hx1, hy1], radius=18, fill=_HEADER_BG, outline=_BORDER_STRONG, width=2)
-    draw.text((hx0 + 28, hy0 + 20), title, font=f_title, fill=_INK, stroke_width=1, stroke_fill=_INK)
+    draw.text((hx0 + 28, hy0 + 20), title, font=f_title, fill=_INK)
     draw.text((hx0 + 28, hy0 + 74), date_span, font=f_sub, fill="#554B40")
     sw, _sh = _text_size(draw, stamp, f_small)
     draw.text((hx1 - sw - 26, hy0 + 78), stamp, font=f_small, fill=_MUTED)
@@ -245,15 +286,15 @@ def _render_roster_week_image(
             elif not focus_shop and home:
                 tags.append(_short_shop(home))
 
-            name_text = person.get("display_name") or person.get("roster_name") or emp
+            name_text = _short_display_name(person, display_people)
             if len(name_text) > 13:
                 name_text = name_text[:12] + "…"
             if tags:
-                draw.text((tx0 + 18, ry0 + 16), name_text, font=f_name, fill=_INK, stroke_width=1, stroke_fill=_INK)
+                draw.text((tx0 + 18, ry0 + 16), name_text, font=f_name, fill=_INK)
                 tag_str = " · ".join(tags)
                 _draw_pill(draw, tx0 + 18, ry0 + 50, tag_str, f_tag, "#EFEAE1", "#DCD4C7", "#5B5248", pad_x=8, pad_y=2)
             else:
-                draw.text((tx0 + 18, ry0 + 28), name_text, font=f_name, fill=_INK, stroke_width=1, stroke_fill=_INK)
+                draw.text((tx0 + 18, ry0 + 28), name_text, font=f_name, fill=_INK)
 
             # 7 Day Cells
             for i, d in enumerate(valid_dates[:7]):
@@ -399,13 +440,13 @@ def _render_all_shops_overview_image(
     img = Image.new("RGB", (width, height), _BG)
     draw = ImageDraw.Draw(img)
 
-    f_title = _load_font(34)
+    f_title = _load_font(34, bold=True)
     f_sub = _load_font(21)
     f_small = _load_font(17)
-    f_th = _load_font(20)
+    f_th = _load_font(20, bold=True)
     f_th_date = _load_font(17)
-    f_shop = _load_font(22)
-    f_name = _load_font(22)
+    f_shop = _load_font(22, bold=True)
+    f_name = _load_font(23)
     f_tag = _load_font(14)
     f_cell = _load_font(20)
     f_cell_sub = _load_font(14)
@@ -413,7 +454,7 @@ def _render_all_shops_overview_image(
     # 1. Header Banner
     hx0, hy0, hx1, hy1 = pad, pad, width - pad, pad + header_h
     draw.rounded_rectangle([hx0, hy0, hx1, hy1], radius=18, fill=_HEADER_BG, outline=_BORDER_STRONG, width=2)
-    draw.text((hx0 + 26, hy0 + 18), title, font=f_title, fill=_INK, stroke_width=1, stroke_fill=_INK)
+    draw.text((hx0 + 26, hy0 + 18), title, font=f_title, fill=_INK)
     draw.text((hx0 + 26, hy0 + 70), date_span, font=f_sub, fill="#554B40")
     sw, _sh = _text_size(draw, stamp, f_small)
     draw.text((hx1 - sw - 26, hy0 + 74), stamp, font=f_small, fill=_MUTED)
@@ -462,15 +503,15 @@ def _render_all_shops_overview_image(
 
         # Shop Header Bar
         draw.rectangle([tx0 + 2, sy0 + 2, tx1 - 2, sy0 + shop_hdr_h], fill="#EFE4D2")
-        s_title = f"🏪 {shop_label(sc) or sc}"
-        draw.text((tx0 + 18, sy0 + 12), s_title, font=f_shop, fill=_INK, stroke_width=1, stroke_fill=_INK)
+        s_title = f"{shop_label(sc) or sc}"
+        draw.text((tx0 + 18, sy0 + 12), s_title, font=f_shop, fill=_INK)
         for i in range(7):
             cx0 = tx0 + name_col_w + i * day_col_w
             cx1 = cx0 + day_col_w
             draw.line([cx0, sy0, cx0, sy1], fill=_BORDER, width=1)
             cnt = shop_counts[i]
             col = "#18593B" if cnt >= 2 else ("#9A5610" if cnt == 1 else "#A82C2C")
-            _draw_centered(draw, (cx0, sy0, cx1, sy0 + shop_hdr_h), f"{cnt} 人", f_th, col, stroke_width=1)
+            _draw_centered(draw, (cx0, sy0, cx1, sy0 + shop_hdr_h), f"{cnt} 人", f_th, col)
         draw.line([tx0, sy0 + shop_hdr_h, tx1, sy0 + shop_hdr_h], fill=_BORDER_STRONG, width=2)
 
         # Staff Rows
@@ -490,14 +531,14 @@ def _render_all_shops_overview_image(
                     tags.append("兼職")
                 if home and home != sc:
                     tags.append(f"支援·原{_short_shop(home)}")
-                name_text = person.get("display_name") or person.get("roster_name") or emp
+                name_text = _short_display_name(person, people)
                 if len(name_text) > 13:
                     name_text = name_text[:12] + "…"
                 if tags:
-                    draw.text((tx0 + 16, ry0 + 12), name_text, font=f_name, fill=_INK, stroke_width=1, stroke_fill=_INK)
+                    draw.text((tx0 + 16, ry0 + 12), name_text, font=f_name, fill=_INK)
                     _draw_pill(draw, tx0 + 16, ry0 + 44, " · ".join(tags), f_tag, "#EFEAE1", "#DCD4C7", "#5B5248", pad_x=7, pad_y=2)
                 else:
-                    draw.text((tx0 + 16, ry0 + 24), name_text, font=f_name, fill=_INK, stroke_width=1, stroke_fill=_INK)
+                    draw.text((tx0 + 16, ry0 + 24), name_text, font=f_name, fill=_INK)
 
                 for i, d in enumerate(valid_dates[:7]):
                     cx0 = tx0 + name_col_w + i * day_col_w
@@ -524,12 +565,12 @@ def _render_all_shops_overview_image(
     if notes_clean:
         ny0, ny1 = ty, ty + notes_h - 10
         draw.rounded_rectangle([tx0, ny0, tx1, ny1], radius=12, fill="#FBF5EA", outline=_BORDER_STRONG, width=2)
-        draw.text((tx0 + 20, ny0 + 14), "🔄 本週跨店支援及重點備註（管理層審閱）", font=f_th, fill="#6A3E10", stroke_width=1, stroke_fill="#6A3E10")
+        draw.text((tx0 + 20, ny0 + 14), "本週跨店支援及重點備註（管理層審閱）", font=f_th, fill="#6A3E10")
         for idx_n, line in enumerate(notes_clean):
             draw.text((tx0 + 24, ny0 + 48 + idx_n * 28), f"• {line}", font=f_small, fill=_INK)
         ty = ny1 + 14
 
-    draw.text((pad + 4, ty + 4), "※ 管理層總覽版：此圖包含所有所選分店及跨店支援，方便主管一次過核對；發給員工時建議按各分店獨立圖片發送。", font=f_small, fill=_MUTED)
+    draw.text((pad + 4, ty + 4), "※ 管理層總覽版：此表包含全部所選分店及跨店支援，方便主管一頁核對；發給員工時建議按各分店獨立圖片發送。", font=f_small, fill=_MUTED)
     return img
 
 
@@ -568,35 +609,16 @@ def render_all_shops_overview_pdf(
     summary_notes=None,
     updated_text="",
 ):
-    """Render a multi-page printable PDF: Page 1 = All-Stores Overview, Pages 2+ = Each Store's clean sheet."""
-    pages = [
-        _render_all_shops_overview_image(
-            people,
-            week_dates,
-            shifts,
-            shop_codes,
-            title_override=title_override,
-            summary_notes=summary_notes,
-            updated_text=updated_text,
-        ).convert("RGB")
-    ]
-    for sc in shop_codes:
-        sp = _shop_roster_people(people, shifts, sc)
-        pages.append(
-            _render_roster_week_image(
-                sp,
-                week_dates,
-                shifts,
-                focus_shop=sc,
-                updated_text=updated_text,
-            ).convert("RGB")
-        )
+    """Render ONE single crisp A4-proportioned PDF page containing ALL selected stores for instant review & printing."""
+    overview = _render_all_shops_overview_image(
+        people,
+        week_dates,
+        shifts,
+        shop_codes,
+        title_override=title_override,
+        summary_notes=summary_notes,
+        updated_text=updated_text,
+    ).convert("RGB")
     buf = BytesIO()
-    pages[0].save(
-        buf,
-        format="PDF",
-        resolution=150.0,
-        save_all=True,
-        append_images=pages[1:],
-    )
+    overview.save(buf, format="PDF", resolution=150.0)
     return buf.getvalue()

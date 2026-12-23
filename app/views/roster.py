@@ -514,9 +514,9 @@ def page_roster():
             if len(shop_codes) > 1:
                 x1, x2 = st.columns(2)
                 x1.download_button(
-                    f"📄 下載全 {len(shop_codes)} 店總覽＋分店詳表 (PDF · 審閱／列印)",
+                    f"📄 下載全 {len(shop_codes)} 店一頁總表 (PDF · 單頁審閱／列印)",
                     data=_make_pdf,
-                    file_name=f"{pool}_全{len(shop_codes)}店_更表_{span_str}.pdf",
+                    file_name=f"{pool}_全{len(shop_codes)}店_一頁總表_{span_str}.pdf",
                     mime="application/pdf",
                     width="stretch",
                     on_click="ignore",

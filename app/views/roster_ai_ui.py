@@ -381,7 +381,7 @@ def render_retail_ai_panel(week_dates, pool_people, pool_shop_list, staff_df, pa
                 key=f"ai-dl-jpg-{task_id}",
             )
             e2.download_button(
-                f"📄 下載全 {len(pv_codes)} 店＋分店詳表 (PDF · 適合 iPad／列印)",
+                f"📄 下載全 {len(pv_codes)} 店一頁總表 (PDF · 單頁審閱／列印)",
                 data=lambda: render_all_shops_overview_pdf(
                     pool_people,
                     week_dates,
@@ -390,7 +390,7 @@ def render_retail_ai_panel(week_dates, pool_people, pool_shop_list, staff_df, pa
                     title_override=f"零售全 {len(pv_codes)} 店 · AI 更表草稿（待審閱）",
                     summary_notes=pv_notes,
                 ),
-                file_name=f"零售全{len(pv_codes)}店_審閱更表_{span_tag}.pdf",
+                file_name=f"零售全{len(pv_codes)}店_一頁總表_{span_tag}.pdf",
                 mime="application/pdf",
                 width="stretch",
                 on_click="ignore",
