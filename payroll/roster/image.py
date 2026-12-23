@@ -6,34 +6,63 @@ from pathlib import Path
 
 from PIL import Image, ImageDraw, ImageFont
 
+from payroll.core.holidays import GENERAL, STATUTORY
 from payroll.core.settings import shop_label
 from payroll.documents.slip_model import FONT as BUNDLED_CJK_FONT
 from payroll.roster.store import is_leave_text
 
 _WEEKDAYS_ZH = ("星期一", "星期二", "星期三", "星期四", "星期五", "星期六", "星期日")
+_INTERNAL_NOTES = {"ai", "pt-offer"}
+_FIXED_HOLIDAY_SHORT = {
+    (1, 1): "元旦",
+    (5, 1): "勞動節",
+    (7, 1): "回歸",
+    (10, 1): "國慶",
+    (12, 25): "聖誕",
+    (12, 26): "節禮日",
+}
 
-# Warm, high-contrast bakery palette designed for mobile WhatsApp readability
+# Warm, high-contrast bakery palette designed for mobile WhatsApp & PDF readability
 _BG = "#FAF7F2"
 _WHITE = "#FFFFFF"
 _HEADER_BG = "#F3E9DA"
 _TH_BG = "#F6F1E8"
 _TH_WKND_BG = "#FCEAD7"
+_TH_HOLIDAY_BG = "#FDECEC"
 _FOOT_BG = "#F6F1E8"
 _BORDER = "#DED6C8"
 _BORDER_STRONG = "#C9BEA9"
 _INK = "#2B2520"
 _MUTED = "#6F665D"
+_HOLIDAY_RED = "#C62828"
 
 # Cell semantic fills: (bg, border, text_color)
 _STYLE_WORK = ("#EDF7F1", "#BFE0CC", "#184E35")
 _STYLE_LOAN_OUT = ("#FFF3E3", "#E9B97A", "#8F4A0E")
 _STYLE_LOAN_IN = ("#EBF3FD", "#ADC9EC", "#1A4A8A")
 _STYLE_SPLIT = ("#FFF4E6", "#E5B472", "#8A460B")
-_STYLE_REST = ("#F3F0EB", "#DFD9CE", "#6E655C")
-_STYLE_AL = ("#E6F5F4", "#B2DCD9", "#145F59")
-_STYLE_SICK = ("#FEF6DE", "#EBD087", "#8A5E0F")
+_STYLE_REST = ("#FFF4F4", "#F2C6C6", "#C62828")
+_STYLE_AL = ("#FDE8E8", "#E9A5A5", "#B71C1C")
+_STYLE_SICK = ("#FEF6DE", "#EBD087", "#9A4B00")
 _STYLE_UNPAID = ("#FDEEEE", "#EAB5B5", "#A82C2C")
 _STYLE_EMPTY = ("#FFFFFF", "#ECE6DC", "#BDB5AA")
+
+
+def _visible_note(row):
+    """Hide internal scheduler tags (e.g. 'ai', 'pt-offer') from exported posters/PDFs."""
+    note = str((row or {}).get("note") or "").strip()
+    if not note or note.lower() in _INTERNAL_NOTES:
+        return ""
+    return note
+
+
+def _public_holiday_label(d):
+    """Short Chinese label if `d` is an HK statutory/general public holiday, else ''."""
+    if d is None:
+        return ""
+    if d in STATUTORY.get(d.year, ()) or d in GENERAL.get(d.year, ()):
+        return _FIXED_HOLIDAY_SHORT.get((d.month, d.day), "紅日")
+    return ""
 
 
 def _short_shop(code):
@@ -151,7 +180,7 @@ def _classify_cell(row, focus_shop, home_shop):
                 return _STYLE_SPLIT, pretty_time, sub, True
             if is_visitor:
                 return _STYLE_LOAN_IN, pretty_time, f"支援（原{_short_shop(home_shop)}）", True
-            return _STYLE_WORK, pretty_time, row.get("note") or "", True
+            return _STYLE_WORK, pretty_time, _visible_note(row), True
         if split_shop == focus_shop:
             parts = txt.split("-")
             start_2 = parts[1].strip() if len(parts) > 1 else ""
@@ -218,6 +247,7 @@ def _render_roster_week_image(
     f_name = _load_font(24)
     f_tag = _load_font(15)
     f_cell = _load_font(21)
+    f_cell_bold = _load_font(21, bold=True)
     f_cell_sub = _load_font(15)
     f_foot = _load_font(21, bold=True)
 
@@ -236,7 +266,7 @@ def _render_roster_week_image(
     lx = _draw_pill(draw, lx, ly, "他店支援", f_small, *_STYLE_LOAN_IN) + 12
     lx = _draw_pill(draw, lx, ly, "調去他店 / 半日轉店", f_small, *_STYLE_LOAN_OUT) + 12
     lx = _draw_pill(draw, lx, ly, "休假", f_small, *_STYLE_REST) + 12
-    _draw_pill(draw, lx, ly, "年假 / 病假", f_small, *_STYLE_AL)
+    _draw_pill(draw, lx, ly, "年假 / 勞工假", f_small, *_STYLE_AL)
 
     # 3. Table Frame
     tx0 = pad
@@ -248,15 +278,20 @@ def _render_roster_week_image(
 
     # Table Header Row
     draw.rectangle([tx0 + 2, ty0 + 2, tx0 + name_col_w, ty0 + th_h], fill=_TH_BG)
-    _draw_centered(draw, (tx0, ty0, tx0 + name_col_w, ty0 + th_h), "同事姓名", f_th, _INK, stroke_width=1)
+    _draw_centered(draw, (tx0, ty0, tx0 + name_col_w, ty0 + th_h), "同事姓名", f_th, _INK)
     for i, d in enumerate(valid_dates[:7]):
         cx0 = tx0 + name_col_w + i * day_col_w
         cx1 = cx0 + day_col_w
-        bg = _TH_WKND_BG if i >= 5 else _TH_BG
+        ph_lbl = _public_holiday_label(d)
+        is_red_day = bool(ph_lbl) or d.weekday() == 6
+        bg = _TH_HOLIDAY_BG if is_red_day else (_TH_WKND_BG if d.weekday() == 5 else _TH_BG)
+        wd_fg = _HOLIDAY_RED if is_red_day else ("#8A460B" if d.weekday() == 5 else _INK)
+        date_fg = _HOLIDAY_RED if is_red_day else _MUTED
+        date_txt = f"{d.month}/{d.day} {ph_lbl}" if ph_lbl else f"{d.month}/{d.day}"
         draw.rectangle([cx0, ty0 + 2, cx1 - 2, ty0 + th_h], fill=bg)
         draw.line([cx0, ty0, cx0, ty_end], fill=_BORDER, width=1)
-        _draw_centered(draw, (cx0, ty0 + 8, cx1, ty0 + 40), _WEEKDAYS_ZH[i], f_th, "#8A460B" if i >= 5 else _INK, stroke_width=1)
-        _draw_centered(draw, (cx0, ty0 + 40, cx1, ty0 + th_h - 6), f"{d.month}/{d.day}", f_th_date, _MUTED)
+        _draw_centered(draw, (cx0, ty0 + 8, cx1, ty0 + 40), _WEEKDAYS_ZH[d.weekday()], f_th, wd_fg)
+        _draw_centered(draw, (cx0, ty0 + 40, cx1, ty0 + th_h - 6), date_txt, f_th_date, date_fg)
     draw.line([tx0, ty0 + th_h, tx1, ty0 + th_h], fill=_BORDER_STRONG, width=2)
 
     # Index shifts
@@ -309,14 +344,14 @@ def _render_roster_week_image(
                 # Inset soft-rounded cell pill for ultra-clean readability
                 m = 6
                 draw.rounded_rectangle([cx0 + m, ry0 + m, cx1 - m, ry1 - m], radius=10, fill=c_bg, outline=c_bd, width=2)
+                main_font = f_cell_bold if is_leave_text(main_line) else f_cell
                 if sub_line:
                     if len(sub_line) > 13:
                         sub_line = sub_line[:12] + "…"
-                    _draw_centered(draw, (cx0 + m, ry0 + 12, cx1 - m, ry0 + 48), main_line, f_cell, c_fg, stroke_width=1)
+                    _draw_centered(draw, (cx0 + m, ry0 + 12, cx1 - m, ry0 + 48), main_line, main_font, c_fg)
                     _draw_centered(draw, (cx0 + m, ry0 + 46, cx1 - m, ry1 - 10), sub_line, f_cell_sub, c_fg)
                 else:
-                    sw_flag = 1 if main_line != "—" else 0
-                    _draw_centered(draw, (cx0 + m, ry0 + m, cx1 - m, ry1 - m), main_line, f_cell, c_fg, stroke_width=sw_flag)
+                    _draw_centered(draw, (cx0 + m, ry0 + m, cx1 - m, ry1 - m), main_line, main_font, c_fg)
 
             draw.line([tx0, ry1, tx1, ry1], fill=_BORDER, width=1)
 
@@ -449,6 +484,7 @@ def _render_all_shops_overview_image(
     f_name = _load_font(23)
     f_tag = _load_font(14)
     f_cell = _load_font(20)
+    f_cell_bold = _load_font(20, bold=True)
     f_cell_sub = _load_font(14)
 
     # 1. Header Banner
@@ -466,22 +502,27 @@ def _render_all_shops_overview_image(
     lx = _draw_pill(draw, lx, ly, "他店支援", f_small, *_STYLE_LOAN_IN) + 12
     lx = _draw_pill(draw, lx, ly, "調去他店 / 半日轉店", f_small, *_STYLE_LOAN_OUT) + 12
     lx = _draw_pill(draw, lx, ly, "休假", f_small, *_STYLE_REST) + 12
-    _draw_pill(draw, lx, ly, "年假 / 病假", f_small, *_STYLE_AL)
+    _draw_pill(draw, lx, ly, "年假 / 勞工假", f_small, *_STYLE_AL)
 
     # 3. Shared Weekday Header Bar
     tx0 = pad
     ty = hy1 + legend_h
     tx1 = tx0 + table_w
     draw.rounded_rectangle([tx0, ty, tx1, ty + th_h], radius=12, fill=_TH_BG, outline=_BORDER_STRONG, width=2)
-    _draw_centered(draw, (tx0, ty, tx0 + name_col_w, ty + th_h), "分店 / 同事", f_th, _INK, stroke_width=1)
+    _draw_centered(draw, (tx0, ty, tx0 + name_col_w, ty + th_h), "分店 / 同事", f_th, _INK)
     for i, d in enumerate(valid_dates[:7]):
         cx0 = tx0 + name_col_w + i * day_col_w
         cx1 = cx0 + day_col_w
-        bg = _TH_WKND_BG if i >= 5 else _TH_BG
+        ph_lbl = _public_holiday_label(d)
+        is_red_day = bool(ph_lbl) or d.weekday() == 6
+        bg = _TH_HOLIDAY_BG if is_red_day else (_TH_WKND_BG if d.weekday() == 5 else _TH_BG)
+        wd_fg = _HOLIDAY_RED if is_red_day else ("#8A460B" if d.weekday() == 5 else _INK)
+        date_fg = _HOLIDAY_RED if is_red_day else _MUTED
+        date_txt = f"{d.month}/{d.day} {ph_lbl}" if ph_lbl else f"{d.month}/{d.day}"
         draw.rectangle([cx0 + 1, ty + 2, cx1 - 2, ty + th_h - 2], fill=bg)
         draw.line([cx0, ty, cx0, ty + th_h], fill=_BORDER, width=1)
-        _draw_centered(draw, (cx0, ty + 6, cx1, ty + 38), _WEEKDAYS_ZH[i], f_th, "#8A460B" if i >= 5 else _INK, stroke_width=1)
-        _draw_centered(draw, (cx0, ty + 38, cx1, ty + th_h - 4), f"{d.month}/{d.day}", f_th_date, _MUTED)
+        _draw_centered(draw, (cx0, ty + 6, cx1, ty + 38), _WEEKDAYS_ZH[d.weekday()], f_th, wd_fg)
+        _draw_centered(draw, (cx0, ty + 38, cx1, ty + th_h - 4), date_txt, f_th_date, date_fg)
     draw.rounded_rectangle([tx0, ty, tx1, ty + th_h], radius=12, outline=_BORDER_STRONG, width=2)
     ty += th_h + 10
 
@@ -548,14 +589,14 @@ def _render_all_shops_overview_image(
                     c_bg, c_bd, c_fg = style
                     m = 5
                     draw.rounded_rectangle([cx0 + m, ry0 + m, cx1 - m, ry1 - m], radius=9, fill=c_bg, outline=c_bd, width=2)
+                    main_font = f_cell_bold if is_leave_text(main_line) else f_cell
                     if sub_line:
                         if len(sub_line) > 13:
                             sub_line = sub_line[:12] + "…"
-                        _draw_centered(draw, (cx0 + m, ry0 + 9, cx1 - m, ry0 + 42), main_line, f_cell, c_fg, stroke_width=1)
+                        _draw_centered(draw, (cx0 + m, ry0 + 9, cx1 - m, ry0 + 42), main_line, main_font, c_fg)
                         _draw_centered(draw, (cx0 + m, ry0 + 42, cx1 - m, ry1 - 8), sub_line, f_cell_sub, c_fg)
                     else:
-                        sw_flag = 1 if main_line != "—" else 0
-                        _draw_centered(draw, (cx0 + m, ry0 + m, cx1 - m, ry1 - m), main_line, f_cell, c_fg, stroke_width=sw_flag)
+                        _draw_centered(draw, (cx0 + m, ry0 + m, cx1 - m, ry1 - m), main_line, main_font, c_fg)
                 draw.line([tx0, ry1, tx1, ry1], fill=_BORDER, width=1)
 
         draw.rounded_rectangle([tx0, sy0, tx1, sy1], radius=12, outline=_BORDER_STRONG, width=2)

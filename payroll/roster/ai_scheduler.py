@@ -735,7 +735,7 @@ def _apply_safe_ai_tweaks(
                 "shift_text": stxt,
                 "split_shop": str(tw.get("split_shop") or "").strip() if not is_leave_text(stxt) else "",
                 "split_end": str(tw.get("split_end") or "").strip() if not is_leave_text(stxt) else "",
-                "note": reason,
+                "note": "ai",
             }
         )
         trial_val = validate_schedule(
