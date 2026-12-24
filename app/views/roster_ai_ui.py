@@ -234,6 +234,7 @@ def render_roster_ai_panel(week_dates, pool_people, pool_shop_list, staff_df, *,
     week_end = week_dates[-1]
     task_key = f"roster-ai-task-{pool_norm}-{week_start.isoformat()}" if is_prod else f"roster-ai-task-{week_start.isoformat()}"
     last_req_key = f"roster-ai-last-req-{pool_norm}-{week_start.isoformat()}"
+    cached_imgs_key = f"roster-ai-cached-imgs-{pool_norm}-{week_start.isoformat()}"
     note_storage_key = f"production:{week_start.isoformat()}" if is_prod else week_start.isoformat()
 
     # For production, strictly scope AI scheduling to the 4 shop bakeries (3F central kitchen & pastry untouched!)
@@ -396,6 +397,11 @@ def render_roster_ai_panel(week_dates, pool_people, pool_shop_list, staff_df, *,
                     )
                     if extra_fix.strip():
                         answers.append(extra_fix.strip())
+                    attached_ref_imgs = last_req.get("reference_images") or st.session_state.get(cached_imgs_key) or []
+                    if attached_ref_imgs:
+                        st.caption(
+                            f"📎 會自動帶同剛才上載嘅 {len(attached_ref_imgs)} 份原圖一齊重新核對（唔使重新上載），並由原本未套用嘅更表重新改起，唔會疊加錯嘅草稿。"
+                        )
                     if st.button(
                         "🔁 帶住以上回覆，再請 AI 精準修改",
                         type="primary" if unclear_items else "secondary",
@@ -405,16 +411,27 @@ def render_roster_ai_panel(week_dates, pool_people, pool_shop_list, staff_df, *,
                     ):
                         prev_note = str(last_req.get("user_instructions") or "").strip()
                         clarify_block = "【用戶確認及更正】\n" + "\n".join(f"- {a}" for a in answers)
-                        combined_note = (prev_note + "\n" + clarify_block).strip() if prev_note else clarify_block
-                        save_week_note(note_storage_key, combined_note)
+                        clean_combined_note = (prev_note + "\n" + clarify_block).strip() if prev_note else clarify_block
+                        if img_changes:
+                            prev_draft_block = (
+                                "【上一輪草稿 AI 識別結果（請重新核對原圖，並按下方用戶更正修正錯誤部分，切勿重犯）】\n"
+                                + "\n".join(f"- {ln}" for ln in img_changes[:20])
+                            )
+                            ai_prompt_note = "\n".join(
+                                p for p in (prev_note, prev_draft_block, clarify_block) if p
+                            )
+                        else:
+                            ai_prompt_note = clean_combined_note
+                        save_week_note(note_storage_key, clean_combined_note)
+                        st.session_state[f"ai-notes-{pool_norm}-{week_start.isoformat()}"] = clean_combined_note
                         clear_roster_ai_job(task_id)
                         new_id = submit_roster_ai_job(
                             week_dates,
                             ai_people,
                             pool=pool_norm,
                             staff_df=staff_df,
-                            user_instructions=combined_note,
-                            reference_images=last_req.get("reference_images"),
+                            user_instructions=ai_prompt_note,
+                            reference_images=attached_ref_imgs or None,
                             image_mode=last_req.get("image_mode") or "rebalance",
                             refine_existing=bool(last_req.get("refine_existing", True)),
                             feedback_history=load_week_feedback_history(note_storage_key),
@@ -426,7 +443,11 @@ def render_roster_ai_panel(week_dates, pool_people, pool_shop_list, staff_df, *,
                             flexible_pt=bool(last_req.get("flexible_pt", True)),
                             auto_apply=True,
                         )
-                        st.session_state[last_req_key] = {**last_req, "user_instructions": combined_note}
+                        st.session_state[last_req_key] = {
+                            **last_req,
+                            "user_instructions": clean_combined_note,
+                            "reference_images": attached_ref_imgs or None,
+                        }
                         st.session_state[task_key] = new_id
                         st.rerun()
 
@@ -685,17 +706,43 @@ def render_roster_ai_panel(week_dates, pool_people, pool_shop_list, staff_df, *,
                 key=f"ai-ref-imgs-{pool_norm}-{week_start.isoformat()}",
                 help="把之前版本印出來或喺電話畫咗紅筆修改嘅更表上載，AI 會自動識別手寫改動並按你揀嘅模式更新更表。",
             ) or []
-            img_mode = "rebalance"
+            cached_imgs = st.session_state.get(cached_imgs_key) or []
             if uploaded_imgs:
+                active_ref_payload = [
+                    {
+                        "bytes": uf.getvalue(),
+                        "filename": str(getattr(uf, "name", "") or "roster.jpg"),
+                        "mime_type": str(getattr(uf, "type", "") or ""),
+                    }
+                    for uf in uploaded_imgs
+                ]
+            else:
+                active_ref_payload = list(cached_imgs)
+                if active_ref_payload:
+                    ci_l, ci_r = st.columns([4, 1], vertical_alignment="center")
+                    cached_names = "、".join(str(x.get("filename") or "roster.jpg") for x in active_ref_payload[:4])
+                    ci_l.caption(
+                        f"📎 已自動保留上一輪上載嘅 {len(active_ref_payload)} 份原圖（{cached_names}）— 今輪會繼續帶同原圖核對。"
+                    )
+                    if ci_r.button(
+                        "🗑️ 唔用舊圖",
+                        key=f"ai-clear-cached-img-{pool_norm}-{week_start.isoformat()}",
+                        width="stretch",
+                    ):
+                        st.session_state.pop(cached_imgs_key, None)
+                        st.rerun()
+
+            img_mode = "rebalance"
+            if active_ref_payload:
                 thumb_imgs = []
                 pdf_names = []
-                for uf in uploaded_imgs:
-                    uname = str(getattr(uf, "name", "") or "roster.jpg")
-                    umime = str(getattr(uf, "type", "") or "").lower()
+                for item in active_ref_payload:
+                    uname = str(item.get("filename") or "roster.jpg")
+                    umime = str(item.get("mime_type") or "").lower()
                     if umime == "application/pdf" or uname.lower().endswith(".pdf"):
                         pdf_names.append(uname)
                     else:
-                        thumb_imgs.append((uf.getvalue(), uname))
+                        thumb_imgs.append((item["bytes"], uname))
                 if thumb_imgs:
                     with st.container(horizontal=True):
                         for raw_b, uname in thumb_imgs[:4]:
@@ -703,7 +750,7 @@ def render_roster_ai_panel(week_dates, pool_people, pool_shop_list, staff_df, *,
                                 raw_b,
                                 caption=uname,
                                 alt=f"Uploaded marked-up roster image {uname}",
-                                width=200,
+                                width=200 if uploaded_imgs else 150,
                             )
                     if len(thumb_imgs) > 4:
                         st.caption(f"另有 {len(thumb_imgs) - 4} 張圖片已加入今次 AI 分析。")
@@ -907,8 +954,8 @@ def render_roster_ai_panel(week_dates, pool_people, pool_shop_list, staff_df, *,
                     st.rerun()
 
         go_label = (
-            f"📸 讀取 {len(uploaded_imgs)} 份圖片並開始 AI {'微調' if mode == 'refine_existing' else '修改'}更表"
-            if uploaded_imgs
+            f"📸 讀取 {len(active_ref_payload)} 份圖片並開始 AI {'微調' if mode == 'refine_existing' else '修改'}更表"
+            if active_ref_payload
             else (
                 "🔄 按今輪意見基於現有更表微調"
                 if mode == "refine_existing"
@@ -923,14 +970,9 @@ def render_roster_ai_panel(week_dates, pool_people, pool_shop_list, staff_df, *,
             key=f"ai-go-{pool_norm}-{week_start.isoformat()}",
         ):
             save_week_note(note_storage_key, notes)
-            ref_payload = [
-                {
-                    "bytes": uf.getvalue(),
-                    "filename": str(getattr(uf, "name", "") or "roster.jpg"),
-                    "mime_type": str(getattr(uf, "type", "") or ""),
-                }
-                for uf in uploaded_imgs
-            ]
+            ref_payload = list(active_ref_payload)
+            if ref_payload:
+                st.session_state[cached_imgs_key] = ref_payload
             req_kwargs = {
                 "user_instructions": notes,
                 "reference_images": ref_payload or None,
