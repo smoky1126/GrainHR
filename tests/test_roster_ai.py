@@ -1218,20 +1218,33 @@ class TestRetailAIRoster(unittest.TestCase):
         self.assertEqual(_cell_hours_for_row(shifts[2], sc, sc), 0.0)
         self.assertEqual(_cell_hours_for_row(shifts[3], sc, sc2), 6.0)
 
-        # Render per-shop JPEG + overview JPEG + PDF and verify valid dimensions (includes total-hours column)
-        jpg_shop = render_roster_week_jpeg(people, week, shifts, focus_shop=sc)
+        # Render per-shop JPEG + overview JPEG + PDF with rolling OT balances and verify dimensions
+        from payroll.roster.image import _compute_ot_before_after, _format_ot_subline
+
+        fake_balances = {"H1": {"ot_balance": 4.5, "rest_remaining": 3.0}}
+        fake_rules = {sc: {"standard_hours": 9.5}, sc2: {"standard_hours": 9.5}}
+        ot_pair = _compute_ot_before_after("H1", shifts, {d.isoformat() for d in week}, fake_balances, fake_rules)
+        self.assertEqual(ot_pair, (4.5, 4.5))
+        lbl_same, _ = _format_ot_subline(ot_pair)
+        self.assertEqual(lbl_same, "補鐘 +4.5h")
+        lbl_chg, _ = _format_ot_subline((13.0, 10.0))
+        self.assertEqual(lbl_chg, "補鐘 +13→+10h")
+        lbl_neg, _ = _format_ot_subline((-3.5, -3.5))
+        self.assertEqual(lbl_neg, "欠鐘 -3.5h")
+
+        jpg_shop = render_roster_week_jpeg(people, week, shifts, focus_shop=sc, balances=fake_balances, rules_by_shop=fake_rules)
         with Image.open(BytesIO(jpg_shop)) as im:
-            self.assertEqual(im.size[0], 1752)
-        jpg_all = render_all_shops_overview_jpeg(people, week, shifts, [sc])
+            self.assertEqual(im.size[0], 1780)
+        jpg_all = render_all_shops_overview_jpeg(people, week, shifts, [sc], balances=fake_balances, rules_by_shop=fake_rules)
         with Image.open(BytesIO(jpg_all)) as im:
-            self.assertEqual(im.size[0], 1752)
-        pdf_all = render_all_shops_overview_pdf(people, week, shifts, [sc])
+            self.assertEqual(im.size[0], 1780)
+        pdf_all = render_all_shops_overview_pdf(people, week, shifts, [sc], balances=fake_balances, rules_by_shop=fake_rules)
         self.assertTrue(pdf_all.startswith(b"%PDF-"))
 
-        # WhatsApp text includes weekly total hours summary
-        wa_txt = format_whatsapp_shop_week(sc, week, shifts)
+        # WhatsApp text includes weekly total hours + rolling OT balance summary
+        wa_txt = format_whatsapp_shop_week(sc, week, shifts, balances=fake_balances, rules_by_shop=fake_rules)
         self.assertIn("本週總時數", wa_txt)
-        self.assertIn("甲一：9.5h", wa_txt)
+        self.assertIn("甲一：9.5h（累計補鐘 +4.5h）", wa_txt)
         self.assertIn("乙二：6h", wa_txt)
 
         # Excel workbook col P (col 16) carries weekly total hours

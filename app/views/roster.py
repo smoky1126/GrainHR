@@ -48,8 +48,10 @@ from payroll.roster.store import (
     is_leave_text,
     load_month_shifts,
     load_shifts,
+    load_shop_rules,
     pool_shops,
     shift_hours,
+    shift_ot_delta,
     summarize_month_by_employee,
 )
 
@@ -416,10 +418,16 @@ def page_roster():
     else:
         focus_shop = shop_codes[0]
 
-    # Load shifts
+    # Load shifts + live rolling OT/rest balances once (shared across exports & inline editable table)
     week_shifts = load_shifts(week_dates[0].isoformat(), week_dates[-1].isoformat(), pool=pool)
     month_shifts = load_month_shifts(primary_info["year"], primary_info["month"], pool=pool)
     month_stats = summarize_month_by_employee(month_shifts)
+    shop_rules_map = load_shop_rules(pool, shop_codes=shop_codes) if pool in {"retail", "production"} else {}
+    retail_balances = (
+        compute_retail_balances(pool_people, week_dates, pool=pool, staff_df=staff_df, rules_by_shop=shop_rules_map)
+        if pool in {"retail", "production"}
+        else {}
+    )
 
     # Build people list for this view first so JPEG export & inline chart share the exact same rows
     if focus_shop:
@@ -478,6 +486,8 @@ def page_roster():
                 week_shifts,
                 focus_shop=focus_shop,
                 title_override=jpeg_title,
+                balances=retail_balances,
+                rules_by_shop=shop_rules_map,
             )
         return render_all_shops_overview_jpeg(
             pool_people,
@@ -485,6 +495,8 @@ def page_roster():
             week_shifts,
             shop_codes,
             title_override=jpeg_title,
+            balances=retail_balances,
+            rules_by_shop=shop_rules_map,
         )
 
     def _make_pdf():
@@ -494,6 +506,8 @@ def page_roster():
             week_shifts,
             shop_codes,
             title_override=f"{pool_labels[pool].split(' ')[-1]} · 全 {len(shop_codes)} 店每週更表總覽",
+            balances=retail_balances,
+            rules_by_shop=shop_rules_map,
         )
 
     b3.download_button(
@@ -535,7 +549,14 @@ def page_roster():
                             }
                             sp = [p for p in pool_people if p["home_shop"] == sc or p["employee_no"] in loaned]
                             sp.sort(key=lambda p: (0 if p["home_shop"] == sc else 1, p["is_pt"], p["employee_no"]))
-                            img_bytes = render_roster_week_jpeg(sp, week_dates, week_shifts, focus_shop=sc)
+                            img_bytes = render_roster_week_jpeg(
+                                sp,
+                                week_dates,
+                                week_shifts,
+                                focus_shop=sc,
+                                balances=retail_balances,
+                                rules_by_shop=shop_rules_map,
+                            )
                             zf.writestr(f"{shop_label(sc) or sc}_更表_{span_str}.jpg", img_bytes)
                     return zbuf.getvalue()
                 x2.download_button(
@@ -555,7 +576,16 @@ def page_roster():
                 format_func=lambda c: shop_labels.get(c, c),
                 key=f"mom-wa-shop-{pool}",
             )
-            st.code(format_whatsapp_shop_week(wa_shop, week_dates, week_shifts), language="text")
+            st.code(
+                format_whatsapp_shop_week(
+                    wa_shop,
+                    week_dates,
+                    week_shifts,
+                    balances=retail_balances,
+                    rules_by_shop=shop_rules_map,
+                ),
+                language="text",
+            )
 
     if ai_enabled and st.session_state.get(ai_panel_key, False):
         render_roster_ai_panel(week_dates, pool_people, pool_shop_list, staff_df, pool=pool, panel_key=ai_panel_key)
@@ -572,12 +602,6 @@ def page_roster():
         day_cols = [f"週{_WEEKDAYS_ZH[d.weekday()]} {d.month}/{d.day}" for d in week_dates]
         day_col_to_iso = {col: d.isoformat() for col, d in zip(day_cols, week_dates)}
         multi_shop = len(pool_shop_list) > 1
-
-        retail_balances = (
-            compute_retail_balances(pool_people, week_dates, pool=pool, staff_df=staff_df)
-            if pool in {"retail", "production"}
-            else {}
-        )
 
         records = []
         existing_vals = []
@@ -601,6 +625,7 @@ def page_roster():
 
             wk_hrs = 0.0
             wk_rest = 0
+            wk_ot_delta = 0.0
             row_dict = {"同事": name_cell}
             for col_name, d in zip(day_cols, week_dates):
                 srow = by_key.get((emp, d.isoformat()))
@@ -612,8 +637,20 @@ def page_roster():
                     if is_leave_text(srow["shift_text"]):
                         if "休假" in srow["shift_text"]:
                             wk_rest += 1
-                    elif (not focus_shop) or srow.get("shop_code") == focus_shop:
-                        wk_hrs = round(wk_hrs + shift_hours(srow["shift_text"], srow.get("split_end") or ""), 1)
+                    else:
+                        if (not focus_shop) or (home == focus_shop) or srow.get("shop_code") == focus_shop:
+                            wk_hrs = round(wk_hrs + shift_hours(srow["shift_text"], srow.get("split_end") or ""), 1)
+                        if not person["is_pt"] and pool in {"retail", "production"}:
+                            wk_ot_delta = round(
+                                wk_ot_delta
+                                + shift_ot_delta(
+                                    srow["shift_text"],
+                                    shop_code=srow.get("shop_code") or "",
+                                    split_end=srow.get("split_end") or "",
+                                    rules_by_shop=shop_rules_map,
+                                ),
+                                2,
+                            )
 
             st_info = month_stats.get(emp, {})
             rest_days = st_info.get("rest_days", 0)
@@ -622,9 +659,17 @@ def page_roster():
             elif pool in {"retail", "production"} and emp in retail_balances and retail_balances[emp].get("rest_remaining") is not None:
                 b = retail_balances[emp]
                 rem = round(float(b["rest_remaining"]) - wk_rest, 1)
-                ot_b = float(b.get("ot_balance") or 0.0)
-                ot_part = f" · OT{ot_b:+g}h" if abs(ot_b) >= 0.25 else ""
-                row_dict["休假／工時"] = f"剩{rem:g}休{ot_part} · {wk_hrs:g}h"
+                ot_b = round(float(b.get("ot_balance") or 0.0), 1)
+                ot_a = round(ot_b + wk_ot_delta, 1)
+                if abs(ot_a - ot_b) >= 0.05:
+                    ot_part = f" · 補鐘{ot_b:+g}→{ot_a:+g}h"
+                elif ot_a > 0.05:
+                    ot_part = f" · 補鐘{ot_a:+g}h"
+                elif ot_a < -0.05:
+                    ot_part = f" · 欠鐘{ot_a:+g}h"
+                else:
+                    ot_part = " · 補鐘0h"
+                row_dict["休假／工時"] = f"剩{rem:g}休 · {wk_hrs:g}h{ot_part}"
             else:
                 row_dict["休假／工時"] = f"休{rest_days}日 · {wk_hrs:g}h"
             records.append(row_dict)
@@ -634,7 +679,7 @@ def page_roster():
 
         col_cfg = {
             "同事": st.column_config.TextColumn("同事", pinned=True, width="medium"),
-            "休假／工時": st.column_config.TextColumn("本月休假／本週工時", width="small"),
+            "休假／工時": st.column_config.TextColumn("餘假／總時數／累計補鐘", width="medium"),
         }
         for col_name in day_cols:
             col_cfg[col_name] = st.column_config.SelectboxColumn(
@@ -735,7 +780,14 @@ def page_roster():
                             }
                             shop_ppl = [p for p in pool_people if p["home_shop"] == code or p["employee_no"] in loaned]
                             shop_ppl.sort(key=lambda p: (0 if p["home_shop"] == code else 1, p["is_pt"], p["employee_no"]))
-                            jpg = render_roster_week_jpeg(shop_ppl, week_dates, week_shifts, focus_shop=code)
+                            jpg = render_roster_week_jpeg(
+                                shop_ppl,
+                                week_dates,
+                                week_shifts,
+                                focus_shop=code,
+                                balances=retail_balances,
+                                rules_by_shop=shop_rules_map,
+                            )
                             zf.writestr(
                                 f"{shop_label(code) or code}_更表_{week_dates[0].month}月{week_dates[0].day}日.jpg",
                                 jpg,

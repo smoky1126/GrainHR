@@ -9,7 +9,7 @@ from PIL import Image, ImageDraw, ImageFont
 from payroll.core.holidays import GENERAL, STATUTORY
 from payroll.core.settings import shop_label
 from payroll.documents.slip_model import FONT as BUNDLED_CJK_FONT
-from payroll.roster.store import is_leave_text, shift_hours
+from payroll.roster.store import is_leave_text, shift_hours, shift_ot_delta
 
 _WEEKDAYS_ZH = ("星期一", "星期二", "星期三", "星期四", "星期五", "星期六", "星期日")
 _INTERNAL_NOTES = {"ai", "pt-offer"}
@@ -193,6 +193,63 @@ def _fmt_hours(hours):
     return f"{int(h)}h" if h == int(h) else f"{h:g}h"
 
 
+def _fmt_signed_h(val):
+    v = round(float(val or 0.0), 1)
+    if abs(v) < 0.05:
+        return "0h"
+    s = f"{int(abs(v))}" if abs(v) == int(abs(v)) else f"{abs(v):g}"
+    return f"+{s}h" if v > 0 else f"-{s}h"
+
+
+def _compute_ot_before_after(emp, shifts, valid_iso_set, balances, rules_by_shop=None):
+    """Return (ot_before, ot_after) for an FT employee if `balances` has an entry, else None."""
+    if not balances or emp not in balances:
+        return None
+    b = balances.get(emp) or {}
+    if b.get("ot_balance") is None:
+        return None
+    ot_before = round(float(b.get("ot_balance") or 0.0), 2)
+    wk_delta = 0.0
+    for row in shifts or []:
+        if row.get("employee_no") != emp or row.get("work_date") not in valid_iso_set:
+            continue
+        txt = str(row.get("shift_text") or "").strip()
+        if not txt or is_leave_text(txt):
+            continue
+        wk_delta += shift_ot_delta(
+            txt,
+            shop_code=row.get("shop_code") or "",
+            split_end=row.get("split_end") or "",
+            rules_by_shop=rules_by_shop,
+        )
+    ot_after = round(ot_before + wk_delta, 1)
+    return round(ot_before, 1), ot_after
+
+
+def _format_ot_subline(ot_pair):
+    """Return (short_label, hex_color) for the total-hours column subline."""
+    if ot_pair is None:
+        return "", _MUTED
+    before, after = ot_pair
+    b_s = _fmt_signed_h(before).rstrip("h")
+    a_s = _fmt_signed_h(after)
+    if abs(before - after) >= 0.05:
+        lbl = f"補鐘 {b_s}→{a_s}"
+    elif after > 0.05:
+        lbl = f"補鐘 {a_s}"
+    elif after < -0.05:
+        lbl = f"欠鐘 {a_s}"
+    else:
+        lbl = "結餘 0h"
+    if after > 0.05:
+        col = "#18593B" if after < before - 0.05 else "#9A5610"
+    elif after < -0.05:
+        col = "#1A4A8A"
+    else:
+        col = "#18593B"
+    return lbl, col
+
+
 def _classify_cell(row, focus_shop, home_shop):
     """Return (style_tuple, main_line, sub_line, counts_as_working)."""
     if not row or not str(row.get("shift_text") or "").strip():
@@ -250,6 +307,8 @@ def _render_roster_week_image(
     focus_shop=None,
     title_override="",
     updated_text="",
+    balances=None,
+    rules_by_shop=None,
 ):
     """Build a crisp, mobile-readable PIL Image weekly roster poster for staff WhatsApp groups."""
     valid_dates = [d for d in week_dates if d is not None]
@@ -260,11 +319,11 @@ def _render_roster_week_image(
     date_span = f"{valid_dates[0].year}年{valid_dates[0].month}月{valid_dates[0].day}日（一）至 {valid_dates[-1].month}月{valid_dates[-1].day}日（日）"
     stamp = updated_text or f"更新時間：{datetime.now():%Y-%m-%d %H:%M}"
 
-    # Layout dimensions (1752px wide -> super sharp on iPhone & Android WhatsApp)
+    # Layout dimensions (1780px wide -> super sharp on iPhone & Android WhatsApp)
     pad = 36
     name_col_w = 264
     day_col_w = 186
-    hrs_col_w = 114
+    hrs_col_w = 142
     table_w = name_col_w + day_col_w * 7 + hrs_col_w
     width = table_w + pad * 2
 
@@ -339,10 +398,11 @@ def _render_roster_week_image(
     draw.rectangle([hx_col0, ty0 + 2, tx1 - 2, ty0 + th_h], fill="#EFE6D7")
     draw.line([hx_col0, ty0, hx_col0, ty_end], fill=_BORDER_STRONG, width=2)
     _draw_centered(draw, (hx_col0, ty0 + 8, tx1, ty0 + 40), "總時數", f_th, "#5A3812")
-    _draw_centered(draw, (hx_col0, ty0 + 40, tx1, ty0 + th_h - 6), "週計", f_th_date, _MUTED)
+    _draw_centered(draw, (hx_col0, ty0 + 40, tx1, ty0 + th_h - 6), "累計補鐘" if balances else "週計", f_th_date, _MUTED)
     draw.line([tx0, ty0 + th_h, tx1, ty0 + th_h], fill=_BORDER_STRONG, width=2)
 
     # Index shifts
+    valid_iso_set = {d.isoformat() for d in valid_dates[:7]}
     by_key = {(r["employee_no"], r["work_date"]): r for r in shifts}
     day_counts = [0] * 7
     total_table_hours = 0.0
@@ -407,9 +467,18 @@ def _render_roster_week_image(
             hrs_bg = "#FAF5EC" if r_idx % 2 == 0 else "#F4EDE0"
             draw.rectangle([hx_col0 + 1, ry0, tx1 - 2, ry1], fill=hrs_bg)
             is_visitor_row = bool(focus_shop and home and home != focus_shop)
+            ot_sub, ot_col = ("", _MUTED)
+            if not is_visitor_row and not person.get("is_pt") and balances:
+                ot_sub, ot_col = _format_ot_subline(
+                    _compute_ot_before_after(emp, shifts, valid_iso_set, balances, rules_by_shop)
+                )
             if is_visitor_row:
                 _draw_centered(draw, (hx_col0, ry0 + 14, tx1, ry0 + 50), _fmt_hours(row_hours), f_cell_bold, "#1A4A8A")
                 _draw_centered(draw, (hx_col0, ry0 + 48, tx1, ry1 - 8), "本店", f_cell_sub, _MUTED)
+            elif ot_sub:
+                sub_f = _fit_font(draw, ot_sub, hrs_col_w - 10, 15, min_size=12)
+                _draw_centered(draw, (hx_col0, ry0 + 12, tx1, ry0 + 48), _fmt_hours(row_hours), f_cell_bold, "#5A3812" if row_hours > 0 else _MUTED)
+                _draw_centered(draw, (hx_col0, ry0 + 46, tx1, ry1 - 8), ot_sub, sub_f, ot_col)
             else:
                 _draw_centered(draw, (hx_col0, ry0, tx1, ry1), _fmt_hours(row_hours), f_cell_bold, "#5A3812" if row_hours > 0 else _MUTED)
 
@@ -434,7 +503,11 @@ def _render_roster_week_image(
     draw.rounded_rectangle([tx0, ty0, tx1, ty_end], radius=14, outline=_BORDER_STRONG, width=2)
 
     # 6. Friendly Staff Notice Footer
-    note_txt = "※ 請各位同事核對上班分店及時間；如有疑問或需要調更，請盡快通知主管。"
+    note_txt = (
+        "※ 請各位同事核對上班分店及時間；「累計補鐘」為上月／上週結轉加計本週後之預計結餘（正數為待補鐘、負數為欠鐘）。"
+        if balances
+        else "※ 請各位同事核對上班分店及時間；如有疑問或需要調更，請盡快通知主管。"
+    )
     draw.text((pad + 4, ty_end + 18), note_txt, font=f_small, fill=_MUTED)
     return img
 
@@ -447,6 +520,8 @@ def render_roster_week_jpeg(
     focus_shop=None,
     title_override="",
     updated_text="",
+    balances=None,
+    rules_by_shop=None,
 ):
     """Render a crisp, mobile-readable JPEG weekly roster poster for staff WhatsApp groups."""
     img = _render_roster_week_image(
@@ -456,6 +531,8 @@ def render_roster_week_jpeg(
         focus_shop=focus_shop,
         title_override=title_override,
         updated_text=updated_text,
+        balances=balances,
+        rules_by_shop=rules_by_shop,
     )
     buf = BytesIO()
     img.save(buf, format="JPEG", quality=92, optimize=True)
@@ -494,6 +571,8 @@ def _render_all_shops_overview_image(
     title_override="",
     summary_notes=None,
     updated_text="",
+    balances=None,
+    rules_by_shop=None,
 ):
     """Render ONE combined high-res poster showing ALL selected shops grouped neatly for Mom/manager review."""
     valid_dates = [d for d in week_dates if d is not None]
@@ -502,12 +581,22 @@ def _render_all_shops_overview_image(
 
     codes = [c for c in shop_codes if c]
     if not codes:
-        return _render_roster_week_image(people, valid_dates, shifts, focus_shop=None, title_override=title_override, updated_text=updated_text)
+        return _render_roster_week_image(
+            people,
+            valid_dates,
+            shifts,
+            focus_shop=None,
+            title_override=title_override,
+            updated_text=updated_text,
+            balances=balances,
+            rules_by_shop=rules_by_shop,
+        )
 
     title = title_override or f"零售全 {len(codes)} 店 · 每週更表總覽（審閱版）"
     date_span = f"{valid_dates[0].year}年{valid_dates[0].month}月{valid_dates[0].day}日（一）至 {valid_dates[-1].month}月{valid_dates[-1].day}日（日）"
     stamp = updated_text or f"更新時間：{datetime.now():%Y-%m-%d %H:%M}"
 
+    valid_iso_set = {d.isoformat() for d in valid_dates[:7]}
     by_key = {(r["employee_no"], r["work_date"]): r for r in shifts}
     sections = []
     for sc in codes:
@@ -519,7 +608,7 @@ def _render_all_shops_overview_image(
     pad = 36
     name_col_w = 264
     day_col_w = 186
-    hrs_col_w = 114
+    hrs_col_w = 142
     table_w = name_col_w + day_col_w * 7 + hrs_col_w
     width = table_w + pad * 2
 
@@ -590,7 +679,7 @@ def _render_all_shops_overview_image(
     draw.rectangle([hx_ov0 + 1, ty + 2, tx1 - 2, ty + th_h - 2], fill="#EFE6D7")
     draw.line([hx_ov0, ty, hx_ov0, ty + th_h], fill=_BORDER_STRONG, width=2)
     _draw_centered(draw, (hx_ov0, ty + 6, tx1, ty + 38), "總時數", f_th, "#5A3812")
-    _draw_centered(draw, (hx_ov0, ty + 38, tx1, ty + th_h - 4), "週計", f_th_date, _MUTED)
+    _draw_centered(draw, (hx_ov0, ty + 38, tx1, ty + th_h - 4), "累計補鐘" if balances else "週計", f_th_date, _MUTED)
     draw.rounded_rectangle([tx0, ty, tx1, ty + th_h], radius=12, outline=_BORDER_STRONG, width=2)
     ty += th_h + 10
 
@@ -676,9 +765,19 @@ def _render_all_shops_overview_image(
                 r_hrs = shop_row_hours.get(emp, 0.0)
                 hrs_bg = "#FAF5EC" if r_idx % 2 == 0 else "#F4EDE0"
                 draw.rectangle([hx_ov0 + 1, ry0, tx1 - 2, ry1 - 1], fill=hrs_bg)
-                if home and home != sc:
+                is_vis = bool(home and home != sc)
+                ot_sub, ot_col = ("", _MUTED)
+                if not is_vis and not person.get("is_pt") and balances:
+                    ot_sub, ot_col = _format_ot_subline(
+                        _compute_ot_before_after(emp, shifts, valid_iso_set, balances, rules_by_shop)
+                    )
+                if is_vis:
                     _draw_centered(draw, (hx_ov0, ry0 + 11, tx1, ry0 + 44), _fmt_hours(r_hrs), f_cell_bold, "#1A4A8A")
                     _draw_centered(draw, (hx_ov0, ry0 + 42, tx1, ry1 - 8), "本店", f_cell_sub, _MUTED)
+                elif ot_sub:
+                    sub_f = _fit_font(draw, ot_sub, hrs_col_w - 10, 14, min_size=11)
+                    _draw_centered(draw, (hx_ov0, ry0 + 10, tx1, ry0 + 43), _fmt_hours(r_hrs), f_cell_bold, "#5A3812" if r_hrs > 0 else _MUTED)
+                    _draw_centered(draw, (hx_ov0, ry0 + 41, tx1, ry1 - 7), ot_sub, sub_f, ot_col)
                 else:
                     _draw_centered(draw, (hx_ov0, ry0, tx1, ry1), _fmt_hours(r_hrs), f_cell_bold, "#5A3812" if r_hrs > 0 else _MUTED)
                 draw.line([tx0, ry1, tx1, ry1], fill=_BORDER, width=1)
@@ -695,7 +794,12 @@ def _render_all_shops_overview_image(
             draw.text((tx0 + 24, ny0 + 48 + idx_n * 28), f"• {line}", font=f_small, fill=_INK)
         ty = ny1 + 14
 
-    draw.text((pad + 4, ty + 4), "※ 管理層總覽版：此表包含全部所選分店及跨店調動，方便主管一頁核對；發給員工時建議按各分店獨立圖片發送。", font=f_small, fill=_MUTED)
+    foot_ov = (
+        "※ 管理層總覽版：右欄顯示每位同事本週總時數及「累計補鐘」（上月／上週結轉 → 本週後預計結餘，正數待補、負數欠鐘）。"
+        if balances
+        else "※ 管理層總覽版：此表包含全部所選分店及跨店調動，方便主管一頁核對；發給員工時建議按各分店獨立圖片發送。"
+    )
+    draw.text((pad + 4, ty + 4), foot_ov, font=f_small, fill=_MUTED)
     return img
 
 
@@ -708,6 +812,8 @@ def render_all_shops_overview_jpeg(
     title_override="",
     summary_notes=None,
     updated_text="",
+    balances=None,
+    rules_by_shop=None,
 ):
     """Render 1 crisp WhatsApp-friendly JPEG containing ALL selected stores grouped neatly for Mom's review."""
     img = _render_all_shops_overview_image(
@@ -718,6 +824,8 @@ def render_all_shops_overview_jpeg(
         title_override=title_override,
         summary_notes=summary_notes,
         updated_text=updated_text,
+        balances=balances,
+        rules_by_shop=rules_by_shop,
     )
     buf = BytesIO()
     img.save(buf, format="JPEG", quality=92, optimize=True)
@@ -733,6 +841,8 @@ def render_all_shops_overview_pdf(
     title_override="",
     summary_notes=None,
     updated_text="",
+    balances=None,
+    rules_by_shop=None,
 ):
     """Render ONE single crisp A4-proportioned PDF page containing ALL selected stores for instant review & printing."""
     overview = _render_all_shops_overview_image(
@@ -743,6 +853,8 @@ def render_all_shops_overview_pdf(
         title_override=title_override,
         summary_notes=summary_notes,
         updated_text=updated_text,
+        balances=balances,
+        rules_by_shop=rules_by_shop,
     ).convert("RGB")
     buf = BytesIO()
     overview.save(buf, format="PDF", resolution=150.0)
