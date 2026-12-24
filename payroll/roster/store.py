@@ -277,8 +277,58 @@ def _to_mins(h, m):
     return int(h) * 60 + int(m)
 
 
+def parse_shift_legs(row_or_text, *, shop_code="", split_shop="", split_end=""):
+    """Parse a shift into ordered `(shop_code, start_hhmm, end_hhmm)` legs (supports 1-, 2-, and 3-leg shifts).
+
+    3-leg shifts store the optional 3rd leg inside `split_end` as `'17:30|HKU_Retail:20:45'`,
+    requiring zero SQLite schema changes while preserving full start/end times and exact hours.
+    """
+    if isinstance(row_or_text, dict):
+        txt = str(row_or_text.get("shift_text") or "").strip()
+        sc = str(row_or_text.get("shop_code") or row_or_text.get("home_shop") or "").strip()
+        sp_shop = str(row_or_text.get("split_shop") or "").strip()
+        sp_end = str(row_or_text.get("split_end") or "").strip()
+    else:
+        txt = str(row_or_text or "").strip()
+        sc = str(shop_code or "").strip()
+        sp_shop = str(split_shop or "").strip()
+        sp_end = str(split_end or "").strip()
+
+    if not txt or is_leave_text(txt):
+        return []
+    m = _SHIFT_RE.search(txt)
+    if not m:
+        return []
+    s1 = f"{int(m.group(1)):02d}:{int(m.group(2)):02d}"
+    e1 = f"{int(m.group(3)):02d}:{int(m.group(4)):02d}"
+    legs = [(sc, s1, e1)]
+    if not sp_shop:
+        return legs
+
+    extra_parts = [p.strip() for p in sp_end.split("|") if p.strip()] if sp_end else []
+    leg2_raw = extra_parts[0] if extra_parts else ""
+    tm2 = _TIME_RE.search(leg2_raw) if leg2_raw else None
+    e2 = f"{int(tm2.group(1)):02d}:{int(tm2.group(2)):02d}" if tm2 else ""
+    legs.append((sp_shop, e1, e2))
+
+    prev_end = e2
+    for seg in extra_parts[1:]:
+        if ":" not in seg:
+            continue
+        # Format: 'SHOP_CODE:HH:MM'
+        idx_colon = seg.find(":")
+        s_next = seg[:idx_colon].strip()
+        t_rest = seg[idx_colon + 1 :].strip()
+        tm_n = _TIME_RE.search(t_rest)
+        if s_next and tm_n:
+            en = f"{int(tm_n.group(1)):02d}:{int(tm_n.group(2)):02d}"
+            legs.append((s_next, prev_end, en))
+            prev_end = en
+    return legs
+
+
 def shift_hours(shift_text, split_end=""):
-    """Scheduled shift duration in hours (supports mid-day split transfers)."""
+    """Scheduled shift duration in hours (supports 2-leg and 3-leg mid-day split transfers)."""
     text = str(shift_text or "").strip()
     if not text or is_leave_text(text):
         return 0.0
@@ -288,9 +338,10 @@ def shift_hours(shift_text, split_end=""):
     start = _to_mins(m.group(1), m.group(2))
     end = _to_mins(m.group(3), m.group(4))
     if split_end:
-        sm = _TIME_RE.search(str(split_end))
-        if sm:
-            end = _to_mins(sm.group(1), sm.group(2))
+        all_times = list(_TIME_RE.finditer(str(split_end)))
+        if all_times:
+            last_tm = all_times[-1]
+            end = _to_mins(last_tm.group(1), last_tm.group(2))
     if end <= start:
         end += 24 * 60
     return round((end - start) / 60.0, 2)

@@ -49,6 +49,7 @@ from payroll.roster.store import (
     load_month_shifts,
     load_shifts,
     load_shop_rules,
+    parse_shift_legs,
     pool_shops,
     shift_hours,
     shift_ot_delta,
@@ -107,6 +108,22 @@ def _cell_display(row, focus_shop, home_shop, multi_shop):
     shop = row.get("shop_code") or home_shop
     split_shop = row.get("split_shop") or ""
     split_end = row.get("split_end") or ""
+    legs = parse_shift_legs(row)
+    if len(legs) >= 3:
+        s1, st1, e1 = legs[0]
+        s2, st2, e2 = legs[1]
+        s3, st3, e3 = legs[2]
+        chain_full = f"{short_shop_name(s1)} {st1}-{e1} → {short_shop_name(s2)} {st2}-{e2} → {short_shop_name(s3)} {st3}-{e3}"
+        if focus_shop:
+            if focus_shop == s1:
+                return f"{st1}-{e1} → {short_shop_name(s2)} {st2}-{e2} → {short_shop_name(s3)} {st3}-{e3}"
+            if focus_shop == s2 and s3 == s1:
+                return f"{st2}-{e2} (前後{short_shop_name(s1)} {st1}-{e3})"
+            if any(ls == focus_shop for ls, _, _ in legs) or home_shop == focus_shop:
+                return chain_full
+            return ""
+        return chain_full
+
     parts = txt.split("-")
     start_2 = parts[1].strip() if len(parts) > 1 else ""
     leg2_span = f"{start_2}-{split_end}" if (start_2 and split_end) else split_end
@@ -188,23 +205,40 @@ def _parse_cell_edit(raw_value, person, pool, focus_shop, pool_shop_list):
         base_entry["split_end"] = leg2_range.split("-")[1].strip()
         return base_entry
 
-    # Handle clear two-leg split display format: '[西環] 11:15-14:30 → 灣仔 14:30-17:30'
+    # Handle clear 2-leg or 3-leg split display format:
+    # '[西環] 11:15-14:30 → 灣仔 14:30-17:30 [→ 西環 17:30-20:45]'
     if "→" in val:
-        left_p, right_p = [x.strip() for x in val.split("→", 1)]
-        s1_code, left_rem = _match_shop_prefix(left_p)
-        s2_code, right_rem = _match_shop_prefix(right_p)
-        m1 = _TIME_RANGE_RE.search(left_rem)
-        m2 = _TIME_RANGE_RE.search(right_rem)
-        if m1:
-            base_entry["shop_code"] = s1_code or default_shop
-            base_entry["shift_text"] = m1.group(1).replace(" ", "")
-            base_entry["split_shop"] = s2_code or ""
-            if m2:
-                base_entry["split_end"] = m2.group(1).replace(" ", "").split("-")[1].strip()
-            else:
-                end_m = re.search(r"(\d{1,2}:\d{2})", right_rem)
-                base_entry["split_end"] = end_m.group(1) if end_m else ""
-            return base_entry
+        arrow_parts = [x.strip() for x in val.split("→") if x.strip()]
+        if len(arrow_parts) >= 2:
+            s1_code, left_rem = _match_shop_prefix(arrow_parts[0])
+            s2_code, right_rem = _match_shop_prefix(arrow_parts[1])
+            m1 = _TIME_RANGE_RE.search(left_rem)
+            m2 = _TIME_RANGE_RE.search(right_rem)
+            if m1:
+                base_entry["shop_code"] = s1_code or default_shop
+                base_entry["shift_text"] = m1.group(1).replace(" ", "")
+                base_entry["split_shop"] = s2_code or ""
+                if m2:
+                    leg2_end = m2.group(1).replace(" ", "").split("-")[1].strip()
+                else:
+                    end_m = re.search(r"(\d{1,2}:\d{2})", right_rem)
+                    leg2_end = end_m.group(1) if end_m else ""
+                if len(arrow_parts) >= 3:
+                    s3_code, p3_rem = _match_shop_prefix(arrow_parts[2])
+                    m3 = _TIME_RANGE_RE.search(p3_rem)
+                    if m3:
+                        leg3_end = m3.group(1).replace(" ", "").split("-")[1].strip()
+                    else:
+                        end3_m = re.search(r"(\d{1,2}:\d{2})", p3_rem)
+                        leg3_end = end3_m.group(1) if end3_m else ""
+                    s3_eff = s3_code or base_entry["shop_code"]
+                    if leg2_end and s3_eff and leg3_end:
+                        base_entry["split_end"] = f"{leg2_end}|{s3_eff}:{leg3_end}"
+                    else:
+                        base_entry["split_end"] = leg2_end
+                else:
+                    base_entry["split_end"] = leg2_end
+                return base_entry
 
     # Detect explicit cross-shop prefix like '🔄 去荃灣 08:45-18:15' or '🔄 去荃灣' or '佐敦 08:15-17:45'
     matched_code, remainder = _match_shop_prefix(val)
@@ -359,7 +393,19 @@ def _special_shift_dialog(pool, week_dates, pool_people, pool_shop_list, focus_s
             key=f"dlg-split-shop-{pool}",
         )
         if split_shop:
-            split_end = sp2.text_input("第 2 間分店收工時間（例如 21:45）", placeholder="21:45", key=f"dlg-split-end-{pool}")
+            split_end = sp2.text_input("第 2 間分店結束時間（例如 17:30 或 21:45）", placeholder="17:30", key=f"dlg-split-end-{pool}")
+            leg3_opts = ["", target_shop] + [c for c in shop_codes if c not in {target_shop, split_shop}]
+            sp3, sp4 = st.columns(2)
+            leg3_shop = sp3.selectbox(
+                "🔁 第 3 段轉返原店／第 3 間分店（選填）",
+                leg3_opts,
+                format_func=lambda c: "無第 3 段" if not c else (f"返回 {shop_labels.get(c, c)}" if c == target_shop else shop_labels.get(c, c)),
+                key=f"dlg-leg3-shop-{pool}",
+            )
+            if leg3_shop:
+                leg3_end = sp4.text_input("第 3 段最終收工時間（例如 20:45）", placeholder="20:45", key=f"dlg-leg3-end-{pool}")
+                if split_end.strip() and leg3_end.strip():
+                    split_end = f"{split_end.strip()}|{leg3_shop}:{leg3_end.strip()}"
 
     if st.button("✅ 儲存並加入更表", type="primary", width="stretch", key=f"dlg-save-{pool}"):
         if not picked_days:

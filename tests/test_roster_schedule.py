@@ -268,6 +268,30 @@ class TestRosterUIAndRBAC(unittest.TestCase):
         self.assertEqual((e4b["shop_code"], e4b["shift_text"], e4b["split_shop"], e4b["split_end"]), (s1, "11:15-14:30", s2, "17:30"))
         e4c = _parse_cell_edit(f"14:30-17:30 (先{short_shop_name(s1)} 11:15-14:30)", person, "retail", s2, shops)
         self.assertEqual((e4c["shop_code"], e4c["shift_text"], e4c["split_shop"], e4c["split_end"]), (s1, "11:15-14:30", s2, "17:30"))
+        # Also verify 3-leg return-to-shop shift (e.g. s1 11:15-14:30 -> s2 14:30-17:30 -> s1 17:30-20:45 = 9.5h)
+        from payroll.roster.image import _cell_hours_for_row, _classify_cell
+        from payroll.roster.store import parse_shift_legs, shift_hours
+
+        e4d = _parse_cell_edit(
+            f"{short_shop_name(s1)} 11:15-14:30 → {short_shop_name(s2)} 14:30-17:30 → {short_shop_name(s1)} 17:30-20:45",
+            person, "retail", None, shops,
+        )
+        self.assertEqual(e4d["shop_code"], s1)
+        self.assertEqual(e4d["shift_text"], "11:15-14:30")
+        self.assertEqual(e4d["split_shop"], s2)
+        self.assertEqual(e4d["split_end"], f"17:30|{s1}:20:45")
+        self.assertEqual(shift_hours(e4d["shift_text"], e4d["split_end"]), 9.5)
+        self.assertEqual(
+            parse_shift_legs(e4d),
+            [(s1, "11:15", "14:30"), (s2, "14:30", "17:30"), (s1, "17:30", "20:45")],
+        )
+        _, main_ov, sub_ov, _ = _classify_cell(e4d, None, s2)
+        self.assertIn("11:15-20:45", main_ov)
+        self.assertIn("中途", sub_ov)
+        self.assertIn("14:30-17:30", sub_ov)
+        # Visiting s1 gets both legs at s1 (3.25 + 3.25 = 6.5h); home s2 gets full 9.5h
+        self.assertEqual(_cell_hours_for_row(e4d, s1, s2), 6.5)
+        self.assertEqual(_cell_hours_for_row(e4d, s2, s2), 9.5)
         e5 = _parse_cell_edit("", person, "retail", s1, shops)
         self.assertEqual(e5["shift_text"], "")
 

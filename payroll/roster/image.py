@@ -9,7 +9,7 @@ from PIL import Image, ImageDraw, ImageFont
 from payroll.core.holidays import GENERAL, STATUTORY
 from payroll.core.settings import shop_label
 from payroll.documents.slip_model import FONT as BUNDLED_CJK_FONT
-from payroll.roster.store import is_leave_text, shift_hours, shift_ot_delta
+from payroll.roster.store import is_leave_text, parse_shift_legs, shift_hours, shift_ot_delta
 
 _WEEKDAYS_ZH = ("星期一", "星期二", "星期三", "星期四", "星期五", "星期六", "星期日")
 _INTERNAL_NOTES = {"ai", "pt-offer"}
@@ -174,15 +174,14 @@ def _cell_hours_for_row(row, focus_shop, home_shop):
     if not focus_shop or home_shop == focus_shop:
         return shift_hours(txt, split_end)
 
-    # Visiting staff row at `focus_shop`
-    if shop == focus_shop:
-        return shift_hours(txt)
-    if split_shop == focus_shop:
-        parts = txt.split("-")
-        start_2 = parts[1].strip() if len(parts) > 1 else ""
-        if start_2 and split_end:
-            return shift_hours(f"{start_2}-{split_end}")
-        return 0.0
+    # Visiting staff row at `focus_shop` — sum hours of all legs worked at `focus_shop`
+    legs = parse_shift_legs(row)
+    if legs:
+        tot = 0.0
+        for l_shop, l_start, l_end in legs:
+            if l_shop == focus_shop and l_start and l_end:
+                tot += shift_hours(f"{l_start}-{l_end}")
+        return round(tot, 2)
     return 0.0
 
 
@@ -289,8 +288,43 @@ def _classify_cell(row, focus_shop, home_shop):
 
     shop = row.get("shop_code") or home_shop
     split_shop = row.get("split_shop") or ""
-    split_end = row.get("split_end") or ""
+    legs = parse_shift_legs(row)
     pretty_time = txt.replace("-", " - ")
+
+    # 3-leg shifts (e.g. HKU 11:15-14:30 -> WC 14:30-17:30 -> HKU 17:30-20:45)
+    if len(legs) >= 3:
+        s1, st1, _e1 = legs[0]
+        s2, st2, e2 = legs[1]
+        s3, st3, e3 = legs[2]
+        full_compact = f"{st1}-{e3}" if (st1 and e3) else txt
+        full_pretty = f"{st1} - {e3}" if (st1 and e3) else pretty_time
+        leg2_compact = f"{st2}-{e2}" if (st2 and e2) else e2
+        leg2_pretty = f"{st2} - {e2}" if (st2 and e2) else leg2_compact
+        returns_to_s1 = bool(s1 and s3 == s1)
+
+        if focus_shop:
+            if returns_to_s1 and focus_shop == s1:
+                return _STYLE_SPLIT, full_pretty, f"中途{_short_shop(s2)} {leg2_compact}", True
+            if returns_to_s1 and focus_shop == s2:
+                return _STYLE_SPLIT, leg2_pretty, f"前後{_short_shop(s1)} {full_compact}", True
+            if focus_shop == s1:
+                return _STYLE_SPLIT, pretty_time, f"轉{_short_shop(s2)}→{_short_shop(s3)}-{e3}", True
+            if focus_shop == s2:
+                return _STYLE_SPLIT, leg2_pretty, f"先{_short_shop(s1)} 後{_short_shop(s3)}", True
+            if focus_shop == s3:
+                return _STYLE_SPLIT, f"{st3} - {e3}", f"先{_short_shop(s1)}→{_short_shop(s2)}", True
+            if home_shop == focus_shop:
+                if returns_to_s1:
+                    return _STYLE_LOAN_OUT, f"{_short_shop(s1)} {full_compact}", f"中途{_short_shop(s2)} {leg2_compact}", False
+                return _STYLE_LOAN_OUT, f"{_short_shop(s1)} {txt}", f"→{_short_shop(s2)}→{_short_shop(s3)} {e3}", False
+            return _STYLE_EMPTY, "—", "", False
+
+        # All-shops overview mode for 3-leg shift
+        if returns_to_s1:
+            return _STYLE_SPLIT, f"{_short_shop(s1)} {full_compact}", f"中途{_short_shop(s2)} {leg2_compact}", True
+        return _STYLE_SPLIT, f"{_short_shop(s1)} {txt}", f"→{_short_shop(s2)} {leg2_compact}→{_short_shop(s3)}", True
+
+    split_end = row.get("split_end") or ""
     parts = txt.split("-")
     start_2 = parts[1].strip() if len(parts) > 1 else ""
     leg2_compact = f"{start_2}-{split_end}" if (start_2 and split_end) else split_end

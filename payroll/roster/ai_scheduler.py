@@ -44,6 +44,7 @@ from payroll.roster.store import (
     load_shop_rules,
     load_week_feedback_history,
     normalize_shift_text,
+    parse_shift_legs,
     pool_shops,
     shift_hours,
     shift_ot_delta,
@@ -352,27 +353,38 @@ def validate_schedule(
     for entry in clean_shifts:
         if is_leave_text(entry["shift_text"]):
             continue
-        key = (entry["shop_code"], entry["work_date"])
-        if key in daily_coverage:
-            bucket = daily_coverage[key]
-            bucket["count"] += 1
-            # If this shift splits away to another shop mid-day, only its first leg covers Shop A
-            pol = (
-                shift_polarity(entry["shift_text"], "")
-                if entry.get("split_shop")
-                else shift_polarity(entry["shift_text"], entry.get("split_end") or "")
-            )
-            if pol == "AM":
-                bucket["am"] += 1
-            elif pol == "PM":
-                bucket["pm"] += 1
-            elif pol == "LONG":
-                bucket["long"] += 1
-        if entry.get("split_shop"):
-            skey = (entry["split_shop"], entry["work_date"])
-            if skey in daily_coverage:
-                daily_coverage[skey]["count"] += 1
-                daily_coverage[skey]["pm"] += 1
+        legs = parse_shift_legs(entry)
+        if len(legs) >= 2:
+            counted_shops = set()
+            for idx_l, (l_shop, l_start, l_end) in enumerate(legs):
+                key = (l_shop, entry["work_date"])
+                if key not in daily_coverage:
+                    continue
+                bucket = daily_coverage[key]
+                if l_shop not in counted_shops:
+                    bucket["count"] += 1
+                    counted_shops.add(l_shop)
+                leg_span = f"{l_start}-{l_end}" if (l_start and l_end) else entry["shift_text"]
+                if idx_l == 0:
+                    pol = shift_polarity(leg_span, "")
+                    if pol == "AM":
+                        bucket["am"] += 1
+                    elif pol == "LONG":
+                        bucket["long"] += 1
+                if idx_l == len(legs) - 1:
+                    bucket["pm"] += 1
+        else:
+            key = (entry["shop_code"], entry["work_date"])
+            if key in daily_coverage:
+                bucket = daily_coverage[key]
+                bucket["count"] += 1
+                pol = shift_polarity(entry["shift_text"], entry.get("split_end") or "")
+                if pol == "AM":
+                    bucket["am"] += 1
+                elif pol == "PM":
+                    bucket["pm"] += 1
+                elif pol == "LONG":
+                    bucket["long"] += 1
 
     active_ft_total = sum(1 for p in staff_profiles if not p["is_pt"])
     for (code, iso), cov in sorted(daily_coverage.items()):
@@ -444,7 +456,7 @@ IMAGE_MODIFICATION_SYSTEM = """You are an expert Hong Kong bakery roster operati
 
 Use ONLY `employee_no` values from `staff`, `shop_code` values from `shops`, and ISO dates from `dates`.
 Match staff names flexibly by Chinese full name, English nickname, or `roster_name`. Match shop tokens (e.g. short shop codes or Chinese shop labels) back to the exact `shop_code` in `shops`.
-Normalize shift times to `HH:MM-HH:MM` (24h format, e.g. `08:15-17:45`, `12:15-21:45`, `06:00-15:30`). For half-day splits across two shops (e.g. `09:45-15:45 / S2 -21:45`), set `shop_code` to the first shop, `shift_text` to the first leg (`09:45-15:45`), `split_shop` to the second shop's `shop_code`, and `split_end` to `21:45`.
+Normalize shift times to `HH:MM-HH:MM` (24h format, e.g. `08:15-17:45`, `12:15-21:45`, `06:00-15:30`). For 2-leg half-day splits across two shops (e.g. `09:45-15:45 / S2 -21:45`), set `shop_code` to shop 1, `shift_text` to leg 1 (`09:45-15:45`), `split_shop` to shop 2's `shop_code`, and `split_end` to `21:45`. For 3-leg / return-to-shop splits (e.g. Shop A `11:15-14:30` -> Shop B `14:30-17:30` -> Shop A `17:30-20:45`), set `shop_code` to Shop A, `shift_text` to `11:15-14:30`, `split_shop` to Shop B, and `split_end` to `17:30|ShopA_code:20:45`.
 Normalize leave labels to standard Chinese tokens (`休假`, `年假`, `病假`, `勞工假`, `生日假`, `無薪假`, `補假`).
 
 MODE BEHAVIOR (check `mode` in the user payload):
@@ -503,7 +515,7 @@ CORE PRINCIPLE — STRICT SURGICAL SCOPE + BOSS OVERRIDE (ONLY CHANGE WHAT WAS A
    - Never schedule inactive/unreported PT staff unless explicitly asked.
 
 Use ONLY `employee_no` from `staff`, `shop_code` from `shops`, and ISO dates from `dates`.
-Normalize working shifts to `HH:MM-HH:MM` (24h). For half-day splits across two shops, set `shop_code` to shop 1, `shift_text` to leg 1, `split_shop` to shop 2, `split_end` to final end time. For leave, use standard labels (`休假`, `年假`, `病假`, `勞工假`, `生日假`, `無薪假`).
+Normalize working shifts to `HH:MM-HH:MM` (24h). For 2-leg half-day splits across two shops, set `shop_code` to shop 1, `shift_text` to leg 1, `split_shop` to shop 2, `split_end` to leg 2 end time (e.g. `21:45`). For 3-leg / return-to-shop shifts (e.g. Shop A `11:15-14:30` -> Shop B `14:30-17:30` -> Shop A `17:30-20:45`), set `shop_code` to Shop A, `shift_text` to `11:15-14:30`, `split_shop` to Shop B, and `split_end` to `17:30|ShopA_code:20:45`. For leave, use standard labels (`休假`, `年假`, `病假`, `勞工假`, `生日假`, `無薪假`).
 
 Output ONLY the cells that CHANGE in `edits` (plus any removed cells in `clear_cells`). Do NOT output unchanged cells!
 
