@@ -634,7 +634,15 @@ def format_whatsapp_shop_week(shop_code, week_dates, shifts, *, balances=None, r
         name = row.get("roster_name") or emp
         name_by_emp[emp] = name
         if shop == shop_code:
-            tag = f"（→ {short_shop_token(split_shop)}-{row.get('split_end', '')}）" if split_shop else ""
+            if split_shop:
+                end_part = row.get("split_end") or ""
+                m = _SHIFT_RE.search(txt)
+                start_at_second = m.group(1).split("-")[1].strip() if m else ""
+                leg2 = f"{start_at_second}-{end_part}" if (start_at_second and end_part) else end_part
+                s2_lbl = (shop_label(split_shop) or short_shop_token(split_shop)).replace("零售", "").replace("生產", "")
+                tag = f" → {s2_lbl} {leg2}" if leg2 else f" → {s2_lbl}"
+            else:
+                tag = ""
             by_date.setdefault(wd, []).append(f"  • {name}：{txt}{tag}")
             hrs_by_emp[emp] = round(hrs_by_emp.get(emp, 0.0) + shift_hours(txt, row.get("split_end") or ""), 2)
         elif split_shop == shop_code:
@@ -643,7 +651,8 @@ def format_whatsapp_shop_week(shop_code, week_dates, shifts, *, balances=None, r
             m = _SHIFT_RE.search(txt)
             start_at_second = m.group(1).split("-")[1].strip() if m else ""
             span = f"{start_at_second}-{end_part}" if (start_at_second and end_part) else (end_part or txt)
-            by_date.setdefault(wd, []).append(f"  • {name}：{span} [半日轉來←{short_shop_token(shop)}]")
+            s1_lbl = (shop_label(shop) or short_shop_token(shop)).replace("零售", "").replace("生產", "")
+            by_date.setdefault(wd, []).append(f"  • {name}：{span}（先{s1_lbl} {txt}）")
             if start_at_second and end_part:
                 hrs_by_emp[emp] = round(hrs_by_emp.get(emp, 0.0) + shift_hours(f"{start_at_second}-{end_part}"), 2)
 

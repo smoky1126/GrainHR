@@ -107,27 +107,30 @@ def _cell_display(row, focus_shop, home_shop, multi_shop):
     shop = row.get("shop_code") or home_shop
     split_shop = row.get("split_shop") or ""
     split_end = row.get("split_end") or ""
+    parts = txt.split("-")
+    start_2 = parts[1].strip() if len(parts) > 1 else ""
+    leg2_span = f"{start_2}-{split_end}" if (start_2 and split_end) else split_end
 
     if focus_shop:
         if shop == focus_shop:
-            if split_shop and split_end:
-                return f"{txt}/{short_shop_token(split_shop)}-{split_end}"
+            if split_shop and leg2_span:
+                return f"{txt} → {short_shop_name(split_shop)} {leg2_span}"
             if split_shop:
-                return f"{txt}/{short_shop_token(split_shop)}"
+                return f"{txt} → {short_shop_name(split_shop)}"
             return txt
         if split_shop == focus_shop:
-            parts = txt.split("-")
-            start_2 = parts[1].strip() if len(parts) > 1 else ""
-            span = f"{start_2}-{split_end}" if (start_2 and split_end) else (split_end or txt)
-            return f"⚡半日←{short_shop_name(shop)} {span}"
+            span = leg2_span or txt
+            return f"{span} (先{short_shop_name(shop)} {txt})"
         if home_shop == focus_shop:
+            if split_shop and leg2_span:
+                return f"🔄 {short_shop_name(shop)} {txt} → {short_shop_name(split_shop)} {leg2_span}"
             return f"🔄 去{short_shop_name(shop)} {txt}"
         return ""
 
-    # All-shops overview mode: always include shop prefix when pool has >1 shop
+    # All-shops overview mode: always include shop prefix + full start-end for both legs of any split shift
     if multi_shop and shop:
-        prefix = f"🔄 {short_shop_name(shop)} " if (home_shop and shop != home_shop) else f"{short_shop_name(shop)} "
-        suffix = f"/{short_shop_token(split_shop)}-{split_end}" if (split_shop and split_end) else ""
+        prefix = f"🔄 {short_shop_name(shop)} " if (home_shop and shop != home_shop and not split_shop) else f"{short_shop_name(shop)} "
+        suffix = f" → {short_shop_name(split_shop)} {leg2_span}" if (split_shop and leg2_span) else (f" → {short_shop_name(split_shop)}" if split_shop else "")
         return f"{prefix}{txt}{suffix}"
     return txt
 
@@ -156,24 +159,56 @@ def _parse_cell_edit(raw_value, person, pool, focus_shop, pool_shop_list):
         base_entry["shop_code"] = home or default_shop
         return base_entry
 
-    # Detect explicit cross-shop prefix like '🔄 去荃灣 08:45-18:15' or '🔄 去荃灣' or '佐敦 08:15-17:45'
-    target_shop = default_shop
-    remainder = val
     shop_names = [(code, short_shop_name(code), lbl) for code, lbl in pool_shop_list]
     # Sort longest name first so substring match is unambiguous
     shop_names.sort(key=lambda item: len(item[1]), reverse=True)
-    cleaned = val.replace("🔄", "").strip()
-    if cleaned.startswith("去"):
-        cleaned = cleaned[1:].strip()
-    for code, sname, full_lbl in shop_names:
-        for candidate in (full_lbl, sname, short_shop_token(code)):
-            if candidate and cleaned.startswith(candidate):
-                target_shop = code
-                remainder = cleaned[len(candidate) :].strip()
-                break
-        else:
-            continue
-        break
+
+    def _match_shop_prefix(text):
+        cleaned_t = str(text or "").replace("🔄", "").strip()
+        if cleaned_t.startswith("去"):
+            cleaned_t = cleaned_t[1:].strip()
+        for code, sname, full_lbl in shop_names:
+            for candidate in (full_lbl, sname, short_shop_token(code)):
+                if candidate and cleaned_t.startswith(candidate):
+                    return code, cleaned_t[len(candidate) :].strip()
+        return "", cleaned_t
+
+    # Handle clear Leg-2 display format: '14:30-17:30 (先西環 11:15-14:30)'
+    m_leg2 = re.match(
+        r"^(\d{1,2}:\d{2}\s*-\s*\d{1,2}:\d{2})\s*\(先\s*(.+?)\s+(\d{1,2}:\d{2}\s*-\s*\d{1,2}:\d{2})\)$",
+        val,
+    )
+    if m_leg2:
+        leg2_range = m_leg2.group(1).replace(" ", "")
+        s1_code, _ = _match_shop_prefix(m_leg2.group(2))
+        leg1_range = m_leg2.group(3).replace(" ", "")
+        base_entry["shop_code"] = s1_code or default_shop
+        base_entry["shift_text"] = leg1_range
+        base_entry["split_shop"] = default_shop
+        base_entry["split_end"] = leg2_range.split("-")[1].strip()
+        return base_entry
+
+    # Handle clear two-leg split display format: '[西環] 11:15-14:30 → 灣仔 14:30-17:30'
+    if "→" in val:
+        left_p, right_p = [x.strip() for x in val.split("→", 1)]
+        s1_code, left_rem = _match_shop_prefix(left_p)
+        s2_code, right_rem = _match_shop_prefix(right_p)
+        m1 = _TIME_RANGE_RE.search(left_rem)
+        m2 = _TIME_RANGE_RE.search(right_rem)
+        if m1:
+            base_entry["shop_code"] = s1_code or default_shop
+            base_entry["shift_text"] = m1.group(1).replace(" ", "")
+            base_entry["split_shop"] = s2_code or ""
+            if m2:
+                base_entry["split_end"] = m2.group(1).replace(" ", "").split("-")[1].strip()
+            else:
+                end_m = re.search(r"(\d{1,2}:\d{2})", right_rem)
+                base_entry["split_end"] = end_m.group(1) if end_m else ""
+            return base_entry
+
+    # Detect explicit cross-shop prefix like '🔄 去荃灣 08:45-18:15' or '🔄 去荃灣' or '佐敦 08:15-17:45'
+    matched_code, remainder = _match_shop_prefix(val)
+    target_shop = matched_code or default_shop
 
     # If user picked a pure shop shortcut like '🔄 去荃灣', apply that pool's standard shift
     if not remainder:

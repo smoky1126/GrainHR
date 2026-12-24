@@ -198,7 +198,8 @@ class TestRosterStoreAndIO(unittest.TestCase):
         self.assertIn("陳大文", wa)
         self.assertIn("08:45-18:15", wa)
         self.assertNotIn("支援", wa)
-        self.assertIn("半日轉來", wa)
+        self.assertIn("13:00-21:45（先", wa)
+        self.assertIn("09:45-13:00）", wa)
 
         # Staff-friendly JPEG poster renders cleanly (valid JPEG magic bytes)
         from payroll.roster.image import render_roster_week_jpeg
@@ -262,6 +263,11 @@ class TestRosterUIAndRBAC(unittest.TestCase):
         self.assertEqual((e3["shop_code"], e3["shift_text"]), (s2, "08:45-18:15"))
         e4 = _parse_cell_edit(f"09:45-13:00/{short_shop_token(s2)}-21:45", person, "retail", s1, shops)
         self.assertEqual((e4["shop_code"], e4["shift_text"], e4["split_shop"], e4["split_end"]), (s1, "09:45-13:00", s2, "21:45"))
+        # Also verify crystal-clear two-leg split display format round-trips cleanly
+        e4b = _parse_cell_edit(f"{short_shop_name(s1)} 11:15-14:30 → {short_shop_name(s2)} 14:30-17:30", person, "retail", None, shops)
+        self.assertEqual((e4b["shop_code"], e4b["shift_text"], e4b["split_shop"], e4b["split_end"]), (s1, "11:15-14:30", s2, "17:30"))
+        e4c = _parse_cell_edit(f"14:30-17:30 (先{short_shop_name(s1)} 11:15-14:30)", person, "retail", s2, shops)
+        self.assertEqual((e4c["shop_code"], e4c["shift_text"], e4c["split_shop"], e4c["split_end"]), (s1, "11:15-14:30", s2, "17:30"))
         e5 = _parse_cell_edit("", person, "retail", s1, shops)
         self.assertEqual(e5["shift_text"], "")
 
