@@ -184,6 +184,24 @@ class TestRosterStoreAndIO(unittest.TestCase):
         self.assertEqual([p["employee_no"] for p in active_dec], ["R001"])
         active_nov = active_staff_roster(fake_staff, ref_year=2026, ref_month=11, week_start=date(2026, 11, 23))
         self.assertEqual(sorted(p["employee_no"] for p in active_nov), ["ESL999", "R001"])
+
+        # Verify transferred staff (updated department in staff.db + recent roster.db shifts at new shop)
+        # immediately move to their new home_shop even when 3-month daily_facts still favor old shop!
+        from collections import Counter
+        xfer_staff = pd.DataFrame([
+            {
+                "employee_no": "B088", "name_zh": "調店測試", "name_en": "XFER TEST",
+                "status": "在職", "department": s2, "employment": "全職", "position": "店員",
+                "sheet": "BG & MD", "roster_hint": "", "contract_end": "",
+            }
+        ])
+        upsert_shift("B088", "2026-12-28", roster_name="調店測試", pool="retail", home_shop=s2, shop_code=s2, shift_text="08:15-17:45")
+        with patch("payroll.roster.io._facts_shop_counts", return_value={"調店測試": Counter({s1: 40, s2: 5})}):
+            moved = active_staff_roster(xfer_staff, ref_year=2026, ref_month=12, week_start=date(2026, 12, 28))
+            self.assertEqual(moved[0]["home_shop"], s2)
+            # Also holds on the following week (Jan 4) before Jan 4 shifts are scheduled!
+            moved_next = active_staff_roster(xfer_staff, ref_year=2027, ref_month=1, week_start=date(2027, 1, 4))
+            self.assertEqual(moved_next[0]["home_shop"], s2)
         res = import_month_from_inbox(info, source_roots=[inbox], staff_df=fake_staff, pool="retail")
         self.assertEqual(res["shifts_imported"], 3)
         reimported = {r["work_date"]: r for r in load_month_shifts(2026, 12, pool="retail")}
@@ -311,6 +329,24 @@ class TestRosterUIAndRBAC(unittest.TestCase):
         self.assertEqual([p["employee_no"] for p in active_dec], ["R001"])
         active_nov = active_staff_roster(fake_staff, ref_year=2026, ref_month=11, week_start=date(2026, 11, 23))
         self.assertEqual(sorted(p["employee_no"] for p in active_nov), ["ESL999", "R001"])
+
+        # Verify transferred staff (updated department in staff.db + recent roster.db shifts at new shop)
+        # immediately move to their new home_shop even when 3-month daily_facts still favor old shop!
+        from collections import Counter
+        xfer_staff = pd.DataFrame([
+            {
+                "employee_no": "B088", "name_zh": "調店測試", "name_en": "XFER TEST",
+                "status": "在職", "department": s2, "employment": "全職", "position": "店員",
+                "sheet": "BG & MD", "roster_hint": "", "contract_end": "",
+            }
+        ])
+        upsert_shift("B088", "2026-12-28", roster_name="調店測試", pool="retail", home_shop=s2, shop_code=s2, shift_text="08:15-17:45")
+        with patch("payroll.roster.io._facts_shop_counts", return_value={"調店測試": Counter({s1: 40, s2: 5})}):
+            moved = active_staff_roster(xfer_staff, ref_year=2026, ref_month=12, week_start=date(2026, 12, 28))
+            self.assertEqual(moved[0]["home_shop"], s2)
+            # Also holds on the following week (Jan 4) before Jan 4 shifts are scheduled!
+            moved_next = active_staff_roster(xfer_staff, ref_year=2027, ref_month=1, week_start=date(2027, 1, 4))
+            self.assertEqual(moved_next[0]["home_shop"], s2)
         upsert_shift("R001", "2026-12-01", roster_name="陳大文", pool="retail", home_shop=s1, shop_code=s2, shift_text="08:45-18:15")
 
         def run_page():

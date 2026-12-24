@@ -25,6 +25,7 @@ from payroll.roster.store import (
     bulk_upsert_shifts,
     is_leave_text,
     load_month_shifts,
+    load_shifts,
     month_weeks,
     parse_shift_legs,
     pool_for_shop,
@@ -231,6 +232,7 @@ def active_staff_roster(staff_df=None, *, ref_year=None, ref_month=None, lookbac
         )
 
     # Refine each active retail/production staff's usual shop using actual last 3 months of shifts
+    configured_shops = {p["employee_no"]: p["home_shop"] for p in people if p.get("department") and p.get("home_shop")}
     today = date.today()
     y = int(ref_year or today.year)
     m = int(ref_month or today.month)
@@ -264,6 +266,43 @@ def active_staff_roster(staff_df=None, *, ref_year=None, ref_month=None, lookbac
             if top_shop:
                 p["pool"] = pool_for_shop(top_shop) or p["pool"]
                 p["usual_shops"] = [s for s, _ in chosen_counter.most_common(3)]
+
+    # If a staff member recently transferred stores (staff.db department updated AND recent roster.db
+    # shifts are >=50% at their new department store), honor the new store immediately instead of
+    # waiting for 3-month historical daily_facts.xlsx averages to roll over.
+    mismatched_emps = {
+        p["employee_no"]
+        for p in people
+        if p["pool"] != "office"
+        and p["employee_no"] in configured_shops
+        and configured_shops[p["employee_no"]] != p["home_shop"]
+    }
+    if mismatched_emps:
+        try:
+            recent_rows = load_shifts(
+                (as_of - timedelta(days=21)).isoformat(),
+                (as_of + timedelta(days=6)).isoformat(),
+            )
+        except Exception:
+            recent_rows = []
+        recent_by_emp = {}
+        for r in recent_rows:
+            emp_r = str(r.get("employee_no") or "").strip()
+            sc_r = str(r.get("shop_code") or "").strip()
+            txt_r = str(r.get("shift_text") or "").strip()
+            if emp_r in mismatched_emps and sc_r and txt_r and not is_leave_text(txt_r):
+                recent_by_emp.setdefault(emp_r, Counter())[sc_r] += 1
+        for p in people:
+            emp_id = p["employee_no"]
+            if emp_id not in mismatched_emps:
+                continue
+            cfg_shop = configured_shops[emp_id]
+            rcnt = recent_by_emp.get(emp_id)
+            if rcnt and (rcnt.get(cfg_shop, 0) / sum(rcnt.values())) >= 0.50:
+                p["home_shop"] = cfg_shop
+                p["pool"] = pool_for_shop(cfg_shop) or p["pool"]
+                rest_usual = [s for s in (p.get("usual_shops") or []) if s != cfg_shop]
+                p["usual_shops"] = [cfg_shop, *rest_usual][:3]
 
     people.sort(key=lambda p: (p["pool"], p["home_shop"], p["is_pt"], p["employee_no"]))
     return people
