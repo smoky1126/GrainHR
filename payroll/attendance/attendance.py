@@ -279,9 +279,9 @@ def time_verify(book, data2, shop_name, col_lists, facts=None, by_name=None):
                             time2 = re.findall(r'-(\d{1,2}:\d{1,2})', str(time_work))
                             if len(time1) > 0 and len(time2) > 0:
                                 str_verify = ''
-                                # 排班表里上班打卡和下班打卡
+                                # 排班表里上班打卡和下班打卡（多段跨店更取首段上班、尾段收工）
                                 time11 = datetime.strptime('2020-01-01 {}'.format(time1[0]), '%Y-%m-%d %H:%M')
-                                time22 = datetime.strptime('2020-01-01 {}'.format(time2[0]), '%Y-%m-%d %H:%M')
+                                time22 = datetime.strptime('2020-01-01 {}'.format(time2[-1]), '%Y-%m-%d %H:%M')
                                 book11 = book11.reset_index(drop=True)
                                 # 对每一天的打卡记录进行处理
                                 list11 = list(book11.iloc[0, :].values)  # 打卡时间、位置

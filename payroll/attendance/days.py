@@ -275,16 +275,21 @@ def scheduled_hours(roster_cell, overtime=0, early_minutes=0):
     Overtime is already in half hours. Early leave is in minutes and is taken off
     in the same half-hour steps shown as 已補.
     """
-    total = 0.0
+    total_mins = 0
     found = False
     for match in SHIFT.finditer(_text(roster_cell)):
-        start, end = [part.strip() for part in match.group(0).split("-")]
-        amount = half_hour_units(start, end)
-        if amount:
-            total += amount
-            found = True
-    if not found:
+        start_s, end_s = [part.strip() for part in match.group(0).split("-")]
+        s_m = _minutes(start_s)
+        e_m = _minutes(end_s)
+        if s_m is None or e_m is None or e_m == s_m:
+            continue
+        if e_m < s_m:
+            e_m += 24 * 60
+        total_mins += (e_m - s_m)
+        found = True
+    if not found or total_mins <= 0:
         return ""
+    total = ((total_mins + 15) // 30) / 2
     try:
         extra = float(overtime or 0)
     except (TypeError, ValueError):

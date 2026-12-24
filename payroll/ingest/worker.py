@@ -668,37 +668,130 @@ def _import_daka(info, force):
 
 
 def _import_rosters(info, force):
-    """Read roster workbooks that changed. Unchanged shops stay as stored.
+    """Read roster workbooks that changed, automatically merging GrainHR `roster.db` cells
+    (and Auto-Office Mon-Fri + HK Bank Holidays) on top of Google Sheets cell-by-cell.
 
-    Returns (changed, names). names is None the first time a month is read.
-    The copy script saves every shop again on each run, so a new file does not
-    mean new shifts; names holds only the people whose cells differ.
+    - Shops with shifts in `roster.db` (e.g. Retail & 4 shop bakeries) always preserve
+      GrainHR edits over Apps Script Google Sheet exports, while seamlessly merging partial
+      transition months (e.g. Dec 1-27 from Google Sheets + Dec 28-31 from `roster.db`).
+    - Shops with zero `roster.db` entries (e.g. factory shops managed in Sheets)
+      stay 100% on Google Sheets unchanged.
     """
     del force
     from datetime import date as date_cls
+    from pathlib import Path
     from payroll.attendance.today import cells_from_book, roster_files
+    from payroll.core.config import roster_sources
 
     day = date_cls(info["year"], info["month"], 1)
     _info, found, missing = roster_files(day)
     ready = store.roster_ready(info["key"])
-    to_read = found if not ready else [item for item in found if store.file_changed(item[1])]
+
+    db_stamp = ""
+    use_hybrid = os.environ.get("PAYROLL_DEMO") != "1"
+    if use_hybrid:
+        try:
+            from payroll.roster.store import roster_month_stamp
+            db_stamp = roster_month_stamp(info["year"], info["month"])
+        except Exception:
+            db_stamp = ""
+    db_changed = bool(db_stamp and store.meta_get(f"roster_db_stamp:{info['key']}") != db_stamp)
+
+    found_by_shop = {shop: (path, sheet) for shop, path, sheet in found}
+    pattern_by_shop = {shop: pattern for _folder, pattern, shop in roster_sources()}
+
+    shops_to_check = []
+    seen_s = set()
+    for shop, path, _sheet in found:
+        if not ready or store.file_changed(path) or db_changed:
+            shops_to_check.append(shop)
+            seen_s.add(shop)
+    if use_hybrid and (not ready or db_changed):
+        for shop in pattern_by_shop:
+            if shop not in seen_s:
+                shops_to_check.append(shop)
+                seen_s.add(shop)
+
     _note_roster_built(info, found)
-    if not to_read:
+    if not shops_to_check:
         return False, set()
+
     store.meta_set(f"roster_wait:{info['key']}", "1")
     old = store.load_roster(info["key"]) or []
     new_rows = []
     read_shops = set()
     failed = list(missing)
-    for shop, path, sheet in to_read:
+
+    cached_staff_list = None
+    cached_month_shifts = None
+    if use_hybrid:
         try:
-            new_rows.extend(cells_from_book(path, sheet, shop))
+            from payroll.roster.io import active_staff_roster
+            from payroll.roster.store import load_month_shifts
+            cached_staff_list = active_staff_roster(
+                ref_year=info["year"],
+                ref_month=info["month"],
+                lookback_months=3,
+                week_start=day,
+            )
+            cached_month_shifts = load_month_shifts(info["year"], info["month"])
+        except Exception:
+            cached_staff_list = None
+            cached_month_shifts = None
+
+    for shop in shops_to_check:
+        g_entry = found_by_shop.get(shop)
+        g_path = g_entry[0] if g_entry else None
+        sheet = g_entry[1] if g_entry else info["sheet"]
+        pattern = pattern_by_shop.get(shop)
+        file_name = pattern.format(year=info["year"], mon=info["month_token"]) if pattern else f"{shop}_{info['year']}_{info['month_token']}"
+
+        used_overlay = False
+        if use_hybrid and cached_staff_list is not None:
+            try:
+                from payroll.attendance.rosters import locate_roster, roster_copy_dirs
+                from payroll.roster.io import build_hybrid_shop_workbook
+                raw_google = locate_roster(shop, file_name, roster_copy_dirs()) or g_path
+                xlsx_bytes, merged_cells, used_overlay = build_hybrid_shop_workbook(
+                    info,
+                    shop,
+                    google_path=raw_google,
+                    staff_list=cached_staff_list,
+                    month_shifts=cached_month_shifts,
+                )
+                if used_overlay and xlsx_bytes:
+                    target_dir = Path(info["rosters"]) / shop
+                    target_dir.mkdir(parents=True, exist_ok=True)
+                    target_path = target_dir / f"{file_name}.xlsx"
+                    tmp = target_path.with_suffix(".tmp.xlsx")
+                    tmp.write_bytes(xlsx_bytes)
+                    tmp.replace(target_path)
+                    new_rows.extend(merged_cells or [])
+                    read_shops.add(shop)
+                    store.mark_file(target_path, "roster")
+                    if g_path is not None and g_path != target_path:
+                        store.mark_file(g_path, "roster")
+                    if raw_google is not None and raw_google not in {target_path, g_path}:
+                        store.mark_file(raw_google, "roster")
+                    failed = [m for m in failed if str(m) != file_name]
+                    continue
+            except Exception:
+                used_overlay = False
+
+        if g_path is None:
+            continue
+        try:
+            new_rows.extend(cells_from_book(g_path, sheet, shop))
         except (OSError, ValueError, KeyError, zipfile.BadZipFile):
-            failed.append(path.name)
+            failed.append(g_path.name)
             continue
         read_shops.add(shop)
-        store.mark_file(path, "roster")
-        _mirror_roster(info, shop, path)
+        store.mark_file(g_path, "roster")
+        _mirror_roster(info, shop, g_path)
+
+    if db_stamp:
+        store.meta_set(f"roster_db_stamp:{info['key']}", db_stamp)
+
     if not read_shops:
         _save_roster_report(info, failed)
         return False, set()

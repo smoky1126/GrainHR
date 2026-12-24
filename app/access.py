@@ -2,12 +2,17 @@
 
 from payroll.core.access import can_see_pay, visible_books
 from payroll.core.labels import BOOKS
-from payroll.core.settings import role_for
+from payroll.core.settings import allowed_shops_for, role_for
 
 
 def current_role():
     from app.auth import active_user
     return role_for(active_user())
+
+
+def allowed_shops():
+    from app.auth import active_user
+    return allowed_shops_for(active_user())
 
 
 def see_pay(book_or_group):

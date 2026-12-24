@@ -538,6 +538,17 @@ def role_for(username):
     return "hr" if load().get("private") else "admin"
 
 
+def allowed_shops_for(username):
+    """Explicit list of shop_codes a scoped `roster_manager` user is permitted to schedule."""
+    row = _user_row(username)
+    raw = row.get("shops")
+    if isinstance(raw, str):
+        return [raw.strip()] if raw.strip() else []
+    if isinstance(raw, (list, tuple)):
+        return [str(x).strip() for x in raw if str(x).strip()]
+    return []
+
+
 _actor_provider = None
 
 

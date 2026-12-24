@@ -17,10 +17,18 @@ def _pages():
     # names as the menu and drop these titles when a page is refreshed.
     from app.access import current_role, see_pay
 
+    role = current_role()
+    if role == "roster_manager":
+        return {
+            "日常": [
+                st.Page("screens/roster.py", title="更表排班", icon=":material/edit_calendar:", default=True),
+            ],
+        }
+
     daily_pages = [
         st.Page("screens/today.py", title="今日出勤", icon=":material/today:", default=True),
     ]
-    if current_role() in {"admin", "hr"}:
+    if role in {"admin", "hr"}:
         daily_pages.append(st.Page("screens/roster.py", title="更表排班", icon=":material/edit_calendar:"))
 
     hr_pages = [

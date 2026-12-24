@@ -13,7 +13,7 @@ import zipfile
 import pandas as pd
 import streamlit as st
 
-from app.access import current_role
+from app.access import allowed_shops, current_role
 from app.components.cards import page_header
 from app.views.roster_ai_ui import (
     open_balances_dialog,
@@ -32,11 +32,13 @@ from payroll.roster.image import (
 )
 from payroll.roster.io import (
     active_staff_roster,
+    build_blank_month_template_bytes,
     build_shop_workbook_bytes,
     format_whatsapp_shop_week,
     full_week_dates,
     import_month_from_inbox,
     next_week_monday,
+    office_default_shift_for_day,
     parse_shift_cell,
     publish_to_roster_inbox,
     short_shop_token,
@@ -47,10 +49,13 @@ from payroll.roster.store import (
     copy_week,
     is_leave_text,
     load_month_shifts,
+    load_office_schedule_config,
     load_shifts,
     load_shop_rules,
     parse_shift_legs,
+    pool_for_shop,
     pool_shops,
+    save_office_schedule_config,
     shift_hours,
     shift_ot_delta,
     summarize_month_by_employee,
@@ -415,8 +420,15 @@ def _special_shift_dialog(pool, week_dates, pool_people, pool_shop_list, focus_s
 
 
 def page_roster():
-    if current_role() not in {"admin", "hr"}:
-        st.error("沒有權限。此功能只限管理員及人事部使用。")
+    role = current_role()
+    if role not in {"admin", "hr", "roster_manager"}:
+        st.error("沒有權限。此功能只限管理員、人事部及獲授權排班經理使用。")
+        return
+
+    is_scoped_mgr = role == "roster_manager"
+    mgr_shops = allowed_shops() if is_scoped_mgr else []
+    if is_scoped_mgr and not mgr_shops:
+        st.error("尚未為此帳戶設定可管理分店（company.toml `shops`），請聯絡管理員。")
         return
 
     from app.context import _context
@@ -431,27 +443,17 @@ def page_roster():
     primary_date = week_dates[3]
     primary_info = parse_month(f"{primary_date.year:04d}-{primary_date.month:02d}")
 
-    page_header(
-        "更表排班",
-        _week_title(monday),
-        purpose="直接在表格點格子揀更時間、放假或調店，改完即時自動儲存；上方即睇每日人數。",
-    )
-
-    # Row 1: Department + Week navigation
-    top_l, top_r = st.columns([1.6, 1.8], vertical_alignment="center")
     pool_keys = [k for k, _ in _POOLS]
     pool_labels = dict(_POOLS)
-    if "roster-pool" not in st.session_state:
-        st.session_state["roster-pool"] = "retail"
-    pool = top_l.segmented_control(
-        "部門",
-        options=pool_keys,
-        format_func=lambda k: pool_labels[k],
-        label_visibility="collapsed",
-        key="roster-pool",
-    ) or "retail"
 
-    with top_r:
+    if is_scoped_mgr:
+        mgr_scope_labels = "、".join(shop_label(c) or c for c in mgr_shops)
+        page_header(
+            f"更表排班 · {mgr_scope_labels}",
+            _week_title(monday),
+            purpose="直接點表格揀全職／兼職班次或放假，選完即時自動儲存並同步出糧。",
+        )
+        pool = pool_for_shop(mgr_shops[0]) or "production"
         w1, w2, w3 = st.columns([1, 1.1, 1])
         if w1.button("⬅️ 上星期", key="mom-prev-wk", width="stretch"):
             st.session_state["roster-monday"] = (monday - timedelta(days=7)).isoformat()
@@ -462,8 +464,38 @@ def page_roster():
         if w3.button("下星期 ➡️", key="mom-next-wk", width="stretch"):
             st.session_state["roster-monday"] = (monday + timedelta(days=7)).isoformat()
             st.rerun()
+        all_pool_shop_list = [(c, lbl) for c, lbl in pool_shops(pool) if c in set(mgr_shops)]
+    else:
+        page_header(
+            "更表排班",
+            _week_title(monday),
+            purpose="直接在表格點格子揀更時間、放假或調店，改完即時自動儲存；上方即睇每日人數。",
+        )
+        # Row 1: Department + Week navigation
+        top_l, top_r = st.columns([1.6, 1.8], vertical_alignment="center")
+        if "roster-pool" not in st.session_state:
+            st.session_state["roster-pool"] = "retail"
+        pool = top_l.segmented_control(
+            "部門",
+            options=pool_keys,
+            format_func=lambda k: pool_labels[k],
+            label_visibility="collapsed",
+            key="roster-pool",
+        ) or "retail"
 
-    all_pool_shop_list = pool_shops(pool)
+        with top_r:
+            w1, w2, w3 = st.columns([1, 1.1, 1])
+            if w1.button("⬅️ 上星期", key="mom-prev-wk", width="stretch"):
+                st.session_state["roster-monday"] = (monday - timedelta(days=7)).isoformat()
+                st.rerun()
+            if w2.button("📅 回下星期", key="mom-next-target", width="stretch"):
+                st.session_state["roster-monday"] = next_week_monday().isoformat()
+                st.rerun()
+            if w3.button("下星期 ➡️", key="mom-next-wk", width="stretch"):
+                st.session_state["roster-monday"] = (monday + timedelta(days=7)).isoformat()
+                st.rerun()
+
+        all_pool_shop_list = pool_shops(pool)
     if not all_pool_shop_list:
         st.info("尚未設定此部門的分店。")
         return
@@ -481,7 +513,11 @@ def page_roster():
     # Separate Production cleanly into Shop Bakeries vs each central 3F unit (for both viewing & exporting!)
     prod_group = None
     group_title_short = pool_labels[pool].split(" ")[-1]
-    if pool == "production":
+    if is_scoped_mgr:
+        pool_shop_list = all_pool_shop_list
+        prod_group = all_pool_shop_list[0][0]
+        group_title_short = shop_label(prod_group) or prod_group
+    elif pool == "production":
         subgroups = _production_subgroups(all_pool_shop_list)
         if len(subgroups) > 1:
             sub_opts = [k for k, _, _ in subgroups]
@@ -563,7 +599,7 @@ def page_roster():
         shown_people = pool_people
 
     # Row 3: Simple one-click action buttons (AI Smart Schedule for Retail & Shop Bakeries + Copy + Visiting + JPEG + Preview)
-    ai_enabled = (pool == "retail") or (pool == "production" and prod_group == "shops")
+    ai_enabled = (not is_scoped_mgr) and ((pool == "retail") or (pool == "production" and prod_group == "shops"))
     ai_panel_key = f"roster-ai-panel-open-{pool}" if pool != "retail" else "roster-ai-panel-open"
     ai_task_key = f"roster-ai-task-{pool}-{monday.isoformat()}" if pool != "retail" else f"roster-ai-task-{monday.isoformat()}"
     ai_task_id = st.session_state.get(ai_task_key)
@@ -592,8 +628,18 @@ def page_roster():
         else:
             st.info("上星期暫未有排班資料（或這星期已排好）。可按最下方「更多工具 → 匯入本月現有更表」。")
 
-    if b2.button("➕ 調他店同事／自訂時間", width="stretch", key=f"mom-special-{group_slug}-{focus_shop or 'all'}"):
-        _special_shift_dialog(pool, week_dates, all_pool_people, all_pool_shop_list, focus_shop)
+    if b2.button(
+        "➕ 自訂時間／特別更" if is_scoped_mgr else "➕ 調他店同事／自訂時間",
+        width="stretch",
+        key=f"mom-special-{group_slug}-{focus_shop or 'all'}",
+    ):
+        _special_shift_dialog(
+            pool,
+            week_dates,
+            pool_people if is_scoped_mgr else all_pool_people,
+            pool_shop_list if is_scoped_mgr else all_pool_shop_list,
+            focus_shop,
+        )
 
     jpeg_title = (
         f"{shop_label(focus_shop) or focus_shop} · 每週更表"
@@ -718,6 +764,26 @@ def page_roster():
                     on_click="ignore",
                     key=f"mom-dl-pdf-{group_slug}-{monday.isoformat()}",
                 )
+            # 1-Click Monthly Google-Sheet-Ready Excel Template Generator (especially for 3/F factory shops)
+            if not is_scoped_mgr and pool in {"production", "retail"} and focus_shop:
+                with st.container(border=True):
+                    st.caption(f"📅 **產生月度空白更表範本（Google Sheets 格式）** — 自動更新日期、標示香港公眾假期，並只載入最新在職全職及兼職同事：")
+                    t_c1, t_c2, t_c3 = st.columns([1, 1, 2], vertical_alignment="bottom")
+                    next_m_y = primary_date.year + (1 if primary_date.month == 12 else 0)
+                    next_m_m = 1 if primary_date.month == 12 else (primary_date.month + 1)
+                    tpl_y = t_c1.number_input("年份", min_value=2025, max_value=2030, value=next_m_y, step=1, key=f"tpl-y-{group_slug}")
+                    tpl_m = t_c2.number_input("月份", min_value=1, max_value=12, value=next_m_m, step=1, key=f"tpl-m-{group_slug}")
+                    tpl_info = parse_month(f"{int(tpl_y):04d}-{int(tpl_m):02d}")
+                    tpl_fname = f"{focus_shop}_roaster_{int(tpl_y)}_{tpl_info['month_token']}.xlsx"
+                    t_c3.download_button(
+                        f"⬇️ 下載 {shop_label(focus_shop) or focus_shop} {int(tpl_y)}年{int(tpl_m)}月 空白範本 (.xlsx)",
+                        data=lambda: build_blank_month_template_bytes(int(tpl_y), int(tpl_m), focus_shop),
+                        file_name=tpl_fname,
+                        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                        width="stretch",
+                        on_click="ignore",
+                        key=f"tpl-dl-{group_slug}-{int(tpl_y)}-{int(tpl_m)}",
+                    )
             st.caption("👇 高清更表圖片預覽（手機上可直接長按圖片儲存或轉發 WhatsApp）：")
             st.image(_make_jpeg(), width="stretch", alt=jpeg_title)
             wa_shop = focus_shop or st.selectbox(
@@ -739,6 +805,36 @@ def page_roster():
 
     if ai_enabled and st.session_state.get(ai_panel_key, False):
         render_roster_ai_panel(week_dates, pool_people, pool_shop_list, staff_df, pool=pool, panel_key=ai_panel_key)
+
+    # Office (11F): Automatic Mon-Fri + HK Bank Holidays schedule (only click cells to mark leave/half-day exceptions!)
+    office_cfg = None
+    if pool == "office":
+        office_cfg = load_office_schedule_config()
+        st.info(
+            "寫字樓自動跟 **星期一至五固定工時、六日休假及香港銀行公眾假期**，唔使每週手動排更；"
+            "出糧系統會自動讀取（未滿試用期同事嘅公眾假期扣薪亦會自動計算）。"
+            "只需喺下方點格記錄 **年假／病假／無薪假／生日假／半日假** 即可。",
+            title="🏢 寫字樓自動銀行假期模式",
+        )
+        with st.expander(f"⚙️ 設定寫字樓同事固定上班時間（預設 {office_cfg['default_shift']}）", expanded=False):
+            oc1, oc2 = st.columns([2, 1], vertical_alignment="bottom")
+            new_def = oc1.text_input("寫字樓預設工時", value=office_cfg["default_shift"], key="office-def-shift")
+            cur_ov = dict(office_cfg.get("staff_overrides") or {})
+            edited_ov = {}
+            for op in pool_people:
+                emp_o = op["employee_no"]
+                val_o = st.text_input(
+                    f"{op['display_name']}（留空則跟預設 {new_def.strip() or '09:00-18:00'}）",
+                    value=cur_ov.get(emp_o, ""),
+                    placeholder="例如：08:00-17:00",
+                    key=f"office-ov-{emp_o}",
+                )
+                if val_o.strip():
+                    edited_ov[emp_o] = val_o.strip()
+            if oc2.button("💾 儲存固定工時", type="primary", width="stretch", key="office-save-cfg"):
+                save_office_schedule_config(default_shift=new_def, staff_overrides=edited_ov)
+                st.toast("✅ 已儲存寫字樓固定工時設定！")
+                st.rerun()
 
     # Live 7-day headcount strip directly above the editable chart!
     st.html(render_headcount_strip_html(week_dates, week_shifts, focus_shop=focus_shop))
@@ -809,6 +905,9 @@ def page_roster():
             row_dict = {"同事": name_cell}
             for col_name, d in zip(day_cols, week_dates):
                 srow = by_key.get((emp, d.isoformat()))
+                if pool == "office" and (not srow or not str(srow.get("shift_text") or "").strip()):
+                    auto_txt = office_default_shift_for_day(emp, d, office_cfg=office_cfg)
+                    srow = {"shop_code": home, "shift_text": auto_txt, "split_shop": "", "split_end": ""}
                 cell = _cell_display(srow, focus_shop, home, multi_shop)
                 row_dict[col_name] = cell
                 if cell:
@@ -832,28 +931,29 @@ def page_roster():
                                 2,
                             )
 
-            # 3 separate summary columns in exact order: 1. 本週時數 | 2. 累計補鐘 | 3. 剩餘休假
+            # 3 separate summary columns for Admin/HR; scoped managers see 本週時數 only (no private HR balances)
             row_dict["本週時數"] = f"{int(wk_hrs)}h" if wk_hrs == int(wk_hrs) else f"{wk_hrs:g}h"
-            if person["is_pt"]:
-                row_dict["累計補鐘"] = "—"
-                row_dict["剩餘休假"] = "—"
-            elif pool in {"retail", "production"} and emp in retail_balances and retail_balances[emp].get("rest_remaining") is not None:
-                b = retail_balances[emp]
-                rem = round(float(b["rest_remaining"]) - wk_rest, 1)
-                ot_b = round(float(b.get("ot_balance") or 0.0), 1)
-                ot_a = round(ot_b + wk_ot_delta, 1)
-                if abs(ot_a - ot_b) >= 0.05:
-                    row_dict["累計補鐘"] = f"{ot_b:+g}→{ot_a:+g}h"
-                elif abs(ot_a) >= 0.05:
-                    row_dict["累計補鐘"] = f"{ot_a:+g}h"
+            if not is_scoped_mgr:
+                if person["is_pt"]:
+                    row_dict["累計補鐘"] = "—"
+                    row_dict["剩餘休假"] = "—"
+                elif pool in {"retail", "production"} and emp in retail_balances and retail_balances[emp].get("rest_remaining") is not None:
+                    b = retail_balances[emp]
+                    rem = round(float(b["rest_remaining"]) - wk_rest, 1)
+                    ot_b = round(float(b.get("ot_balance") or 0.0), 1)
+                    ot_a = round(ot_b + wk_ot_delta, 1)
+                    if abs(ot_a - ot_b) >= 0.05:
+                        row_dict["累計補鐘"] = f"{ot_b:+g}→{ot_a:+g}h"
+                    elif abs(ot_a) >= 0.05:
+                        row_dict["累計補鐘"] = f"{ot_a:+g}h"
+                    else:
+                        row_dict["累計補鐘"] = "0h"
+                    row_dict["剩餘休假"] = f"{int(rem)}日" if rem == int(rem) else f"{rem:g}日"
                 else:
-                    row_dict["累計補鐘"] = "0h"
-                row_dict["剩餘休假"] = f"{int(rem)}日" if rem == int(rem) else f"{rem:g}日"
-            else:
-                st_info = month_stats.get(emp, {})
-                rest_days = st_info.get("rest_days", 0)
-                row_dict["累計補鐘"] = "—"
-                row_dict["剩餘休假"] = f"已休{rest_days}日"
+                    st_info = month_stats.get(emp, {})
+                    rest_days = st_info.get("rest_days", 0)
+                    row_dict["累計補鐘"] = "—"
+                    row_dict["剩餘休假"] = f"已休{rest_days}日"
             records.append(row_dict)
 
         grid_df = pd.DataFrame(records)
@@ -862,9 +962,12 @@ def page_roster():
         col_cfg = {
             "同事": st.column_config.TextColumn("同事", pinned=True, width="medium"),
             "本週時數": st.column_config.TextColumn("本週時數", width="small"),
-            "累計補鐘": st.column_config.TextColumn("累計補鐘", width="small"),
-            "剩餘休假": st.column_config.TextColumn("剩餘休假", width="small"),
         }
+        disabled_cols = ["同事", "本週時數"]
+        if not is_scoped_mgr:
+            col_cfg["累計補鐘"] = st.column_config.TextColumn("累計補鐘", width="small")
+            col_cfg["剩餘休假"] = st.column_config.TextColumn("剩餘休假", width="small")
+            disabled_cols.extend(["累計補鐘", "剩餘休假"])
         for col_name in day_cols:
             col_cfg[col_name] = st.column_config.SelectboxColumn(
                 col_name,
@@ -879,7 +982,7 @@ def page_roster():
             key=editor_key,
             hide_index=True,
             num_rows="fixed",
-            disabled=["同事", "本週時數", "累計補鐘", "剩餘休假"],
+            disabled=disabled_cols,
             column_config=col_cfg,
             width="stretch",
             height=min(680, 44 + len(records) * 38),
@@ -888,7 +991,9 @@ def page_roster():
             alt=f"{pool_labels[pool]} 每週排班表",
         )
 
-    # Quiet Admin / Payroll Sync Drawer at the bottom
+    # Quiet Admin / Payroll Sync Drawer at the bottom (hidden from scoped shop/3F managers)
+    if is_scoped_mgr:
+        return
     more = st.expander(f"⚙️ 更多工具（AI 排班規矩／待補鐘結餘／匯入 Google Sheets／下載 Excel／發佈 {primary_info['key']}）", on_change="rerun")
     if more.open:
         with more:

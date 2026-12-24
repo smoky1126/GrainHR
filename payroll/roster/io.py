@@ -19,12 +19,14 @@ import pandas as pd
 from payroll.attendance.rosters import locate_roster, roster_copy_dirs
 from payroll.core.config import home as payroll_home
 from payroll.core.config import roster_sources
-from payroll.core.names import match_roster_name
+from payroll.core.holidays import holiday_days
+from payroll.core.names import _office_names, chinese, match_roster_name
 from payroll.core.settings import code_for_shop, locations, name_aliases, shop_label
 from payroll.roster.store import (
     bulk_upsert_shifts,
     is_leave_text,
     load_month_shifts,
+    load_office_schedule_config,
     load_shifts,
     month_weeks,
     parse_shift_legs,
@@ -327,7 +329,40 @@ def parse_shift_cell(raw_text, current_shop, pool):
         return "", "", "", ""
     if is_leave_text(text):
         return text, current_shop, "", ""
-    # Mid-day split shift e.g. '09:45-13:00/TW-21:45' or '08:45-15:15/wc -20:45'
+    # Multi-leg explicit format: '11:15-14:30 / WC 14:30-17:30 / HKU 17:30-20:45' or '11:15-15:00 / JD 15:00-20:45'
+    if "/" in text:
+        parts = [p.strip() for p in text.split("/") if p.strip()]
+        if len(parts) >= 2:
+            m1 = _SHIFT_RE.search(parts[0])
+            if m1:
+                base_shift = re.sub(r"\s+", "", m1.group(1))
+                # Leg 2: either 'WC 14:30-17:30' or legacy 'WC-17:30'
+                m2_full = re.match(r"^([A-Za-z0-9_]+)\s+(\d{1,2}:\d{2}\s*-\s*\d{1,2}:\d{2})$", parts[1])
+                m2_short = re.match(r"^([A-Za-z0-9_]+)\s*-?\s*(\d{1,2}:\d{2})?$", parts[1])
+                if m2_full:
+                    s2 = resolve_shop_from_token(m2_full.group(1), pool)
+                    e2 = re.sub(r"\s+", "", m2_full.group(2)).split("-")[1]
+                elif m2_short:
+                    s2 = resolve_shop_from_token(m2_short.group(1), pool)
+                    e2 = (m2_short.group(2) or "").strip()
+                else:
+                    s2, e2 = "", ""
+                if s2 and s2 != current_shop:
+                    split_end = e2
+                    if len(parts) >= 3 and e2:
+                        m3_full = re.match(r"^([A-Za-z0-9_]+)\s+(\d{1,2}:\d{2}\s*-\s*\d{1,2}:\d{2})$", parts[2])
+                        m3_short = re.match(r"^([A-Za-z0-9_]+)\s*-?\s*(\d{1,2}:\d{2})$", parts[2])
+                        if m3_full:
+                            s3 = resolve_shop_from_token(m3_full.group(1), pool) or current_shop
+                            e3 = re.sub(r"\s+", "", m3_full.group(2)).split("-")[1]
+                            split_end = f"{e2}|{s3}:{e3}"
+                        elif m3_short:
+                            s3 = resolve_shop_from_token(m3_short.group(1), pool) or current_shop
+                            e3 = m3_short.group(2).strip()
+                            split_end = f"{e2}|{s3}:{e3}"
+                    return base_shift, current_shop, s2, split_end
+                return base_shift, current_shop, "", ""
+    # Legacy mid-day split shift e.g. '09:45-13:00/TW-21:45' or '08:45-15:15/wc -20:45'
     sp = _SPLIT_RE.search(text)
     if sp:
         base_shift = re.sub(r"\s+", "", sp.group(1))
@@ -484,12 +519,19 @@ def format_cell_for_shop(row, target_shop):
 
     if shop == target_shop:
         legs = parse_shift_legs(row)
-        if len(legs) >= 3:
-            segs = [shift_text]
-            for l_shop, _ls, le in legs[1:]:
+        if len(legs) >= 2:
+            # Explicit leg ranges ('11:15-14:30 / WC 14:30-17:30 / HKU 17:30-20:45') ensure BOTH
+            # days.py (summing SHIFT regex matches) and attendance.py (time1[0]..time2[-1]) parse exact hours.
+            segs = [f"{legs[0][1]}-{legs[0][2]}"]
+            for l_shop, ls, le in legs[1:]:
                 tok = short_shop_token(l_shop)
-                segs.append(f"{tok}-{le}" if le else tok)
-            return "/".join(segs), shift_hours(shift_text, split_end)
+                if ls and le:
+                    segs.append(f"{tok} {ls}-{le}")
+                elif le:
+                    segs.append(f"{tok}-{le}")
+                else:
+                    segs.append(tok)
+            return " / ".join(segs), shift_hours(shift_text, split_end)
         if split_shop and split_end:
             tok = short_shop_token(split_shop)
             return f"{shift_text}/{tok}-{split_end}", shift_hours(shift_text, split_end)
@@ -624,6 +666,299 @@ def build_shop_workbook_bytes(info, shop_code, shifts, staff_list=None):
     wb.save(buf)
     wb.close()
     return buf.getvalue()
+
+
+def office_default_shift_for_day(employee_no, day_date, *, office_cfg=None):
+    """Return Office (11F) default cell for `day_date`: Sat/Sun or HK Bank Holiday -> '休假',
+    else the employee's configured Mon-Fri shift (default '09:00-18:00')."""
+    if day_date.weekday() >= 5:
+        return "休假"
+    bank_hols = set(holiday_days(day_date.year, day_date.month, "admin"))
+    if day_date in bank_hols:
+        return "休假"
+    cfg = office_cfg if isinstance(office_cfg, dict) else load_office_schedule_config()
+    overrides = cfg.get("staff_overrides") or {}
+    emp = str(employee_no or "").strip()
+    return str(overrides.get(emp) or cfg.get("default_shift") or "09:00-18:00").strip()
+
+
+def _office_roster_label(person):
+    """Prefer company.toml `[office_names]` English label for Office staff so attendance/pay match."""
+    office_map = {chinese(k): v for k, v in _office_names().items()}
+    zh_key = chinese(person.get("name_zh") or "")
+    if zh_key and zh_key in office_map:
+        return office_map[zh_key]
+    return str(person.get("roster_hint") or person.get("roster_name") or person.get("name_zh") or person.get("employee_no") or "").strip()
+
+
+def _render_workbook_from_cell_map(info, shop_code, ordered_keys, name_by_key, cell_map, *, highlight_holidays=False):
+    """Render a GrainHR/datapro-compatible monthly Excel workbook from `(key, iso) -> (cell_txt, hrs)`."""
+    year, month, token, sheet_name = info["year"], info["month"], info["month_token"], info["sheet"]
+    last_day = calendar.monthrange(year, month)[1]
+    label = shop_label(shop_code) or shop_code
+    book_kind = "admin" if pool_for_shop(shop_code) == "office" else "bg"
+    hol_set = set(holiday_days(year, month, book_kind)) if highlight_holidays else set()
+
+    wb = Workbook()
+    ws_ref = wb.active
+    ws_ref.title = "Time Shift"
+    ws_ref.append(["Store", label])
+    ws_ref.append(["Staff Name", "Work Time"])
+    for key in ordered_keys:
+        ws_ref.append([name_by_key.get(key, key), ""])
+
+    ws = wb.create_sheet(sheet_name)
+    ws.append(["本年:", year, None, "本月:", token, "-", token])
+    ws.append(["Period:", datetime(year, month, 1), "-", datetime(year, month, last_day)])
+    ws.cell(3, 1, "")
+
+    header_fill = PatternFill("solid", fgColor="F3ECE1")
+    date_fill = PatternFill("solid", fgColor="FAF7F2")
+    hol_fill = PatternFill("solid", fgColor="FCE8E6")
+    bold = Font(bold=True)
+    hol_font = Font(bold=True, color="B3261E")
+    center = Alignment(horizontal="center", vertical="center")
+
+    weeks = month_weeks(year, month)
+    row_cursor = 4
+    for w_idx, week in enumerate(weeks):
+        ws.cell(row_cursor, 1, label).font = bold
+        ws.cell(row_cursor, 2, f"營業時間（第 {w_idx + 1} 週）")
+        for c in range(1, 17):
+            ws.cell(row_cursor, c).fill = header_fill
+        row_cursor += 1
+
+        for d_idx, d in enumerate(week):
+            col = 2 + d_idx * 2
+            is_h = bool(d is not None and d in hol_set)
+            fill_use = hol_fill if is_h else date_fill
+            if d is not None:
+                cell = ws.cell(row_cursor, col, datetime(d.year, d.month, d.day))
+                cell.number_format = "dd/mm"
+                cell.font = hol_font if is_h else bold
+                cell.alignment = center
+            ws.cell(row_cursor, col).fill = fill_use
+            ws.cell(row_cursor, col + 1).fill = fill_use
+        ws.cell(row_cursor, 16, "").fill = date_fill
+        if w_idx == 0:
+            ws.cell(row_cursor, 17, "上月剩餘休假")
+            ws.cell(row_cursor, 18, "當月休假")
+            ws.cell(row_cursor, 21, "上月剩餘年假")
+        row_cursor += 1
+
+        ws.cell(row_cursor, 1, "Name").font = bold
+        for d_idx, wd in enumerate(_WEEKDAYS_EN):
+            col = 2 + d_idx * 2
+            d = week[d_idx]
+            is_h = bool(d is not None and d in hol_set)
+            c = ws.cell(row_cursor, col, f"{wd} (PH)" if is_h else wd)
+            c.alignment = center
+            if is_h:
+                c.font = hol_font
+            ws.cell(row_cursor, col + 1, "時數").alignment = center
+        tot_hdr = ws.cell(row_cursor, 16, "週總時數")
+        tot_hdr.font = bold
+        tot_hdr.alignment = center
+        row_cursor += 1
+
+        for key in ordered_keys:
+            ws.cell(row_cursor, 1, name_by_key.get(key, key))
+            week_tot_hrs = 0.0
+            for d_idx, d in enumerate(week):
+                col = 2 + d_idx * 2
+                if d is None:
+                    continue
+                txt, hrs = cell_map.get((key, d.isoformat()), ("", 0.0))
+                if txt:
+                    ws.cell(row_cursor, col, txt).alignment = center
+                ws.cell(row_cursor, col + 1, hrs if hrs else 0).alignment = center
+                week_tot_hrs += float(hrs or 0.0)
+            tot_c = ws.cell(row_cursor, 16, round(week_tot_hrs, 2))
+            tot_c.font = bold
+            tot_c.alignment = center
+            if w_idx == 0:
+                ws.cell(row_cursor, 17, 0)
+                ws.cell(row_cursor, 18, 0)
+                ws.cell(row_cursor, 21, 0)
+            row_cursor += 1
+
+    ws.column_dimensions["A"].width = 20
+    for c in range(2, 16):
+        ws.column_dimensions[get_column_letter(c)].width = 18 if c % 2 == 0 else 6
+    ws.column_dimensions["P"].width = 10
+
+    buf = BytesIO()
+    wb.save(buf)
+    wb.close()
+    return buf.getvalue()
+
+
+def build_blank_month_template_bytes(year, month, shop_code, *, staff_list=None):
+    """Generate a clean Google-Sheets-ready monthly .xlsx template for `shop_code` with exact
+    Mon-Sun dates, highlighted HK public holidays, and active (non-resigned, non-expired) staff."""
+    from payroll.core.config import parse_month
+
+    info = parse_month(f"{int(year):04d}-{int(month):02d}")
+    first_day = date(int(year), int(month), 1)
+    people = staff_list
+    if people is None:
+        people = active_staff_roster(
+            ref_year=int(year),
+            ref_month=int(month),
+            lookback_months=3,
+            week_start=first_day,
+        )
+    shop_people = [p for p in people if p.get("home_shop") == shop_code]
+    shop_people.sort(key=lambda p: (bool(p.get("is_pt")), str(p.get("employee_no") or "")))
+    ordered_keys = [p["employee_no"] for p in shop_people]
+    name_by_key = {p["employee_no"]: p["roster_name"] for p in shop_people}
+    return _render_workbook_from_cell_map(
+        info,
+        shop_code,
+        ordered_keys,
+        name_by_key,
+        {},
+        highlight_holidays=True,
+    )
+
+
+def build_hybrid_shop_workbook(info, shop_code, *, google_path=None, staff_list=None, month_shifts=None):
+    """Merge Google Sheet roster cells with GrainHR `roster.db` cells cell-by-cell (`roster.db` wins).
+
+    - For Office (`11F`): auto-synthesizes Mon-Fri default hours (with per-staff overrides) + Sat/Sun
+      & HK Bank Holidays off, overlaid by any Google Sheet leave exceptions and then `roster.db` overrides.
+    - For Shops / Bakeries: starts from `google_path` (preserving e.g. Dec 1-27 & mid-month leavers),
+      then overlays every shift stored in `roster.db` for `(year, month)` on top.
+    - Returns `(xlsx_bytes, merged_today_cells, has_system_overlay)` where `has_system_overlay` is True
+      when `roster.db` (or auto-office) contributed shifts for this shop in this month.
+    """
+    from payroll.attendance.today import cells_from_book
+
+    year, month = int(info["year"]), int(info["month"])
+    last_day = calendar.monthrange(year, month)[1]
+    first_day = date(year, month, 1)
+    pool = pool_for_shop(shop_code)
+    is_office_shop = pool == "office"
+
+    all_people = staff_list
+    if all_people is None:
+        all_people = active_staff_roster(
+            ref_year=year,
+            ref_month=month,
+            lookback_months=3,
+            week_start=first_day,
+        )
+    by_emp = {p["employee_no"]: p for p in all_people}
+    aliases = name_aliases()
+
+    if month_shifts is None:
+        month_shifts = load_month_shifts(year, month)
+
+    # 1. Determine whether `roster.db` has any shifts relevant to `shop_code` in this month
+    db_cells = {}
+    db_names = {}
+    for row in month_shifts or []:
+        emp = str(row.get("employee_no") or "").strip()
+        iso = str(row.get("work_date") or "").strip()[:10]
+        if not emp or not iso:
+            continue
+        cell_txt, hrs = format_cell_for_shop(row, shop_code)
+        if not cell_txt:
+            continue
+        db_cells[(emp, iso)] = (cell_txt, hrs)
+        if emp in by_emp:
+            db_names[emp] = _office_roster_label(by_emp[emp]) if is_office_shop else by_emp[emp]["roster_name"]
+        elif row.get("roster_name"):
+            db_names[emp] = str(row["roster_name"])
+
+    has_office_staff = is_office_shop and any(p.get("pool") == "office" for p in all_people)
+    has_system_overlay = bool(db_cells) or has_office_staff
+    if not has_system_overlay:
+        return None, None, False
+
+    # 2. Seed baseline cells: Office -> auto Mon-Fri + HK Bank Holidays; Other shops -> Google Sheet
+    merged_map = {}
+    name_by_key = {}
+    ordered_keys = []
+
+    def _ensure_key(key, display_nm):
+        if key not in name_by_key:
+            name_by_key[key] = display_nm
+            ordered_keys.append(key)
+
+    if is_office_shop:
+        office_cfg = load_office_schedule_config()
+        office_people = [p for p in all_people if p.get("pool") == "office"]
+        for p in office_people:
+            emp = p["employee_no"]
+            disp = _office_roster_label(p)
+            _ensure_key(emp, disp)
+            leave_dt = _as_date(p.get("leave_date"))
+            for day_num in range(1, last_day + 1):
+                d = date(year, month, day_num)
+                if leave_dt is not None and d > leave_dt:
+                    continue
+                stxt = office_default_shift_for_day(emp, d, office_cfg=office_cfg)
+                merged_map[(emp, d.isoformat())] = (stxt, 0.0 if is_leave_text(stxt) else shift_hours(stxt))
+
+    # Overlay Google Sheet cells (for Shops: baseline for unscheduled days like Dec 1-27;
+    # for Office: preserves historical leave/half-day exceptions from Google Sheet before roster.db!)
+    if google_path is not None and Path(google_path).is_file():
+        try:
+            gs_rows = cells_from_book(Path(google_path), info["sheet"], shop_code)
+        except Exception:
+            gs_rows = []
+        shop_lbl = shop_label(shop_code) or shop_code
+        for gr in gs_rows:
+            raw_nm = str(gr.get("name") or "").strip()
+            iso = str(gr.get("date") or "").strip()[:10]
+            rtxt = str(gr.get("roster") or "").strip()
+            if not raw_nm or not iso or not rtxt:
+                continue
+            if raw_nm in {shop_lbl, shop_code, "Name"}:
+                continue
+            matched = _match_person(raw_nm, all_people, aliases)
+            if matched is not None:
+                key = matched["employee_no"]
+                # Preserve exact Google Sheet name for this person so historical DAKA/pay matching stays identical
+                if key not in name_by_key:
+                    _ensure_key(key, raw_nm)
+            else:
+                key = f"__raw__:{raw_nm}"
+                _ensure_key(key, raw_nm)
+            if is_office_shop:
+                # Only let Google Sheet override auto-office if it's an exception (leave or non-standard shift)
+                # or for an unmapped historical person!
+                if key.startswith("__raw__:") or is_leave_text(rtxt) or rtxt != merged_map.get((key, iso), ("", 0.0))[0]:
+                    hrs = 0.0 if is_leave_text(rtxt) else shift_hours(rtxt)
+                    merged_map[(key, iso)] = (rtxt, hrs)
+            else:
+                hrs = 0.0 if is_leave_text(rtxt) else shift_hours(rtxt)
+                merged_map[(key, iso)] = (rtxt, hrs)
+
+    # 3. Ensure all active home staff for `shop_code` are present, then overlay `roster.db` cells on top!
+    for p in all_people:
+        if p.get("home_shop") == shop_code:
+            emp = p["employee_no"]
+            disp = _office_roster_label(p) if is_office_shop else p["roster_name"]
+            _ensure_key(emp, disp)
+
+    for (emp, iso), (ctxt, hrs) in db_cells.items():
+        _ensure_key(emp, db_names.get(emp, emp))
+        merged_map[(emp, iso)] = (ctxt, hrs)
+
+    xlsx_bytes = _render_workbook_from_cell_map(info, shop_code, ordered_keys, name_by_key, merged_map)
+    today_cells = [
+        {
+            "shop": shop_code,
+            "name": name_by_key.get(key, key),
+            "date": iso,
+            "roster": ctxt,
+        }
+        for (key, iso), (ctxt, _hrs) in sorted(merged_map.items())
+        if ctxt
+    ]
+    return xlsx_bytes, today_cells, True
 
 
 def publish_to_roster_inbox(info, shop_codes, *, dest_root=None, staff_list=None):

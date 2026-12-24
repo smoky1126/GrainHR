@@ -1035,3 +1035,89 @@ def save_avoid_pairs(pool, pairs, *, who=""):
         db.close()
     snapshot_if_due()
     return [tuple(x) for x in cleaned]
+
+
+_OFFICE_CFG_KEY = "__office_config__"
+
+
+def load_office_schedule_config():
+    """Return Office (11F) automatic Mon-Fri schedule settings (default shift + per-staff overrides)."""
+    default = {"default_shift": "09:00-18:00", "staff_overrides": {}}
+    db = _connect()
+    try:
+        row = db.execute(
+            "SELECT rules_json FROM roster_rules WHERE pool = 'office' AND shop_code = ?",
+            (_OFFICE_CFG_KEY,),
+        ).fetchone()
+    finally:
+        db.close()
+    if row and row["rules_json"]:
+        try:
+            saved = json.loads(row["rules_json"])
+        except Exception:
+            saved = {}
+        if isinstance(saved, dict):
+            ds = normalize_shift_text(saved.get("default_shift") or "") or "09:00-18:00"
+            ov = {}
+            for k, v in (saved.get("staff_overrides") or {}).items():
+                ek = str(k or "").strip()
+                ev = normalize_shift_text(v or "")
+                if ek and ev:
+                    ov[ek] = ev
+            return {"default_shift": ds, "staff_overrides": ov}
+    return default
+
+
+def save_office_schedule_config(*, default_shift="09:00-18:00", staff_overrides=None, who=""):
+    """Persist Office (11F) default Mon-Fri shift & per-staff hour overrides in roster.db."""
+    ds = normalize_shift_text(default_shift or "") or "09:00-18:00"
+    ov = {}
+    for k, v in (staff_overrides or {}).items():
+        ek = str(k or "").strip()
+        ev = normalize_shift_text(v or "")
+        if ek and ev and ev != ds:
+            ov[ek] = ev
+    payload = {"default_shift": ds, "staff_overrides": ov}
+    now = _now()
+    user = who or actor() or "user"
+    db = _connect()
+    try:
+        db.execute(
+            """
+            INSERT INTO roster_rules(pool, shop_code, rules_json, updated_at, updated_by)
+            VALUES('office', ?, ?, ?, ?)
+            ON CONFLICT(pool, shop_code) DO UPDATE SET
+                rules_json = excluded.rules_json,
+                updated_at = excluded.updated_at,
+                updated_by = excluded.updated_by
+            """,
+            (_OFFICE_CFG_KEY, json.dumps(payload, ensure_ascii=False), now, user),
+        )
+        db.commit()
+    finally:
+        db.close()
+    snapshot_if_due()
+    return payload
+
+
+def roster_month_stamp(year, month):
+    """Lightweight fingerprint of `roster.db` for (year, month) so payroll ingest detects edits."""
+    start = date(int(year), int(month), 1).isoformat()
+    last = calendar.monthrange(int(year), int(month))[1]
+    end = date(int(year), int(month), last).isoformat()
+    db = _connect()
+    try:
+        srow = db.execute(
+            "SELECT COUNT(*) AS cnt, COALESCE(MAX(updated_at), '') AS ts FROM shifts WHERE work_date >= ? AND work_date <= ?",
+            (start, end),
+        ).fetchone()
+        orow = db.execute(
+            "SELECT COALESCE(updated_at, '') AS ts FROM roster_rules WHERE pool = 'office' AND shop_code = ?",
+            (_OFFICE_CFG_KEY,),
+        ).fetchone()
+    finally:
+        db.close()
+    cnt = int(srow["cnt"] or 0) if srow else 0
+    ts = str(srow["ts"] or "") if srow else ""
+    ots = str(orow["ts"] or "") if orow else ""
+    return f"{cnt}|{ts}|{ots}"
