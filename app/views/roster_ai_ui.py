@@ -235,6 +235,7 @@ def render_roster_ai_panel(week_dates, pool_people, pool_shop_list, staff_df, *,
     task_key = f"roster-ai-task-{pool_norm}-{week_start.isoformat()}" if is_prod else f"roster-ai-task-{week_start.isoformat()}"
     last_req_key = f"roster-ai-last-req-{pool_norm}-{week_start.isoformat()}"
     cached_imgs_key = f"roster-ai-cached-imgs-{pool_norm}-{week_start.isoformat()}"
+    notes_key = f"ai-notes-{pool_norm}-{week_start.isoformat()}"
     note_storage_key = f"production:{week_start.isoformat()}" if is_prod else week_start.isoformat()
 
     # For production, strictly scope AI scheduling to the 4 shop bakeries (3F central kitchen & pastry untouched!)
@@ -577,6 +578,8 @@ def render_roster_ai_panel(week_dates, pool_people, pool_shop_list, staff_df, *,
             if auto_applied:
                 if a1.button("✅ 完成並收起面板", type="primary", width="stretch", key=f"ai-done-close-{task_id}"):
                     clear_roster_ai_job(task_id)
+                    save_week_note(note_storage_key, "")
+                    st.session_state.pop(notes_key, None)
                     st.session_state.pop(task_key, None)
                     st.session_state[panel_key] = False
                     st.rerun()
@@ -606,6 +609,8 @@ def render_roster_ai_panel(week_dates, pool_people, pool_shop_list, staff_df, *,
                             )
                         except Exception:
                             pass
+                    save_week_note(note_storage_key, "")
+                    st.session_state.pop(notes_key, None)
                     clear_roster_ai_job(task_id)
                     st.session_state.pop(task_key, None)
                     st.session_state.pop(last_req_key, None)
@@ -614,6 +619,9 @@ def render_roster_ai_panel(week_dates, pool_people, pool_shop_list, staff_df, *,
                     st.rerun()
             if a2.button("🔄 重新生成", width="stretch", key=f"ai-regen-{task_id}"):
                 clear_roster_ai_job(task_id)
+                if auto_applied:
+                    save_week_note(note_storage_key, "")
+                    st.session_state.pop(notes_key, None)
                 st.session_state.pop(task_key, None)
                 st.rerun()
 
@@ -695,7 +703,7 @@ def render_roster_ai_panel(week_dates, pool_people, pool_shop_list, staff_df, *,
                 inact_txt = "、".join(f"**{p['display_name']}**（{p['inactive_reason']}）" for p in inactive_prev)
                 st.caption(f"⏸️ 暫不自動排班：{inact_txt}（續約／復工後會自動恢復，或可直接在主表格手動排班）。")
 
-        st.caption("💡 主表格手動填入的特別假期，以及下方特別要求都會自動記住，重新生成唔使重打。")
+        st.caption("💡 主表格手動填入的特別假期，以及每輪已套用的意見都會自動存入「本週 AI 修正紀錄」；新一輪直接輸入新改動即可，唔使重複打。")
 
         # Photo / marked-up roster import (e.g. printed or screenshot roster with red-pen edits from manager)
         with st.container(border=True):
@@ -795,11 +803,21 @@ def render_roster_ai_panel(week_dates, pool_people, pool_shop_list, staff_df, *,
                     st.toast("已清除本週 AI 修正紀錄。")
                     st.rerun()
 
-        notes_key = f"ai-notes-{pool_norm}-{week_start.isoformat()}"
         if notes_key not in st.session_state:
-            st.session_state[notes_key] = load_week_note(note_storage_key)
+            saved_draft = load_week_note(note_storage_key)
+            recorded_notes = {str(h.get("note") or "").strip()[:300] for h in fb_history if str(h.get("note") or "").strip()}
+            if saved_draft and saved_draft.strip()[:300] in recorded_notes:
+                save_week_note(note_storage_key, "")
+                st.session_state[notes_key] = ""
+            else:
+                st.session_state[notes_key] = saved_draft
+        notes_label = (
+            f"🗣️ 本輪新要求／陳小姐新意見（過往 {len(fb_history)} 輪已存於上方紀錄，呢度直接輸入今輪新改動）"
+            if fb_history
+            else "🗣️ 本輪特別要求／陳小姐意見（套用後會自動存入修正紀錄，唔會遺失）"
+        )
         notes = st.text_area(
-            "🗣️ 本輪特別要求／陳小姐意見（自動儲存，配合上方修正紀錄累積記住）",
+            notes_label,
             placeholder=(
                 "例如：星期三張師傅想放假；星期五灣仔餅房加多 1 個幫手；星期六楊師傅返半日 07:00-11:30…"
                 if is_prod

@@ -34,6 +34,7 @@ from payroll.roster.store import (
     is_leave_text,
     load_avoid_pairs,
     load_shifts,
+    save_week_note,
     load_shop_rules,
     load_week_feedback_history,
     normalize_shift_text,
@@ -2704,6 +2705,10 @@ def submit_roster_ai_job(
                         )
                     except Exception:
                         pass
+                try:
+                    save_week_note(hist_key, "")
+                except Exception:
+                    pass
             else:
                 res["auto_applied"] = False
                 res["applied_count"] = 0
