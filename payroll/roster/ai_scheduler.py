@@ -13,6 +13,7 @@ from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, timedelta
 import json
+import re
 import threading
 import time
 import uuid
@@ -485,19 +486,21 @@ Return STRICT JSON ONLY:
   "notes_parsed_zh": ["如同時有文字備註，簡短列出已讀懂的要求"]
 }"""
 
-INCREMENTAL_REFINE_SYSTEM = """You are an expert Hong Kong bakery roster scheduler performing an INCREMENTAL MODIFICATION on an EXISTING weekly roster (`current_schedule`) based on the manager's latest feedback (`new_instructions` and/or uploaded marked-up roster photos/PDFs) AND all earlier feedback rounds (`previous_rounds`).
+INCREMENTAL_REFINE_SYSTEM = """You are an expert Hong Kong bakery roster scheduler performing a SURGICAL INCREMENTAL MODIFICATION on an EXISTING weekly roster (`current_schedule`) based ONLY on the manager's latest feedback (`new_instructions` and/or uploaded marked-up roster photos/PDFs).
 
-CORE PRINCIPLE — BOSS OVERRIDE + MINIMAL TARGETED EDITS (DO NOT RESHUFFLE FROM SCRATCH!):
-- BOSS OVERRIDE (HIGHEST PRIORITY): The manager is the boss and OVERPOWERS ALL scheduling rules! Every explicit shift, shop transfer, leave, or deletion she requested (in `new_instructions` or marked on uploaded photos) MUST be applied verbatim — even if it overrides cross-shop history, polarity locks, newcomer training locks, `PM -> AM` rules, streak limits, avoid-pairs, locked special leaves, or daily headcount targets. NEVER refuse, dilute, or revert a cell she explicitly asked for!
-- Preserve EVERY cell of `current_schedule` that is NOT affected by the manager's new feedback or knock-on coverage fixes.
-- Remember all constraints and fixes from `previous_rounds` so you NEVER undo what the manager already corrected in earlier iterations!
-- After applying the manager's exact changes verbatim, make ONLY the minimum necessary knock-on adjustments on OTHER non-boss cells so operational rules stay as healthy as possible:
-  1. Every shop meets its daily minimum headcount, >= 1 AM opener (for retail) or required early 06:00 slots (for production), and required PM closers.
-  2. Retail ONLY: Avoid creating a Night -> Morning (`PM -> AM`) turnaround on non-boss cells (`AM -> PM` IS allowed).
-  3. On non-boss knock-on moves, keep staff within their `home_shop` or `cross_shop_history` (and allowed polarities).
-  4. Never modify `locked_special_leaves` (年假/病假/勞工假/生日假) or `boss_locked_cells` unless the manager explicitly asked to change them.
-  5. Keep consecutive workdays <= 6 whenever possible, keep multi-day rests consecutive when practical, and respect soft `avoid_pairs`.
-  6. Never schedule inactive/unreported PT staff unless the manager explicitly asks.
+CORE PRINCIPLE — STRICT SURGICAL SCOPE + BOSS OVERRIDE (ONLY CHANGE WHAT WAS ASKED!):
+1. ONLY CHANGE WHAT WAS ASKED: Edit ONLY the specific staff member(s), date(s), and shop(s) explicitly requested in `new_instructions` (or explicitly marked on uploaded photos).
+   - **NEVER touch, rebalance, "improve", or "fix" ANY unrelated staff member or ANY other shop that the manager did NOT mention!**
+   - Even if you notice a pre-existing issue in another shop (e.g. another store has 1 PM closer, extra headcount, a 7-day streak, or unbalanced rest days), **DO NOT TOUCH IT** — the main roster page already flags those separately for the manager.
+   - If the manager says "only change X" / "淨係改 X" / "只改 X" / "其餘照舊", do NOT touch ANY other colleague at all!
+   - The ONLY time you may make a knock-on adjustment to a second unmentioned colleague is when the manager's edit *directly* breaks opening/closing coverage at the **exact same shop on the exact same date** (and the manager did NOT say "only change X").
+2. BOSS OVERRIDE (HIGHEST PRIORITY): The manager is the boss and OVERPOWERS ALL scheduling rules! Every explicit shift, shop transfer, leave, or deletion she requested (in `new_instructions` or marked on uploaded photos) MUST be applied verbatim — even if it overrides cross-shop history, polarity locks, newcomer training locks, `PM -> AM` rules, streak limits, avoid-pairs, locked special leaves, or daily headcount targets. NEVER refuse, dilute, or revert a cell she explicitly asked for!
+3. RESPECT EARLIER ROUNDS (`previous_rounds`): Remember what was already agreed in earlier rounds so you NEVER undo earlier corrections.
+4. For any unavoidable same-shop same-day knock-on cover on a non-boss cell:
+   - Avoid creating a Night -> Morning (`PM -> AM`) turnaround on non-boss cells (`AM -> PM` IS allowed).
+   - Keep staff within their `home_shop` or `cross_shop_history` (and allowed polarities).
+   - Never modify `locked_special_leaves` (年假/病假/勞工假/生日假) or `boss_locked_cells` unless explicitly asked.
+   - Never schedule inactive/unreported PT staff unless explicitly asked.
 
 Use ONLY `employee_no` from `staff`, `shop_code` from `shops`, and ISO dates from `dates`.
 Normalize working shifts to `HH:MM-HH:MM` (24h). For half-day splits across two shops, set `shop_code` to shop 1, `shift_text` to leg 1, `split_shop` to shop 2, `split_end` to final end time. For leave, use standard labels (`休假`, `年假`, `病假`, `勞工假`, `生日假`, `無薪假`).
@@ -1104,6 +1107,18 @@ def refine_schedule_with_ai(
         "new_instructions": str(user_instructions or "").strip(),
     }
 
+    # Snapshot pre-existing violations BEFORE Turn 1 so we NEVER trigger an auto-repair pass
+    # on pre-existing issues in unrelated shops that the manager did NOT ask to touch!
+    before_val = validator(
+        existing_shifts,
+        week_dates=week_dates,
+        staff_profiles=staff_profiles,
+        locked_cells={},
+        shop_rules=shop_rules,
+        holiday_ctx=holiday_ctx,
+    )
+    before_crit_set = set(before_val.get("critical") or [])
+
     _stage("步驟 1/2：Google AI (gemini-helium) 正根據上輪更表、修正紀錄及新意見進行精準微調…")
     res1 = call_vertex_ai(
         system_instruction=INCREMENTAL_REFINE_SYSTEM,
@@ -1157,19 +1172,29 @@ def refine_schedule_with_ai(
         holiday_ctx=holiday_ctx,
     )
 
+    # Only run auto-repair if Turn 1 ITSELF introduced brand-new critical violations AND the user
+    # did not explicitly ask for a strict "only change X / don't touch others" surgical edit!
+    new_criticals = [c for c in (val.get("critical") or []) if c not in before_crit_set]
+    strict_only_req = bool(
+        re.search(
+            r"(?:\bonly\b|淨係|只改|只需要改|只要改|只調|唔好郁其他|不要改其他|其餘照舊|其他照舊|其他唔好郁)",
+            str(user_instructions or ""),
+            re.I,
+        )
+    )
     retried = False
-    if val["critical"]:
-        _stage("步驟 2/2：偵測到人手／連更衝突，正自動請 AI 最小幅度補位修復（保留主管全部指定修改）…")
+    if new_criticals and not strict_only_req:
+        _stage("步驟 2/2：偵測到今輪改動造成人手／連更衝突，正自動做最小幅度補位修復（唔會郁其他分店）…")
         repair_payload = dict(base_payload)
         repair_payload["current_schedule"] = _schedule_matrix(patched_shifts)
         repair_payload["boss_locked_cells"] = [
             f"{e}@{d}:{r['shop_code']}:{r['shift_text']}" for (e, d), r in sorted(boss_locked.items())
         ]
-        repair_payload["repair_required_violations"] = val["critical"]
+        repair_payload["repair_required_violations"] = new_criticals
         repair_payload["new_instructions"] = (
-            "Your previous incremental edits produced these hard-rule violations. "
-            "Fix ONLY these violations by adjusting OTHER non-boss cells. "
-            "NEVER modify or revert any cell listed in `boss_locked_cells` (the manager's explicit decisions overpower all rules)."
+            "Your previous incremental edits introduced ONLY these new hard-rule violations. "
+            "Fix ONLY these newly introduced violations at the affected shop/date using OTHER non-boss cells. "
+            "NEVER touch any unrelated shop or pre-existing issue elsewhere, and NEVER modify or revert any cell in `boss_locked_cells`."
         )
         try:
             res2 = call_vertex_ai(

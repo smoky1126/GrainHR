@@ -1564,6 +1564,78 @@ class TestRetailAIRoster(unittest.TestCase):
         self.assertEqual(sc2_view["critical"], [])
         self.assertGreaterEqual(sc2_view["other_shop_critical_count"], 1)
 
+    def test_incremental_refine_never_triggers_repair_on_preexisting_other_shop_violation(self):
+        """Editing one staff member's hours in Shop 1 must NOT trigger Turn-2 auto-repair
+        for a pre-existing violation in Shop 2, leaving Shop 2 100% untouched."""
+        from datetime import timedelta
+        from payroll.roster.ai_scheduler import run_retail_ai_schedule
+        from payroll.roster.store import bulk_upsert_shifts
+
+        sc1 = self.s1
+        sc2 = self.s2 if self.s2 != sc1 else "S2_Retail"
+        week = [date(2026, 12, 28) + timedelta(days=i) for i in range(7)]
+        rules = {
+            sc1: {
+                "min_weekday": 2, "min_sat": 2, "min_sun": 2, "min_ph": 2,
+                "weekday_slots": [{"role": "am", "time": "08:15-17:45"}, {"role": "pm", "time": "11:15-20:45"}],
+                "sat_slots": [{"role": "am", "time": "08:15-17:45"}, {"role": "pm", "time": "11:15-20:45"}],
+                "sun_slots": [{"role": "am", "time": "08:15-17:45"}, {"role": "pm", "time": "11:15-20:45"}],
+                "ph_slots": [{"role": "am", "time": "08:15-17:45"}, {"role": "pm", "time": "11:15-20:45"}],
+            },
+            sc2: {
+                "min_weekday": 2, "min_sat": 2, "min_sun": 2, "min_ph": 2,
+                "weekday_slots": [{"role": "am", "time": "08:15-17:45"}, {"role": "pm", "time": "11:45-21:15"}],
+                "sat_slots": [{"role": "am", "time": "08:15-17:45"}, {"role": "pm", "time": "11:45-21:15"}],
+                "sun_slots": [{"role": "am", "time": "08:15-17:45"}, {"role": "pm", "time": "11:45-21:15"}],
+                "ph_slots": [{"role": "am", "time": "08:15-17:45"}, {"role": "pm", "time": "11:45-21:15"}],
+            },
+        }
+        people = [
+            {"employee_no": "S1A", "roster_name": "OneA", "display_name": "OneA", "pool": "retail", "home_shop": sc1, "is_pt": False},
+            {"employee_no": "S1B", "roster_name": "OneB", "display_name": "OneB", "pool": "retail", "home_shop": sc1, "is_pt": False},
+            {"employee_no": "S2A", "roster_name": "TwoA", "display_name": "TwoA", "pool": "retail", "home_shop": sc2, "is_pt": False},
+        ]
+        # Seed sc2 with a pre-existing critical gap (no PM closer on Mon) while sc1 is fine
+        seed = []
+        for d in week:
+            iso = d.isoformat()
+            seed.append({"employee_no": "S1A", "roster_name": "OneA", "pool": "retail", "home_shop": sc1, "work_date": iso, "shop_code": sc1, "shift_text": "08:15-17:45", "note": "ai"})
+            seed.append({"employee_no": "S1B", "roster_name": "OneB", "pool": "retail", "home_shop": sc1, "work_date": iso, "shop_code": sc1, "shift_text": "11:15-20:45", "note": "ai"})
+            seed.append({"employee_no": "S2A", "roster_name": "TwoA", "pool": "retail", "home_shop": sc2, "work_date": iso, "shop_code": sc2, "shift_text": "08:15-17:45", "note": "ai"})
+        bulk_upsert_shifts(seed)
+
+        call_count = [0]
+
+        def fake_transport(_url, _token, _body):
+            call_count[0] += 1
+            resp = {
+                "edits": [
+                    {"employee_no": "S1B", "work_date": week[0].isoformat(), "shop_code": sc1, "shift_text": "12:15-21:45", "reason_zh": "只改 OneB 週一時段"},
+                ],
+                "changes_summary_zh": ["OneB 12-28 改為 12:15-21:45"],
+                "verdict_zh": "只微調了 OneB 1 格。",
+            }
+            return 200, {"candidates": [{"content": {"parts": [{"text": json.dumps(resp, ensure_ascii=False)}]}, "finishReason": "STOP"}]}
+
+        res = run_retail_ai_schedule(
+            week,
+            people,
+            user_instructions="only switch OneB working hours on 12/28 to 12:15-21:45",
+            refine_existing=True,
+            selected_shops=[sc1, sc2],
+            shop_rules=rules,
+            enable_ai_review=False,
+            cfg={"project": "test-proj", "location": "global", "model": "gemini-helium"},
+            transport=fake_transport,
+        )
+        # Must NOT fire Turn 2 auto-repair for sc2's pre-existing gap!
+        self.assertEqual(call_count[0], 1)
+        self.assertFalse(res["retried"])
+        self.assertEqual(res["changed_cell_count"], 1)
+        by_ed = {(s["employee_no"], s["work_date"]): s for s in res["shifts"]}
+        self.assertEqual(by_ed[("S1B", week[0].isoformat())]["shift_text"], "12:15-21:45")
+        self.assertEqual(by_ed[("S2A", week[0].isoformat())]["shift_text"], "08:15-17:45")
+
 
 if __name__ == "__main__":
     unittest.main()
