@@ -1430,6 +1430,84 @@ class TestRetailAIRoster(unittest.TestCase):
         by_e = {r["employee_no"]: r["shift_text"] for r in db_rows}
         self.assertEqual(by_e["R301"], "08:15-17:45")
 
+    def test_boss_photo_override_overpowers_all_rules_and_cannot_be_reverted(self):
+        """Manager's explicit photo edits overpower PM->AM, cross-shop history, and repair passes."""
+        from datetime import timedelta
+        from io import BytesIO
+        from PIL import Image
+        from payroll.roster.ai_scheduler import run_retail_ai_schedule
+        from payroll.roster.store import bulk_upsert_shifts
+
+        buf = BytesIO()
+        Image.new("RGB", (80, 60), color=(255, 255, 255)).save(buf, format="PNG")
+        png_bytes = buf.getvalue()
+
+        sc1 = self.s1
+        sc2 = self.s2 if self.s2 != sc1 else self.s1
+        week = [date(2026, 12, 28) + timedelta(days=i) for i in range(7)]
+        rules = {
+            s: {
+                "min_weekday": 1, "min_sat": 1, "min_sun": 1, "min_ph": 1,
+                "weekday_slots": [{"role": "am", "time": "08:15-17:45"}, {"role": "pm", "time": "11:45-21:15"}],
+                "sat_slots": [{"role": "am", "time": "08:15-17:45"}, {"role": "pm", "time": "11:45-21:15"}],
+                "sun_slots": [{"role": "am", "time": "08:15-17:45"}, {"role": "pm", "time": "11:45-21:15"}],
+                "ph_slots": [{"role": "am", "time": "08:15-17:45"}, {"role": "pm", "time": "11:45-21:15"}],
+            }
+            for s in {sc1, sc2}
+        }
+        people = [
+            {"employee_no": "B01", "roster_name": "BossPick", "display_name": "BossPick", "pool": "retail", "home_shop": sc1, "is_pt": False},
+            {"employee_no": "B02", "roster_name": "PeerOne", "display_name": "PeerOne", "pool": "retail", "home_shop": sc1, "is_pt": False},
+        ]
+        # B01 works PM on Mon; boss explicitly overrides Tue to AM at sc2 (PM->AM + non-history shop!)
+        bulk_upsert_shifts([
+            {"employee_no": "B01", "roster_name": "BossPick", "pool": "retail", "home_shop": sc1, "work_date": week[0].isoformat(), "shop_code": sc1, "shift_text": "11:45-21:15", "note": "ai"},
+            {"employee_no": "B02", "roster_name": "PeerOne", "pool": "retail", "home_shop": sc1, "work_date": week[0].isoformat(), "shop_code": sc1, "shift_text": "08:15-17:45", "note": "ai"},
+            {"employee_no": "B01", "roster_name": "BossPick", "pool": "retail", "home_shop": sc1, "work_date": week[1].isoformat(), "shop_code": sc1, "shift_text": "11:45-21:15", "note": "ai"},
+            {"employee_no": "B02", "roster_name": "PeerOne", "pool": "retail", "home_shop": sc1, "work_date": week[1].isoformat(), "shop_code": sc1, "shift_text": "08:15-17:45", "note": "ai"},
+        ])
+
+        turn = [0]
+
+        def fake_boss_transport(_url, _token, _body):
+            turn[0] += 1
+            if turn[0] == 1:
+                resp = {
+                    "edits": [
+                        {"employee_no": "B01", "work_date": week[1].isoformat(), "shop_code": sc2, "shift_text": "08:15-17:45", "reason_zh": "陳小姐親筆指定"},
+                    ],
+                    "changes_summary_zh": ["BossPick 12-29 按陳小姐指定改為早更"],
+                }
+            else:
+                # Even if repair turn tried to revert B01 back to PM, code strips boss_locked edits!
+                resp = {
+                    "edits": [
+                        {"employee_no": "B01", "work_date": week[1].isoformat(), "shop_code": sc1, "shift_text": "11:45-21:15", "reason_zh": "should be stripped"},
+                        {"employee_no": "B02", "work_date": week[1].isoformat(), "shop_code": sc1, "shift_text": "11:45-21:15", "reason_zh": "cover pm"},
+                    ],
+                    "changes_summary_zh": [],
+                }
+            return 200, {"candidates": [{"content": {"parts": [{"text": json.dumps(resp, ensure_ascii=False)}]}, "finishReason": "STOP"}]}
+
+        res = run_retail_ai_schedule(
+            week,
+            people,
+            reference_images=[{"bytes": png_bytes, "filename": "boss.png", "mime_type": "image/png"}],
+            image_mode="rebalance",
+            refine_existing=True,
+            selected_shops=list(rules.keys()),
+            shop_rules=rules,
+            enable_ai_review=False,
+            cfg={"project": "test-proj", "location": "global", "model": "gemini-helium"},
+            transport=fake_boss_transport,
+        )
+        by_ed = {(s["employee_no"], s["work_date"]): s for s in res["shifts"]}
+        # Boss's explicit AM + sc2 override is preserved verbatim (never blocked or reverted!)
+        self.assertEqual(by_ed[("B01", week[1].isoformat())]["shift_text"], "08:15-17:45")
+        self.assertEqual(by_ed[("B01", week[1].isoformat())]["shop_code"], sc2)
+        # And PM->AM on boss's explicit cell is NOT flagged as a critical violation!
+        self.assertFalse(any("夜轉早" in c for c in res["critical_violations"]))
+
 
 if __name__ == "__main__":
     unittest.main()

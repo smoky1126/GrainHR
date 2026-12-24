@@ -141,6 +141,7 @@ def _seed_locked_and_constraints(ctx, locked_cells):
         can_set = (emp, iso) not in ctx.hard_locked or bool(item.get("override"))
         if emp in by_emp and iso in iso_to_idx and sc in shop_rules and shift_hours(stxt, split_end) > 0 and can_set:
             ctx.pt_blocked.discard((emp, iso))
+            ctx.departed_cells.discard((emp, iso))
             ctx.put(emp, iso, sc, stxt, split_shop=split_shop, split_end=split_end, lock=True)
 
     for item in constraints.get("extra_headcount") or []:
