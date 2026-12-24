@@ -249,6 +249,47 @@ class TestVertexAndRubrics(unittest.TestCase):
         self.assertEqual(len(calls), 2)
         self.assertEqual(res["model"], "gemini-4-hydrogen")
 
+    def test_truncated_json_max_tokens_auto_retries_with_low_thinking(self):
+        seen_bodies = []
+
+        def fake_truncated(_url, _token, body):
+            seen_bodies.append(body)
+            if len(seen_bodies) == 1:
+                return 200, {
+                    "candidates": [
+                        {
+                            "finishReason": "MAX_TOKENS",
+                            "content": {"parts": [{"text": '{"edits": [{"employee_no": "101"'}]},
+                        }
+                    ],
+                    "usageMetadata": {"thoughtsTokenCount": 14000},
+                }
+            return 200, {
+                "candidates": [
+                    {
+                        "finishReason": "STOP",
+                        "content": {"parts": [{"text": '{"edits": [], "ok": true}'}]},
+                    }
+                ]
+            }
+
+        res = call_vertex_ai(
+            system_instruction="sys",
+            user_prompt="hi",
+            expect_json=True,
+            max_output_tokens=16384,
+            thinking_level="MEDIUM",
+            cfg={"project": "demo", "location": "global", "model": "gemini-helium", "fallback_model": ""},
+            transport=fake_truncated,
+        )
+        self.assertEqual(len(seen_bodies), 2)
+        # First attempt bumps maxOutputTokens to >=32768 for MEDIUM thinking
+        self.assertGreaterEqual(seen_bodies[0]["generationConfig"]["maxOutputTokens"], 32768)
+        # Retry switches to LOW thinking and raises maxOutputTokens further
+        self.assertEqual(seen_bodies[1]["generationConfig"]["thinkingConfig"]["thinkingLevel"], "LOW")
+        self.assertGreaterEqual(seen_bodies[1]["generationConfig"]["maxOutputTokens"], 49152)
+        self.assertTrue(res["parsed"]["ok"])
+
 
 class TestHiringStoreAndJobs(unittest.TestCase):
     def setUp(self):

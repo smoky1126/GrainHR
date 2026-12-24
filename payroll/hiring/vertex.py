@@ -337,10 +337,14 @@ def call_vertex_ai(
     token, _source = ("test-token", "test") if transport is not None else get_gcp_access_token(cfg)
     parts = [{"text": user_prompt}, *(list(inline_parts) if inline_parts else [])]
 
+    eff_max_tokens = int(max_output_tokens or 16384)
+    if str(thinking_level or "").upper() in {"MEDIUM", "HIGH"}:
+        eff_max_tokens = max(eff_max_tokens, 32768)
+
     def _build_body(t_level=None, t_budget=None, max_tok=None):
         gen_cfg = {
             "temperature": float(temperature),
-            "maxOutputTokens": int(max_tok or max_output_tokens or 16384),
+            "maxOutputTokens": int(max_tok or eff_max_tokens),
         }
         if expect_json:
             gen_cfg["responseMimeType"] = "application/json"
@@ -388,16 +392,20 @@ def call_vertex_ai(
             body = _build_body()
             status, payload = post_fn(url, token, body)
 
-    # If the model burned the entire output budget on internal thoughts (empty answer + MAX_TOKENS),
-    # automatically retry once with LOW thinking / capped budget and larger maxOutputTokens!
+    # If the model hit MAX_TOKENS (either burning all budget on thoughts OR truncating JSON mid-response),
+    # automatically retry once with LOW thinking / capped budget and a much larger maxOutputTokens!
     if status == 200:
         raw_text, finish, usage = _extract_answer(payload)
-        if not raw_text and finish == "MAX_TOKENS":
-            retry_tok = max(int(max_output_tokens or 16384), 24576)
+        truncated_json = bool(expect_json and raw_text and not isinstance(extract_json_from_text(raw_text), dict))
+        if finish == "MAX_TOKENS" and (not raw_text or truncated_json):
+            retry_tok = min(65536, max(eff_max_tokens * 2, 49152))
             retry_body = _build_body(t_level="LOW", max_tok=retry_tok)
             r_status, r_payload = post_fn(url, token, retry_body)
             if r_status == 400:
-                retry_body = _build_body(t_budget=1024, max_tok=retry_tok)
+                retry_body = _build_body(t_budget=2048, max_tok=retry_tok)
+                r_status, r_payload = post_fn(url, token, retry_body)
+            if r_status == 400:
+                retry_body = _build_body(max_tok=retry_tok)
                 r_status, r_payload = post_fn(url, token, retry_body)
             if r_status == 200:
                 status, payload = r_status, r_payload
@@ -427,7 +435,11 @@ def call_vertex_ai(
 
     parsed = extract_json_from_text(raw_text) if expect_json else None
     if expect_json and not isinstance(parsed, dict):
-        suffix = f"（finishReason={finish}）" if finish and finish != "UNKNOWN" else ""
+        thoughts = usage.get("thoughtsTokenCount")
+        fin_bits = [f"finishReason={finish}"] if finish and finish != "UNKNOWN" else []
+        if thoughts:
+            fin_bits.append(f"thoughts={thoughts}")
+        suffix = f"（{', '.join(fin_bits)}）" if fin_bits else ""
         raise RuntimeError(f"AI 回傳格式異常（無法解析 JSON）{suffix}，請重試。")
 
     return {
