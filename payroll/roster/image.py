@@ -9,7 +9,7 @@ from PIL import Image, ImageDraw, ImageFont
 from payroll.core.holidays import GENERAL, STATUTORY
 from payroll.core.settings import shop_label
 from payroll.documents.slip_model import FONT as BUNDLED_CJK_FONT
-from payroll.roster.store import is_leave_text
+from payroll.roster.store import is_leave_text, shift_hours
 
 _WEEKDAYS_ZH = ("星期一", "星期二", "星期三", "星期四", "星期五", "星期六", "星期日")
 _INTERNAL_NOTES = {"ai", "pt-offer"}
@@ -155,6 +155,44 @@ def _draw_pill(draw, x, y, text, font, bg, border, fg, *, pad_x=12, pad_y=5, str
     return x1
 
 
+def _cell_hours_for_row(row, focus_shop, home_shop):
+    """Scheduled working hours displayed on this row's cell (matching `_classify_cell` 1-to-1).
+
+    - Home staff rows (and all-shops overview rows) count the staff member's full shift hours
+      (including mid-day splits and loan-out shifts shown on their row).
+    - Visiting staff rows count only the hours worked at `focus_shop` (e.g. second leg of an arriving split).
+    """
+    if not row or not str(row.get("shift_text") or "").strip():
+        return 0.0
+    txt = str(row["shift_text"]).strip()
+    if is_leave_text(txt):
+        return 0.0
+    shop = row.get("shop_code") or home_shop
+    split_shop = row.get("split_shop") or ""
+    split_end = row.get("split_end") or ""
+
+    if not focus_shop or home_shop == focus_shop:
+        return shift_hours(txt, split_end)
+
+    # Visiting staff row at `focus_shop`
+    if shop == focus_shop:
+        return shift_hours(txt)
+    if split_shop == focus_shop:
+        parts = txt.split("-")
+        start_2 = parts[1].strip() if len(parts) > 1 else ""
+        if start_2 and split_end:
+            return shift_hours(f"{start_2}-{split_end}")
+        return 0.0
+    return 0.0
+
+
+def _fmt_hours(hours):
+    h = round(float(hours or 0.0), 1)
+    if h <= 0:
+        return "0h"
+    return f"{int(h)}h" if h == int(h) else f"{h:g}h"
+
+
 def _classify_cell(row, focus_shop, home_shop):
     """Return (style_tuple, main_line, sub_line, counts_as_working)."""
     if not row or not str(row.get("shift_text") or "").strip():
@@ -222,11 +260,12 @@ def _render_roster_week_image(
     date_span = f"{valid_dates[0].year}年{valid_dates[0].month}月{valid_dates[0].day}日（一）至 {valid_dates[-1].month}月{valid_dates[-1].day}日（日）"
     stamp = updated_text or f"更新時間：{datetime.now():%Y-%m-%d %H:%M}"
 
-    # Layout dimensions (1640px wide -> super sharp on iPhone & Android WhatsApp)
+    # Layout dimensions (1752px wide -> super sharp on iPhone & Android WhatsApp)
     pad = 36
     name_col_w = 264
     day_col_w = 186
-    table_w = name_col_w + day_col_w * 7
+    hrs_col_w = 114
+    table_w = name_col_w + day_col_w * 7 + hrs_col_w
     width = table_w + pad * 2
 
     header_h = 122
@@ -296,11 +335,17 @@ def _render_roster_week_image(
         draw.line([cx0, ty0, cx0, ty_end], fill=_BORDER, width=1)
         _draw_centered(draw, (cx0, ty0 + 8, cx1, ty0 + 40), _WEEKDAYS_ZH[d.weekday()], f_th, wd_fg)
         _draw_centered(draw, (cx0, ty0 + 40, cx1, ty0 + th_h - 6), date_txt, f_th_date, date_fg)
+    hx_col0 = tx0 + name_col_w + 7 * day_col_w
+    draw.rectangle([hx_col0, ty0 + 2, tx1 - 2, ty0 + th_h], fill="#EFE6D7")
+    draw.line([hx_col0, ty0, hx_col0, ty_end], fill=_BORDER_STRONG, width=2)
+    _draw_centered(draw, (hx_col0, ty0 + 8, tx1, ty0 + 40), "總時數", f_th, "#5A3812")
+    _draw_centered(draw, (hx_col0, ty0 + 40, tx1, ty0 + th_h - 6), "週計", f_th_date, _MUTED)
     draw.line([tx0, ty0 + th_h, tx1, ty0 + th_h], fill=_BORDER_STRONG, width=2)
 
     # Index shifts
     by_key = {(r["employee_no"], r["work_date"]): r for r in shifts}
     day_counts = [0] * 7
+    total_table_hours = 0.0
 
     # 4. Staff Rows
     if not display_people:
@@ -334,7 +379,8 @@ def _render_roster_week_image(
             else:
                 draw.text((tx0 + 16, ry0 + 28), name_text, font=name_font, fill=_INK)
 
-            # 7 Day Cells
+            # 7 Day Cells + Weekly Total Hours Cell
+            row_hours = 0.0
             for i, d in enumerate(valid_dates[:7]):
                 cx0 = tx0 + name_col_w + i * day_col_w
                 cx1 = cx0 + day_col_w
@@ -342,6 +388,7 @@ def _render_roster_week_image(
                 style, main_line, sub_line, is_working = _classify_cell(srow, focus_shop, home)
                 if is_working:
                     day_counts[i] += 1
+                row_hours += _cell_hours_for_row(srow, focus_shop, home)
                 c_bg, c_bd, c_fg = style
 
                 # Inset soft-rounded cell pill for ultra-clean readability
@@ -355,6 +402,16 @@ def _render_roster_week_image(
                     _draw_centered(draw, (cx0 + m, ry0 + 46, cx1 - m, ry1 - 10), sub_line, f_cell_sub, c_fg)
                 else:
                     _draw_centered(draw, (cx0 + m, ry0 + m, cx1 - m, ry1 - m), main_line, main_font, c_fg)
+
+            total_table_hours += row_hours
+            hrs_bg = "#FAF5EC" if r_idx % 2 == 0 else "#F4EDE0"
+            draw.rectangle([hx_col0 + 1, ry0, tx1 - 2, ry1], fill=hrs_bg)
+            is_visitor_row = bool(focus_shop and home and home != focus_shop)
+            if is_visitor_row:
+                _draw_centered(draw, (hx_col0, ry0 + 14, tx1, ry0 + 50), _fmt_hours(row_hours), f_cell_bold, "#1A4A8A")
+                _draw_centered(draw, (hx_col0, ry0 + 48, tx1, ry1 - 8), "本店", f_cell_sub, _MUTED)
+            else:
+                _draw_centered(draw, (hx_col0, ry0, tx1, ry1), _fmt_hours(row_hours), f_cell_bold, "#5A3812" if row_hours > 0 else _MUTED)
 
             draw.line([tx0, ry1, tx1, ry1], fill=_BORDER, width=1)
 
@@ -370,6 +427,8 @@ def _render_roster_week_image(
         cnt = day_counts[i]
         col = "#18593B" if cnt >= 2 else ("#9A5610" if cnt == 1 else "#A82C2C")
         _draw_centered(draw, (cx0, ty_foot, cx1, ty_end), f"{cnt} 人", f_foot, col, stroke_width=1)
+    draw.line([hx_col0, ty_foot, hx_col0, ty_end], fill=_BORDER_STRONG, width=2)
+    _draw_centered(draw, (hx_col0, ty_foot, tx1, ty_end), _fmt_hours(total_table_hours), f_foot, "#5A3812", stroke_width=1)
 
     # Redraw crisp outer frame over corner fills
     draw.rounded_rectangle([tx0, ty0, tx1, ty_end], radius=14, outline=_BORDER_STRONG, width=2)
@@ -460,7 +519,8 @@ def _render_all_shops_overview_image(
     pad = 36
     name_col_w = 264
     day_col_w = 186
-    table_w = name_col_w + day_col_w * 7
+    hrs_col_w = 114
+    table_w = name_col_w + day_col_w * 7 + hrs_col_w
     width = table_w + pad * 2
 
     header_h = 116
@@ -526,6 +586,11 @@ def _render_all_shops_overview_image(
         draw.line([cx0, ty, cx0, ty + th_h], fill=_BORDER, width=1)
         _draw_centered(draw, (cx0, ty + 6, cx1, ty + 38), _WEEKDAYS_ZH[d.weekday()], f_th, wd_fg)
         _draw_centered(draw, (cx0, ty + 38, cx1, ty + th_h - 4), date_txt, f_th_date, date_fg)
+    hx_ov0 = tx0 + name_col_w + 7 * day_col_w
+    draw.rectangle([hx_ov0 + 1, ty + 2, tx1 - 2, ty + th_h - 2], fill="#EFE6D7")
+    draw.line([hx_ov0, ty, hx_ov0, ty + th_h], fill=_BORDER_STRONG, width=2)
+    _draw_centered(draw, (hx_ov0, ty + 6, tx1, ty + 38), "總時數", f_th, "#5A3812")
+    _draw_centered(draw, (hx_ov0, ty + 38, tx1, ty + th_h - 4), "週計", f_th_date, _MUTED)
     draw.rounded_rectangle([tx0, ty, tx1, ty + th_h], radius=12, outline=_BORDER_STRONG, width=2)
     ty += th_h + 10
 
@@ -536,14 +601,20 @@ def _render_all_shops_overview_image(
         sy0, sy1 = ty, ty + sec_h
         draw.rounded_rectangle([tx0, sy0, tx1, sy1], radius=12, fill=_WHITE, outline=_BORDER_STRONG, width=2)
 
-        # Compute daily headcount for this shop first so we display it right on the shop header bar!
+        # Compute daily headcount & total shop hours for this shop first so we display them on the shop header bar!
         shop_counts = [0] * 7
+        shop_row_hours = {}
+        shop_total_hours = 0.0
         for p in sp:
+            r_hrs = 0.0
             for i, d in enumerate(valid_dates[:7]):
                 srow = by_key.get((p["employee_no"], d.isoformat()))
                 _, _, _, is_w = _classify_cell(srow, sc, p["home_shop"])
                 if is_w:
                     shop_counts[i] += 1
+                r_hrs += _cell_hours_for_row(srow, sc, p["home_shop"])
+            shop_row_hours[p["employee_no"]] = r_hrs
+            shop_total_hours += r_hrs
 
         # Shop Header Bar
         draw.rectangle([tx0 + 2, sy0 + 2, tx1 - 2, sy0 + shop_hdr_h], fill="#EFE4D2")
@@ -556,6 +627,8 @@ def _render_all_shops_overview_image(
             cnt = shop_counts[i]
             col = "#18593B" if cnt >= 2 else ("#9A5610" if cnt == 1 else "#A82C2C")
             _draw_centered(draw, (cx0, sy0, cx1, sy0 + shop_hdr_h), f"{cnt} 人", f_th, col)
+        draw.line([hx_ov0, sy0, hx_ov0, sy1], fill=_BORDER_STRONG, width=2)
+        _draw_centered(draw, (hx_ov0, sy0, tx1, sy0 + shop_hdr_h), _fmt_hours(shop_total_hours), f_th, "#5A3812")
         draw.line([tx0, sy0 + shop_hdr_h, tx1, sy0 + shop_hdr_h], fill=_BORDER_STRONG, width=2)
 
         # Staff Rows
@@ -599,6 +672,15 @@ def _render_all_shops_overview_image(
                         _draw_centered(draw, (cx0 + m, ry0 + 42, cx1 - m, ry1 - 8), sub_line, f_cell_sub, c_fg)
                     else:
                         _draw_centered(draw, (cx0 + m, ry0 + m, cx1 - m, ry1 - m), main_line, main_font, c_fg)
+
+                r_hrs = shop_row_hours.get(emp, 0.0)
+                hrs_bg = "#FAF5EC" if r_idx % 2 == 0 else "#F4EDE0"
+                draw.rectangle([hx_ov0 + 1, ry0, tx1 - 2, ry1 - 1], fill=hrs_bg)
+                if home and home != sc:
+                    _draw_centered(draw, (hx_ov0, ry0 + 11, tx1, ry0 + 44), _fmt_hours(r_hrs), f_cell_bold, "#1A4A8A")
+                    _draw_centered(draw, (hx_ov0, ry0 + 42, tx1, ry1 - 8), "本店", f_cell_sub, _MUTED)
+                else:
+                    _draw_centered(draw, (hx_ov0, ry0, tx1, ry1), _fmt_hours(r_hrs), f_cell_bold, "#5A3812" if r_hrs > 0 else _MUTED)
                 draw.line([tx0, ry1, tx1, ry1], fill=_BORDER, width=1)
 
         draw.rounded_rectangle([tx0, sy0, tx1, sy1], radius=12, outline=_BORDER_STRONG, width=2)

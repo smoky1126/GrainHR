@@ -28,12 +28,14 @@ from payroll.roster.solver_production import (
 )
 from payroll.roster.store import (
     LEAVE_CODES,
+    append_week_feedback_history,
     bulk_upsert_shifts,
     clear_week_shifts,
     is_leave_text,
     load_avoid_pairs,
     load_shifts,
     load_shop_rules,
+    load_week_feedback_history,
     normalize_shift_text,
     pool_shops,
     shift_hours,
@@ -413,6 +415,315 @@ def _enforce_locked_cells(clean_shifts, locked_cells, staff_profiles):
     return sorted(by_key.values(), key=lambda s: (s["work_date"], s["shop_code"], s["employee_no"]))
 
 
+def _apply_patch_edits(base_shifts, edits, clear_cells, *, week_dates, staff_profiles, shop_rules, pool="retail"):
+    """Apply incremental AI edits & cell clears onto `base_shifts`, preserving all untouched cells verbatim.
+
+    Returns (updated_shifts, changed_count).
+    """
+    by_emp = {p["employee_no"]: p for p in staff_profiles}
+    valid_isos = {d.isoformat() for d in week_dates}
+    by_key = {}
+    for row in base_shifts or []:
+        emp = str(row.get("employee_no") or "").strip()
+        iso = str(row.get("work_date") or "").strip()[:10]
+        txt = normalize_shift_text(row.get("shift_text") or "")
+        if emp in by_emp and iso in valid_isos and txt:
+            p = by_emp[emp]
+            by_key[(emp, iso)] = {
+                "employee_no": emp,
+                "roster_name": p["roster_name"],
+                "pool": pool,
+                "home_shop": p["home_shop"] or str(row.get("shop_code") or ""),
+                "work_date": iso,
+                "shop_code": p["home_shop"] if is_leave_text(txt) else str(row.get("shop_code") or p["home_shop"]),
+                "shift_text": txt,
+                "split_shop": "" if is_leave_text(txt) else str(row.get("split_shop") or "").strip(),
+                "split_end": "" if is_leave_text(txt) else str(row.get("split_end") or "").strip(),
+                "note": str(row.get("note") or "").strip(),
+            }
+
+    changed_keys = set()
+    for item in clear_cells or []:
+        if not isinstance(item, dict):
+            continue
+        emp = str(item.get("employee_no") or "").strip()
+        iso = str(item.get("work_date") or "").strip()[:10]
+        if (emp, iso) in by_key:
+            by_key.pop((emp, iso), None)
+            changed_keys.add((emp, iso))
+
+    for item in edits or []:
+        if not isinstance(item, dict):
+            continue
+        emp = str(item.get("employee_no") or "").strip()
+        iso = str(item.get("work_date") or "").strip()[:10]
+        txt = normalize_shift_text(item.get("shift_text") or "")
+        if emp not in by_emp or iso not in valid_isos or not txt:
+            continue
+        p = by_emp[emp]
+        prev = by_key.get((emp, iso))
+        if is_leave_text(txt):
+            new_row = {
+                "employee_no": emp,
+                "roster_name": p["roster_name"],
+                "pool": pool,
+                "home_shop": p["home_shop"],
+                "work_date": iso,
+                "shop_code": p["home_shop"],
+                "shift_text": txt,
+                "split_shop": "",
+                "split_end": "",
+                "note": "" if ("休假" not in txt) else "ai",
+            }
+        else:
+            sc = str(item.get("shop_code") or p["home_shop"] or "").strip()
+            if sc not in shop_rules:
+                continue
+            sp_shop = str(item.get("split_shop") or "").strip()
+            sp_end = str(item.get("split_end") or "").strip()
+            if sp_shop and sp_shop not in shop_rules:
+                sp_shop, sp_end = "", ""
+            if shift_hours(txt, sp_end) <= 0:
+                continue
+            new_row = {
+                "employee_no": emp,
+                "roster_name": p["roster_name"],
+                "pool": pool,
+                "home_shop": p["home_shop"] or sc,
+                "work_date": iso,
+                "shop_code": sc,
+                "shift_text": txt,
+                "split_shop": sp_shop,
+                "split_end": sp_end,
+                "note": "" if p["is_pt"] else "ai",
+            }
+        if (
+            prev is None
+            or prev["shop_code"] != new_row["shop_code"]
+            or prev["shift_text"] != new_row["shift_text"]
+            or prev.get("split_shop", "") != new_row.get("split_shop", "")
+            or prev.get("split_end", "") != new_row.get("split_end", "")
+        ):
+            changed_keys.add((emp, iso))
+        by_key[(emp, iso)] = new_row
+
+    out = sorted(by_key.values(), key=lambda s: (s["work_date"], s["shop_code"], s["employee_no"]))
+    return out, len(changed_keys)
+
+
+def refine_schedule_with_ai(
+    existing_shifts,
+    *,
+    week_dates,
+    staff_profiles,
+    shop_rules,
+    holiday_ctx,
+    pool="retail",
+    user_instructions="",
+    reference_images=None,
+    feedback_history=None,
+    cfg=None,
+    transport=None,
+    progress_cb=None,
+):
+    """Incrementally refine an existing weekly schedule using Gemini (text + optional photos + feedback history)
+    with deterministic Python validation and 1 automatic self-repair turn if any hard rule is violated."""
+    def _stage(msg):
+        if callable(progress_cb):
+            progress_cb(msg)
+
+    pool_norm = "production" if str(pool or "").lower() == "production" else "retail"
+    validator = validate_production_schedule if pool_norm == "production" else validate_schedule
+    by_emp = {p["employee_no"]: p for p in staff_profiles}
+    ordered_isos = [d.isoformat() for d in week_dates]
+
+    inline_parts = []
+    allowed_img_mimes = IMAGE_MIMES | {"application/pdf"}
+    for idx, item in enumerate(reference_images or []):
+        raw = item.get("bytes") if isinstance(item, dict) else None
+        if not raw:
+            continue
+        fname = str((item.get("filename") if isinstance(item, dict) else "") or f"roster_{idx + 1}.jpg")
+        mime = str((item.get("mime_type") if isinstance(item, dict) else "") or "")
+        inline_parts.append(
+            prepare_inline_part(raw, fname, mime, allowed_mimes=allowed_img_mimes, max_image_edge=2200)
+        )
+
+    def _schedule_matrix(shifts_list):
+        m = {}
+        for row in shifts_list or []:
+            emp = str(row.get("employee_no") or "").strip()
+            iso = str(row.get("work_date") or "").strip()[:10]
+            txt = normalize_shift_text(row.get("shift_text") or "")
+            if emp not in by_emp or iso not in ordered_isos or not txt:
+                continue
+            if is_leave_text(txt):
+                m.setdefault(emp, {})[iso[5:]] = txt
+            else:
+                sc = str(row.get("shop_code") or "").strip()
+                tag = f"{sc}:" if sc and sc != by_emp[emp].get("home_shop") else ""
+                sp = f"/{row['split_shop']}-{row.get('split_end') or ''}" if row.get("split_shop") else ""
+                m.setdefault(emp, {})[iso[5:]] = f"{tag}{txt}{sp}"
+        return m
+
+    special_leaves = [
+        f"{r['employee_no']}@{r['work_date']}:{r['shift_text']}"
+        for r in (existing_shifts or [])
+        if r.get("shift_text") and is_leave_text(r["shift_text"]) and ("休假" not in r["shift_text"])
+    ]
+    shops_compact = {}
+    for sc, rule in shop_rules.items():
+        shops_compact[sc] = {
+            "label": shop_label(sc) or sc,
+            "short_token": sc.split("_")[0],
+            "min_weekday": rule.get("min_weekday", 2),
+            "min_sat": rule.get("min_sat", 2),
+            "min_sun": rule.get("min_sun", 2),
+            "min_ph": rule.get("min_ph", rule.get("min_sun", 2)),
+            "weekday_slots": [sl.get("time") for sl in (rule.get("weekday_slots") or []) if sl.get("time")],
+            "sat_slots": [sl.get("time") for sl in (rule.get("sat_slots") or []) if sl.get("time")],
+            "sun_slots": [sl.get("time") for sl in (rule.get("sun_slots") or []) if sl.get("time")],
+        }
+    staff_compact = [
+        {
+            "employee_no": p["employee_no"],
+            "name": p["display_name"],
+            "roster_name": p["roster_name"],
+            "is_pt": p["is_pt"],
+            "home_shop": p["home_shop"],
+            "cross_shop_history": p.get("cross_shop_history") or [],
+            "is_recent_newcomer": bool(p.get("is_recent_newcomer", False)),
+            "trained_polarities": p.get("trained_polarities") or ["AM", "PM"],
+            "prev_streak_end": p.get("prev_streak_end") or {},
+            "rest_remaining": (p.get("balance") or {}).get("rest_remaining"),
+            "ot_balance": (p.get("balance") or {}).get("ot_balance"),
+        }
+        for p in staff_profiles
+    ]
+
+    base_payload = {
+        "pool": pool_norm,
+        "dates": [{"date": d["date"], "weekday": d["weekday_zh"], "day_type": d["day_type"], "label": d["label"]} for d in holiday_ctx["days"]],
+        "shops": shops_compact,
+        "staff": staff_compact,
+        "avoid_pairs": [list(pair) for pair in load_avoid_pairs(pool_norm)],
+        "locked_special_leaves": special_leaves,
+        "previous_rounds": [
+            {
+                "round": h.get("round"),
+                "ts": h.get("ts", ""),
+                "note": h.get("note", ""),
+                "changes": (h.get("changes_zh") or [])[:10],
+            }
+            for h in (feedback_history or [])[-6:]
+        ],
+        "current_schedule": _schedule_matrix(existing_shifts),
+        "new_instructions": str(user_instructions or "").strip(),
+    }
+
+    _stage("步驟 1/2：Google AI (gemini-helium) 正根據上輪更表、修正紀錄及新意見進行精準微調…")
+    res1 = call_vertex_ai(
+        system_instruction=INCREMENTAL_REFINE_SYSTEM,
+        user_prompt=json.dumps(base_payload, ensure_ascii=False),
+        inline_parts=inline_parts or None,
+        expect_json=True,
+        temperature=0.15,
+        max_output_tokens=16384,
+        thinking_budget=2048,
+        thinking_level="LOW",
+        cfg=cfg,
+        transport=transport,
+    )
+    parsed1 = res1.get("parsed") or {}
+    model_used = res1.get("model") or "gemini-helium"
+    all_summaries = [str(x).strip() for x in (parsed1.get("changes_summary_zh") or []) if str(x).strip()]
+    verdict_zh = str(parsed1.get("verdict_zh") or "").strip()
+
+    patched_shifts, changed_cnt = _apply_patch_edits(
+        existing_shifts,
+        parsed1.get("edits") or [],
+        parsed1.get("clear_cells") or [],
+        week_dates=week_dates,
+        staff_profiles=staff_profiles,
+        shop_rules=shop_rules,
+        pool=pool_norm,
+    )
+    val = validator(
+        patched_shifts,
+        week_dates=week_dates,
+        staff_profiles=staff_profiles,
+        locked_cells={},
+        shop_rules=shop_rules,
+        holiday_ctx=holiday_ctx,
+    )
+
+    retried = False
+    if val["critical"]:
+        _stage("步驟 2/2：偵測到人手／連更衝突，正自動請 AI 最小幅度補位修復…")
+        repair_payload = dict(base_payload)
+        repair_payload["current_schedule"] = _schedule_matrix(patched_shifts)
+        repair_payload["repair_required_violations"] = val["critical"]
+        repair_payload["new_instructions"] = (
+            "Your previous incremental edits produced these hard-rule violations. "
+            "Fix ONLY these violations with minimal extra edits while keeping all requested user changes intact."
+        )
+        try:
+            res2 = call_vertex_ai(
+                system_instruction=INCREMENTAL_REFINE_SYSTEM,
+                user_prompt=json.dumps(repair_payload, ensure_ascii=False),
+                expect_json=True,
+                temperature=0.1,
+                max_output_tokens=16384,
+                thinking_budget=2048,
+                thinking_level="LOW",
+                cfg=cfg,
+                transport=transport,
+            )
+            parsed2 = res2.get("parsed") or {}
+            repaired_shifts, extra_cnt = _apply_patch_edits(
+                patched_shifts,
+                parsed2.get("edits") or [],
+                parsed2.get("clear_cells") or [],
+                week_dates=week_dates,
+                staff_profiles=staff_profiles,
+                shop_rules=shop_rules,
+                pool=pool_norm,
+            )
+            val2 = validator(
+                repaired_shifts,
+                week_dates=week_dates,
+                staff_profiles=staff_profiles,
+                locked_cells={},
+                shop_rules=shop_rules,
+                holiday_ctx=holiday_ctx,
+            )
+            if len(val2["critical"]) < len(val["critical"]) or (
+                len(val2["critical"]) == len(val["critical"]) and len(val2["warnings"]) < len(val["warnings"])
+            ):
+                patched_shifts = repaired_shifts
+                val = val2
+                changed_cnt += extra_cnt
+                retried = True
+                for s_ln in (parsed2.get("changes_summary_zh") or []):
+                    s_clean = str(s_ln).strip()
+                    if s_clean and s_clean not in all_summaries:
+                        all_summaries.append(s_clean)
+                if parsed2.get("verdict_zh"):
+                    verdict_zh = str(parsed2["verdict_zh"]).strip()
+        except Exception:
+            pass
+
+    return {
+        "shifts": patched_shifts,
+        "validation": val,
+        "model": f"Gemini Incremental Refine ({model_used}) + Python Validator",
+        "retried": retried,
+        "changed_cell_count": changed_cnt,
+        "changes_summary_zh": all_summaries,
+        "verdict_zh": verdict_zh,
+    }
+
+
 NOTE_PARSER_SYSTEM = """You translate a Hong Kong bakery scheduler's Cantonese/Chinese weekly notes into compact JSON scheduling constraints.
 Use ONLY employee_no values from `staff`, shop_code values from `shops`, and ISO dates from `dates`.
 Return STRICT JSON ONLY:
@@ -465,6 +776,35 @@ Return STRICT JSON ONLY:
   "notes_parsed_zh": ["如同時有文字備註，簡短列出已讀懂的要求"]
 }"""
 
+INCREMENTAL_REFINE_SYSTEM = """You are an expert Hong Kong bakery roster scheduler performing an INCREMENTAL MODIFICATION on an EXISTING weekly roster (`current_schedule`) based on the manager's latest feedback (`new_instructions` and/or uploaded marked-up roster photos/PDFs) AND all earlier feedback rounds (`previous_rounds`).
+
+CORE PRINCIPLE — MINIMAL TARGETED EDITS (DO NOT RESHUFFLE FROM SCRATCH!):
+- Preserve EVERY cell of `current_schedule` that is NOT affected by the manager's new feedback or knock-on coverage fixes.
+- Remember all constraints and fixes from `previous_rounds` so you NEVER undo what the manager already corrected in earlier iterations!
+- When the manager asks to change specific staff/days (e.g. "Eudora 週五改休假", "Carol 調去 TW", or red-pen marks on a photo), apply those exact changes FIRST, then make ONLY the minimum necessary knock-on adjustments (e.g. swapping a colleague or bringing an eligible cross-shop traveler) so ALL hard operational rules remain satisfied:
+  1. Every shop meets its daily minimum headcount, >= 1 AM opener (for retail) or required early 06:00 slots (for production), and required PM closers.
+  2. Retail ONLY: NEVER create a Night -> Morning (`PM -> AM`) turnaround without at least 1 rest day in between (`AM -> PM` IS allowed).
+  3. Only transfer staff to shops in their `home_shop` or `cross_shop_history` (and allowed polarities) unless the manager explicitly instructed that transfer!
+  4. Never modify `locked_special_leaves` (年假/病假/勞工假/生日假) unless the manager explicitly asked to change them.
+  5. Keep consecutive workdays <= 6 whenever possible, keep multi-day rests consecutive when practical, and respect soft `avoid_pairs`.
+  6. Never schedule inactive/unreported PT staff unless the manager explicitly asks.
+
+Use ONLY `employee_no` from `staff`, `shop_code` from `shops`, and ISO dates from `dates`.
+Normalize working shifts to `HH:MM-HH:MM` (24h). For half-day splits across two shops, set `shop_code` to shop 1, `shift_text` to leg 1, `split_shop` to shop 2, `split_end` to final end time. For leave, use standard labels (`休假`, `年假`, `病假`, `勞工假`, `生日假`, `無薪假`).
+
+Output ONLY the cells that CHANGE in `edits` (plus any removed cells in `clear_cells`). Do NOT output unchanged cells!
+Return STRICT JSON ONLY:
+{
+  "edits": [
+    {"employee_no": "R001", "work_date": "2026-12-30", "shop_code": "S1_Retail", "shift_text": "休假", "split_shop": "", "split_end": "", "reason_zh": "按主管意見改休假"}
+  ],
+  "clear_cells": [{"employee_no": "RPT001", "work_date": "2027-01-03"}],
+  "changes_summary_zh": [
+    "簡短清晰列出今輪改動了哪幾格（員工、日期、新班次及原因）"
+  ],
+  "verdict_zh": "1-2句總結今輪微調結果（例如保留其餘已確認班次，已自動補齊相關分店人手）。"
+}"""
+
 OPTIMALITY_REVIEW_SYSTEM = """You are a senior Hong Kong retail bakery operations director reviewing a proposed 7-day 5-shop roster generated by a deterministic solver.
 Your job is to evaluate whether the schedule is OPTIMAL in real-world operations and suggest up to 6 targeted, high-value tweaks ONLY if they clearly improve the schedule WITHOUT breaking hard rules.
 
@@ -502,6 +842,7 @@ def parse_cantonese_notes_with_ai(
     staff_profiles,
     shop_rules,
     holiday_ctx,
+    feedback_history=None,
     cfg=None,
     transport=None,
 ):
@@ -521,6 +862,10 @@ def parse_cantonese_notes_with_ai(
                 "home_shop": p["home_shop"],
             }
             for p in staff_profiles
+        ],
+        "previous_rounds": [
+            {"round": h.get("round"), "note": h.get("note", ""), "changes": (h.get("changes_zh") or [])[:8]}
+            for h in (feedback_history or [])[-5:]
         ],
         "user_instructions": text,
     }
@@ -548,6 +893,7 @@ def parse_roster_images_with_ai(
     holiday_ctx,
     current_shifts=None,
     user_instructions="",
+    feedback_history=None,
     image_mode="rebalance",
     pool="retail",
     cfg=None,
@@ -614,6 +960,10 @@ def parse_roster_images_with_ai(
             for p in staff_profiles
         ],
         "current_schedule": cur_matrix,
+        "previous_rounds": [
+            {"round": h.get("round"), "note": h.get("note", ""), "changes": (h.get("changes_zh") or [])[:8]}
+            for h in (feedback_history or [])[-5:]
+        ],
         "user_instructions": str(user_instructions or "").strip(),
     }
     res = call_vertex_ai(
@@ -810,6 +1160,315 @@ def _build_exact_image_shifts(parsed, existing_week, *, week_dates, staff_profil
     return sorted(by_key.values(), key=lambda s: (s["work_date"], s["shop_code"], s["employee_no"]))
 
 
+def _apply_patch_edits(base_shifts, edits, clear_cells, *, week_dates, staff_profiles, shop_rules, pool="retail"):
+    """Apply incremental AI edits & cell clears onto `base_shifts`, preserving all untouched cells verbatim.
+
+    Returns (updated_shifts, changed_count).
+    """
+    by_emp = {p["employee_no"]: p for p in staff_profiles}
+    valid_isos = {d.isoformat() for d in week_dates}
+    by_key = {}
+    for row in base_shifts or []:
+        emp = str(row.get("employee_no") or "").strip()
+        iso = str(row.get("work_date") or "").strip()[:10]
+        txt = normalize_shift_text(row.get("shift_text") or "")
+        if emp in by_emp and iso in valid_isos and txt:
+            p = by_emp[emp]
+            by_key[(emp, iso)] = {
+                "employee_no": emp,
+                "roster_name": p["roster_name"],
+                "pool": pool,
+                "home_shop": p["home_shop"] or str(row.get("shop_code") or ""),
+                "work_date": iso,
+                "shop_code": p["home_shop"] if is_leave_text(txt) else str(row.get("shop_code") or p["home_shop"]),
+                "shift_text": txt,
+                "split_shop": "" if is_leave_text(txt) else str(row.get("split_shop") or "").strip(),
+                "split_end": "" if is_leave_text(txt) else str(row.get("split_end") or "").strip(),
+                "note": str(row.get("note") or "").strip(),
+            }
+
+    changed_keys = set()
+    for item in clear_cells or []:
+        if not isinstance(item, dict):
+            continue
+        emp = str(item.get("employee_no") or "").strip()
+        iso = str(item.get("work_date") or "").strip()[:10]
+        if (emp, iso) in by_key:
+            by_key.pop((emp, iso), None)
+            changed_keys.add((emp, iso))
+
+    for item in edits or []:
+        if not isinstance(item, dict):
+            continue
+        emp = str(item.get("employee_no") or "").strip()
+        iso = str(item.get("work_date") or "").strip()[:10]
+        txt = normalize_shift_text(item.get("shift_text") or "")
+        if emp not in by_emp or iso not in valid_isos or not txt:
+            continue
+        p = by_emp[emp]
+        prev = by_key.get((emp, iso))
+        if is_leave_text(txt):
+            new_row = {
+                "employee_no": emp,
+                "roster_name": p["roster_name"],
+                "pool": pool,
+                "home_shop": p["home_shop"],
+                "work_date": iso,
+                "shop_code": p["home_shop"],
+                "shift_text": txt,
+                "split_shop": "",
+                "split_end": "",
+                "note": "" if ("休假" not in txt) else "ai",
+            }
+        else:
+            sc = str(item.get("shop_code") or p["home_shop"] or "").strip()
+            if sc not in shop_rules:
+                continue
+            sp_shop = str(item.get("split_shop") or "").strip()
+            sp_end = str(item.get("split_end") or "").strip()
+            if sp_shop and sp_shop not in shop_rules:
+                sp_shop, sp_end = "", ""
+            if shift_hours(txt, sp_end) <= 0:
+                continue
+            new_row = {
+                "employee_no": emp,
+                "roster_name": p["roster_name"],
+                "pool": pool,
+                "home_shop": p["home_shop"] or sc,
+                "work_date": iso,
+                "shop_code": sc,
+                "shift_text": txt,
+                "split_shop": sp_shop,
+                "split_end": sp_end,
+                "note": "" if p["is_pt"] else "ai",
+            }
+        if (
+            prev is None
+            or prev["shop_code"] != new_row["shop_code"]
+            or prev["shift_text"] != new_row["shift_text"]
+            or prev.get("split_shop", "") != new_row.get("split_shop", "")
+            or prev.get("split_end", "") != new_row.get("split_end", "")
+        ):
+            changed_keys.add((emp, iso))
+        by_key[(emp, iso)] = new_row
+
+    out = sorted(by_key.values(), key=lambda s: (s["work_date"], s["shop_code"], s["employee_no"]))
+    return out, len(changed_keys)
+
+
+def refine_schedule_with_ai(
+    existing_shifts,
+    *,
+    week_dates,
+    staff_profiles,
+    shop_rules,
+    holiday_ctx,
+    pool="retail",
+    user_instructions="",
+    reference_images=None,
+    feedback_history=None,
+    cfg=None,
+    transport=None,
+    progress_cb=None,
+):
+    """Incrementally refine an existing weekly schedule using Gemini (text + optional photos + feedback history)
+    with deterministic Python validation and 1 automatic self-repair turn if any hard rule is violated."""
+    def _stage(msg):
+        if callable(progress_cb):
+            progress_cb(msg)
+
+    pool_norm = "production" if str(pool or "").lower() == "production" else "retail"
+    validator = validate_production_schedule if pool_norm == "production" else validate_schedule
+    by_emp = {p["employee_no"]: p for p in staff_profiles}
+    ordered_isos = [d.isoformat() for d in week_dates]
+
+    inline_parts = []
+    allowed_img_mimes = IMAGE_MIMES | {"application/pdf"}
+    for idx, item in enumerate(reference_images or []):
+        raw = item.get("bytes") if isinstance(item, dict) else None
+        if not raw:
+            continue
+        fname = str((item.get("filename") if isinstance(item, dict) else "") or f"roster_{idx + 1}.jpg")
+        mime = str((item.get("mime_type") if isinstance(item, dict) else "") or "")
+        inline_parts.append(
+            prepare_inline_part(raw, fname, mime, allowed_mimes=allowed_img_mimes, max_image_edge=2200)
+        )
+
+    def _schedule_matrix(shifts_list):
+        m = {}
+        for row in shifts_list or []:
+            emp = str(row.get("employee_no") or "").strip()
+            iso = str(row.get("work_date") or "").strip()[:10]
+            txt = normalize_shift_text(row.get("shift_text") or "")
+            if emp not in by_emp or iso not in ordered_isos or not txt:
+                continue
+            if is_leave_text(txt):
+                m.setdefault(emp, {})[iso[5:]] = txt
+            else:
+                sc = str(row.get("shop_code") or "").strip()
+                tag = f"{sc}:" if sc and sc != by_emp[emp].get("home_shop") else ""
+                sp = f"/{row['split_shop']}-{row.get('split_end') or ''}" if row.get("split_shop") else ""
+                m.setdefault(emp, {})[iso[5:]] = f"{tag}{txt}{sp}"
+        return m
+
+    special_leaves = [
+        f"{r['employee_no']}@{r['work_date']}:{r['shift_text']}"
+        for r in (existing_shifts or [])
+        if r.get("shift_text") and is_leave_text(r["shift_text"]) and ("休假" not in r["shift_text"])
+    ]
+    shops_compact = {}
+    for sc, rule in shop_rules.items():
+        shops_compact[sc] = {
+            "label": shop_label(sc) or sc,
+            "short_token": sc.split("_")[0],
+            "min_weekday": rule.get("min_weekday", 2),
+            "min_sat": rule.get("min_sat", 2),
+            "min_sun": rule.get("min_sun", 2),
+            "min_ph": rule.get("min_ph", rule.get("min_sun", 2)),
+            "weekday_slots": [sl.get("time") for sl in (rule.get("weekday_slots") or []) if sl.get("time")],
+            "sat_slots": [sl.get("time") for sl in (rule.get("sat_slots") or []) if sl.get("time")],
+            "sun_slots": [sl.get("time") for sl in (rule.get("sun_slots") or []) if sl.get("time")],
+        }
+    staff_compact = [
+        {
+            "employee_no": p["employee_no"],
+            "name": p["display_name"],
+            "roster_name": p["roster_name"],
+            "is_pt": p["is_pt"],
+            "home_shop": p["home_shop"],
+            "cross_shop_history": p.get("cross_shop_history") or [],
+            "is_recent_newcomer": bool(p.get("is_recent_newcomer", False)),
+            "trained_polarities": p.get("trained_polarities") or ["AM", "PM"],
+            "prev_streak_end": p.get("prev_streak_end") or {},
+            "rest_remaining": (p.get("balance") or {}).get("rest_remaining"),
+            "ot_balance": (p.get("balance") or {}).get("ot_balance"),
+        }
+        for p in staff_profiles
+    ]
+
+    base_payload = {
+        "pool": pool_norm,
+        "dates": [{"date": d["date"], "weekday": d["weekday_zh"], "day_type": d["day_type"], "label": d["label"]} for d in holiday_ctx["days"]],
+        "shops": shops_compact,
+        "staff": staff_compact,
+        "avoid_pairs": [list(pair) for pair in load_avoid_pairs(pool_norm)],
+        "locked_special_leaves": special_leaves,
+        "previous_rounds": [
+            {
+                "round": h.get("round"),
+                "ts": h.get("ts", ""),
+                "note": h.get("note", ""),
+                "changes": (h.get("changes_zh") or [])[:10],
+            }
+            for h in (feedback_history or [])[-6:]
+        ],
+        "current_schedule": _schedule_matrix(existing_shifts),
+        "new_instructions": str(user_instructions or "").strip(),
+    }
+
+    _stage("步驟 1/2：Google AI (gemini-helium) 正根據上輪更表、修正紀錄及新意見進行精準微調…")
+    res1 = call_vertex_ai(
+        system_instruction=INCREMENTAL_REFINE_SYSTEM,
+        user_prompt=json.dumps(base_payload, ensure_ascii=False),
+        inline_parts=inline_parts or None,
+        expect_json=True,
+        temperature=0.15,
+        max_output_tokens=16384,
+        thinking_budget=2048,
+        thinking_level="LOW",
+        cfg=cfg,
+        transport=transport,
+    )
+    parsed1 = res1.get("parsed") or {}
+    model_used = res1.get("model") or "gemini-helium"
+    all_summaries = [str(x).strip() for x in (parsed1.get("changes_summary_zh") or []) if str(x).strip()]
+    verdict_zh = str(parsed1.get("verdict_zh") or "").strip()
+
+    patched_shifts, changed_cnt = _apply_patch_edits(
+        existing_shifts,
+        parsed1.get("edits") or [],
+        parsed1.get("clear_cells") or [],
+        week_dates=week_dates,
+        staff_profiles=staff_profiles,
+        shop_rules=shop_rules,
+        pool=pool_norm,
+    )
+    val = validator(
+        patched_shifts,
+        week_dates=week_dates,
+        staff_profiles=staff_profiles,
+        locked_cells={},
+        shop_rules=shop_rules,
+        holiday_ctx=holiday_ctx,
+    )
+
+    retried = False
+    if val["critical"]:
+        _stage("步驟 2/2：偵測到人手／連更衝突，正自動請 AI 最小幅度補位修復…")
+        repair_payload = dict(base_payload)
+        repair_payload["current_schedule"] = _schedule_matrix(patched_shifts)
+        repair_payload["repair_required_violations"] = val["critical"]
+        repair_payload["new_instructions"] = (
+            "Your previous incremental edits produced these hard-rule violations. "
+            "Fix ONLY these violations with minimal extra edits while keeping all requested user changes intact."
+        )
+        try:
+            res2 = call_vertex_ai(
+                system_instruction=INCREMENTAL_REFINE_SYSTEM,
+                user_prompt=json.dumps(repair_payload, ensure_ascii=False),
+                expect_json=True,
+                temperature=0.1,
+                max_output_tokens=16384,
+                thinking_budget=2048,
+                thinking_level="LOW",
+                cfg=cfg,
+                transport=transport,
+            )
+            parsed2 = res2.get("parsed") or {}
+            repaired_shifts, extra_cnt = _apply_patch_edits(
+                patched_shifts,
+                parsed2.get("edits") or [],
+                parsed2.get("clear_cells") or [],
+                week_dates=week_dates,
+                staff_profiles=staff_profiles,
+                shop_rules=shop_rules,
+                pool=pool_norm,
+            )
+            val2 = validator(
+                repaired_shifts,
+                week_dates=week_dates,
+                staff_profiles=staff_profiles,
+                locked_cells={},
+                shop_rules=shop_rules,
+                holiday_ctx=holiday_ctx,
+            )
+            if len(val2["critical"]) < len(val["critical"]) or (
+                len(val2["critical"]) == len(val["critical"]) and len(val2["warnings"]) < len(val["warnings"])
+            ):
+                patched_shifts = repaired_shifts
+                val = val2
+                changed_cnt += extra_cnt
+                retried = True
+                for s_ln in (parsed2.get("changes_summary_zh") or []):
+                    s_clean = str(s_ln).strip()
+                    if s_clean and s_clean not in all_summaries:
+                        all_summaries.append(s_clean)
+                if parsed2.get("verdict_zh"):
+                    verdict_zh = str(parsed2["verdict_zh"]).strip()
+        except Exception:
+            pass
+
+    return {
+        "shifts": patched_shifts,
+        "validation": val,
+        "model": f"Gemini Incremental Refine ({model_used}) + Python Validator",
+        "retried": retried,
+        "changed_cell_count": changed_cnt,
+        "changes_summary_zh": all_summaries,
+        "verdict_zh": verdict_zh,
+    }
+
+
 def review_schedule_with_ai(
     shifts,
     *,
@@ -997,6 +1656,8 @@ def run_retail_ai_schedule(
     user_instructions="",
     reference_images=None,
     image_mode="rebalance",
+    refine_existing=False,
+    feedback_history=None,
     keep_existing_work=True,
     keep_regular_rest=True,
     selected_shops=None,
@@ -1086,6 +1747,60 @@ def run_retail_ai_schedule(
     has_images = bool([x for x in (reference_images or []) if isinstance(x, dict) and x.get("bytes")])
     img_mode_norm = "exact_image" if image_mode == "exact_image" else "rebalance"
 
+    # Incremental refinement mode: modify the EXISTING schedule minimally using feedback history + new notes/photos
+    # instead of throwing away previous iterations and solving from scratch!
+    if refine_existing and existing_week and (not has_images or img_mode_norm != "exact_image"):
+        ref_out = refine_schedule_with_ai(
+            existing_week,
+            week_dates=week_dates,
+            staff_profiles=profiles,
+            shop_rules=shop_rules,
+            holiday_ctx=holiday_ctx,
+            pool="retail",
+            user_instructions=notes_clean,
+            reference_images=reference_images if has_images else None,
+            feedback_history=feedback_history,
+            cfg=cfg,
+            transport=transport,
+            progress_cb=_stage,
+        )
+        ref_val = ref_out["validation"]
+        chg_list = ref_out.get("changes_summary_zh") or []
+        chg_cnt = int(ref_out.get("changed_cell_count") or 0)
+        return {
+            "pool": "retail",
+            "week_start": week_dates[0].isoformat(),
+            "week_end": week_dates[-1].isoformat(),
+            "selected_shops": list(shop_rules.keys()),
+            "selected_employees": apply_selected_emps,
+            "excluded_employees": sorted(excluded_set),
+            "excluded_names": excluded_names,
+            "shifts": ref_out["shifts"],
+            "plan_b": None,
+            "locked_count": 0,
+            "model": ref_out["model"],
+            "retried": bool(ref_out.get("retried")),
+            "refine_mode": True,
+            "changed_cell_count": chg_cnt,
+            "image_mode": img_mode_norm if has_images else "",
+            "image_changes_zh": chg_list,
+            "summary_zh": (
+                ref_out.get("verdict_zh")
+                or f"已基於原更表精準微調 {chg_cnt} 格（其餘已確認班次全部保留，唔會成張重洗）。"
+            ),
+            "ot_adjustments_summary": [],
+            "rest_balance_summary": [],
+            "cross_shop_summary": [],
+            "pt_usage_summary": "",
+            "ai_review": None,
+            "ai_warnings": ai_warnings,
+            "critical_violations": ref_val["critical"],
+            "warnings": ref_val["warnings"],
+            "staff_deltas": ref_val["staff_deltas"],
+            "daily_coverage": {f"{k[0]}|{k[1]}": v for k, v in ref_val["daily_coverage"].items()},
+            "holiday_days": holiday_ctx["days"],
+        }
+
     if has_images:
         _stage("步驟 1/3：Google AI (gemini-helium) 正在細閱你上載的更表圖片與手寫標註…")
         constraints, ai_model_used = parse_roster_images_with_ai(
@@ -1096,6 +1811,7 @@ def run_retail_ai_schedule(
             holiday_ctx=holiday_ctx,
             current_shifts=existing_week,
             user_instructions=notes_clean,
+            feedback_history=feedback_history,
             image_mode=img_mode_norm,
             pool="retail",
             cfg=cfg,
@@ -1172,6 +1888,7 @@ def run_retail_ai_schedule(
                 staff_profiles=profiles,
                 shop_rules=shop_rules,
                 holiday_ctx=holiday_ctx,
+                feedback_history=feedback_history,
                 cfg=cfg,
                 transport=transport,
             )
@@ -1642,6 +2359,8 @@ def run_production_ai_schedule(
     user_instructions="",
     reference_images=None,
     image_mode="rebalance",
+    refine_existing=False,
+    feedback_history=None,
     keep_existing_work=True,
     keep_regular_rest=True,
     selected_shops=None,
@@ -1719,6 +2438,59 @@ def run_production_ai_schedule(
     has_images = bool([x for x in (reference_images or []) if isinstance(x, dict) and x.get("bytes")])
     img_mode_norm = "exact_image" if image_mode == "exact_image" else "rebalance"
 
+    if refine_existing and existing_week and (not has_images or img_mode_norm != "exact_image"):
+        ref_out = refine_schedule_with_ai(
+            existing_week,
+            week_dates=week_dates,
+            staff_profiles=profiles,
+            shop_rules=shop_rules,
+            holiday_ctx=holiday_ctx,
+            pool="production",
+            user_instructions=notes_clean,
+            reference_images=reference_images if has_images else None,
+            feedback_history=feedback_history,
+            cfg=cfg,
+            transport=transport,
+            progress_cb=_stage,
+        )
+        ref_val = ref_out["validation"]
+        chg_list = ref_out.get("changes_summary_zh") or []
+        chg_cnt = int(ref_out.get("changed_cell_count") or 0)
+        return {
+            "pool": "production",
+            "week_start": week_dates[0].isoformat(),
+            "week_end": week_dates[-1].isoformat(),
+            "selected_shops": list(shop_rules.keys()),
+            "selected_employees": sorted(selected_emps | excluded_set),
+            "excluded_employees": sorted(excluded_set),
+            "excluded_names": excluded_names,
+            "skipped_inactive": [],
+            "shifts": ref_out["shifts"],
+            "plan_b": None,
+            "locked_count": 0,
+            "model": ref_out["model"],
+            "retried": bool(ref_out.get("retried")),
+            "refine_mode": True,
+            "changed_cell_count": chg_cnt,
+            "image_mode": img_mode_norm if has_images else "",
+            "image_changes_zh": chg_list,
+            "summary_zh": (
+                ref_out.get("verdict_zh")
+                or f"已基於原餅房更表精準微調 {chg_cnt} 格（其餘已確認班次全部保留，唔會成張重洗）。"
+            ),
+            "ot_adjustments_summary": [],
+            "rest_balance_summary": [],
+            "cross_shop_summary": [],
+            "pt_usage_summary": "",
+            "ai_review": None,
+            "ai_warnings": ai_warnings,
+            "critical_violations": ref_val["critical"],
+            "warnings": ref_val["warnings"],
+            "staff_deltas": ref_val["staff_deltas"],
+            "daily_coverage": {f"{k[0]}|{k[1]}": v for k, v in ref_val["daily_coverage"].items()},
+            "holiday_days": holiday_ctx["days"],
+        }
+
     if has_images:
         _stage("步驟 1/3：Google AI (gemini-helium) 正在細閱你上載的餅房更表圖片與手寫標註…")
         constraints, ai_model_used = parse_roster_images_with_ai(
@@ -1729,6 +2501,7 @@ def run_production_ai_schedule(
             holiday_ctx=holiday_ctx,
             current_shifts=existing_week,
             user_instructions=notes_clean,
+            feedback_history=feedback_history,
             image_mode=img_mode_norm,
             pool="production",
             cfg=cfg,
@@ -1805,6 +2578,7 @@ def run_production_ai_schedule(
                 staff_profiles=profiles,
                 shop_rules=shop_rules,
                 holiday_ctx=holiday_ctx,
+                feedback_history=feedback_history,
                 cfg=cfg,
                 transport=transport,
             )
@@ -2039,6 +2813,9 @@ def submit_roster_ai_job(
     user_instructions="",
     reference_images=None,
     image_mode="rebalance",
+    refine_existing=False,
+    feedback_history=None,
+    note_storage_key="",
     keep_existing_work=True,
     keep_regular_rest=True,
     selected_shops=None,
@@ -2076,6 +2853,8 @@ def submit_roster_ai_job(
 
     def _worker():
         try:
+            hist_key = str(note_storage_key or (f"production:{week_dates[0].isoformat()}" if pool_norm == "production" else week_dates[0].isoformat()))
+            hist_ctx = list(feedback_history) if feedback_history is not None else load_week_feedback_history(hist_key)
             if pool_norm == "production":
                 res = run_production_ai_schedule(
                     week_dates,
@@ -2084,6 +2863,8 @@ def submit_roster_ai_job(
                     user_instructions=user_instructions,
                     reference_images=reference_images,
                     image_mode=image_mode,
+                    refine_existing=refine_existing,
+                    feedback_history=hist_ctx,
                     keep_existing_work=keep_existing_work,
                     keep_regular_rest=keep_regular_rest,
                     selected_shops=selected_shops,
@@ -2101,6 +2882,8 @@ def submit_roster_ai_job(
                     user_instructions=user_instructions,
                     reference_images=reference_images,
                     image_mode=image_mode,
+                    refine_existing=refine_existing,
+                    feedback_history=hist_ctx,
                     keep_existing_work=keep_existing_work,
                     keep_regular_rest=keep_regular_rest,
                     selected_shops=selected_shops,
@@ -2117,6 +2900,23 @@ def submit_roster_ai_job(
                 applied_cnt = apply_ai_schedule(res)
                 res["auto_applied"] = True
                 res["applied_count"] = int(applied_cnt)
+                # Persist this round's feedback + changes so future iterations never forget earlier adjustments!
+                img_cnt = len([x for x in (reference_images or []) if isinstance(x, dict) and x.get("bytes")])
+                note_txt = str(user_instructions or "").strip()
+                chg_zh = list(res.get("image_changes_zh") or [])
+                if note_txt or img_cnt or chg_zh:
+                    try:
+                        append_week_feedback_history(
+                            hist_key,
+                            {
+                                "mode": "refine" if res.get("refine_mode") else (res.get("image_mode") or "solve"),
+                                "note": note_txt[:300],
+                                "image_count": img_cnt,
+                                "changes_zh": chg_zh[:12],
+                            },
+                        )
+                    except Exception:
+                        pass
             else:
                 res["auto_applied"] = False
                 res["applied_count"] = 0

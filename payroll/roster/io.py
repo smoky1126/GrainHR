@@ -508,11 +508,11 @@ def build_shop_workbook_bytes(info, shop_code, shifts, staff_list=None):
         # Week shop header row (triggers datapro() week split!)
         ws.cell(row_cursor, 1, label).font = bold
         ws.cell(row_cursor, 2, f"第 {w_idx + 1} 週")
-        for c in range(1, 16):
+        for c in range(1, 17):
             ws.cell(row_cursor, c).fill = header_fill
         row_cursor += 1
 
-        # Date row (col 1 blank, cols 2,4,6,8,10,12,14 = Mon..Sun dates, cols 17..22 = carry placeholders in week 1)
+        # Date row (col 1 blank, cols 2,4,6,8,10,12,14 = Mon..Sun dates, col 16 = weekly total hours, cols 17..22 = carry placeholders in week 1)
         for d_idx, d in enumerate(week):
             col = 2 + d_idx * 2
             if d is not None:
@@ -522,6 +522,7 @@ def build_shop_workbook_bytes(info, shop_code, shifts, staff_list=None):
                 cell.alignment = center
             ws.cell(row_cursor, col).fill = date_fill
             ws.cell(row_cursor, col + 1).fill = date_fill
+        ws.cell(row_cursor, 16, "").fill = date_fill
         if w_idx == 0:
             ws.cell(row_cursor, 17, "上月剩餘休假")
             ws.cell(row_cursor, 18, "當月休假")
@@ -535,11 +536,15 @@ def build_shop_workbook_bytes(info, shop_code, shifts, staff_list=None):
             c = ws.cell(row_cursor, col, wd)
             c.alignment = center
             ws.cell(row_cursor, col + 1, "時數").alignment = center
+        tot_hdr = ws.cell(row_cursor, 16, "週總時數")
+        tot_hdr.font = bold
+        tot_hdr.alignment = center
         row_cursor += 1
 
         # Staff rows for this week
         for emp in ordered_emps:
             ws.cell(row_cursor, 1, emp_names.get(emp, emp))
+            week_tot_hrs = 0.0
             for d_idx, d in enumerate(week):
                 col = 2 + d_idx * 2
                 if d is None:
@@ -548,6 +553,10 @@ def build_shop_workbook_bytes(info, shop_code, shifts, staff_list=None):
                 if txt:
                     ws.cell(row_cursor, col, txt).alignment = center
                 ws.cell(row_cursor, col + 1, hrs if hrs else 0).alignment = center
+                week_tot_hrs += float(hrs or 0.0)
+            tot_c = ws.cell(row_cursor, 16, round(week_tot_hrs, 2))
+            tot_c.font = bold
+            tot_c.alignment = center
             if w_idx == 0:
                 ws.cell(row_cursor, 17, 0)
                 ws.cell(row_cursor, 18, 0)
@@ -557,6 +566,7 @@ def build_shop_workbook_bytes(info, shop_code, shifts, staff_list=None):
     ws.column_dimensions["A"].width = 18
     for c in range(2, 16):
         ws.column_dimensions[get_column_letter(c)].width = 16 if c % 2 == 0 else 6
+    ws.column_dimensions["P"].width = 10
 
     buf = BytesIO()
     wb.save(buf)
@@ -603,6 +613,7 @@ def format_whatsapp_shop_week(shop_code, week_dates, shifts):
     header = f"📅【{label} 更表】{valid_dates[0].month}/{valid_dates[0].day} – {valid_dates[-1].month}/{valid_dates[-1].day}"
     lines = [header, ""]
     by_date = {}
+    hrs_by_name = {}
     for row in shifts:
         wd = row["work_date"]
         shop = row.get("shop_code") or ""
@@ -614,6 +625,7 @@ def format_whatsapp_shop_week(shop_code, week_dates, shifts):
         if shop == shop_code:
             tag = f"（→ {short_shop_token(split_shop)}-{row.get('split_end', '')}）" if split_shop else ""
             by_date.setdefault(wd, []).append(f"  • {name}：{txt}{tag}")
+            hrs_by_name[name] = round(hrs_by_name.get(name, 0.0) + shift_hours(txt, row.get("split_end") or ""), 2)
         elif split_shop == shop_code:
             # Mid-day transfer arriving at this shop
             end_part = row.get("split_end") or ""
@@ -621,6 +633,8 @@ def format_whatsapp_shop_week(shop_code, week_dates, shifts):
             start_at_second = m.group(1).split("-")[1].strip() if m else ""
             span = f"{start_at_second}-{end_part}" if (start_at_second and end_part) else (end_part or txt)
             by_date.setdefault(wd, []).append(f"  • {name}：{span} [半日轉來←{short_shop_token(shop)}]")
+            if start_at_second and end_part:
+                hrs_by_name[name] = round(hrs_by_name.get(name, 0.0) + shift_hours(f"{start_at_second}-{end_part}"), 2)
 
     for d in valid_dates:
         wd_zh = _WEEKDAYS_ZH[d.weekday()]
@@ -630,4 +644,10 @@ def format_whatsapp_shop_week(shop_code, week_dates, shifts):
             lines.extend(entries)
         else:
             lines.append("  （暫未排班）")
+    if hrs_by_name:
+        lines.append("")
+        lines.append("⏱️ 本週總時數：")
+        for nm, h in sorted(hrs_by_name.items()):
+            h_txt = f"{int(h)}h" if h == int(h) else f"{h:g}h"
+            lines.append(f"  • {nm}：{h_txt}")
     return "\n".join(lines)

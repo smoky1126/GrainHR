@@ -1185,6 +1185,167 @@ class TestRetailAIRoster(unittest.TestCase):
         self.assertNotIn(("RPT9", week[0].isoformat()), by_ex)
         self.assertEqual(res_ex["critical_violations"], [])
 
+    def test_exports_include_per_staff_total_hours(self):
+        """Per-shop JPEG, all-shops overview JPEG/PDF, Excel col P, and WhatsApp text must all show per-staff total hours."""
+        from datetime import timedelta
+        from io import BytesIO
+        from openpyxl import load_workbook
+        from PIL import Image
+        from payroll.roster.image import (
+            _cell_hours_for_row,
+            render_all_shops_overview_jpeg,
+            render_all_shops_overview_pdf,
+            render_roster_week_jpeg,
+        )
+        from payroll.roster.io import build_shop_workbook_bytes, format_whatsapp_shop_week
+
+        sc = self.s1
+        sc2 = self.s2 if self.s2 != sc else "S2_Retail"
+        week = [date(2026, 12, 28) + timedelta(days=i) for i in range(7)]
+        people = [
+            {"employee_no": "H1", "name_zh": "甲一", "roster_hint": "Amy", "roster_name": "甲一", "display_name": "甲一 (Amy)", "home_shop": sc, "is_pt": False},
+            {"employee_no": "H2", "name_zh": "乙二", "roster_hint": "Bob", "roster_name": "乙二", "display_name": "乙二 (Bob)", "home_shop": sc2, "is_pt": False},
+        ]
+        shifts = [
+            {"employee_no": "H1", "roster_name": "甲一", "home_shop": sc, "work_date": week[0].isoformat(), "shop_code": sc, "shift_text": "08:15-17:45", "split_shop": "", "split_end": ""},
+            {"employee_no": "H1", "roster_name": "甲一", "home_shop": sc, "work_date": week[1].isoformat(), "shop_code": sc2, "shift_text": "12:15-21:45", "split_shop": "", "split_end": ""},
+            {"employee_no": "H1", "roster_name": "甲一", "home_shop": sc, "work_date": week[2].isoformat(), "shop_code": sc, "shift_text": "休假", "split_shop": "", "split_end": ""},
+            {"employee_no": "H2", "roster_name": "乙二", "home_shop": sc2, "work_date": week[0].isoformat(), "shop_code": sc2, "shift_text": "09:45-15:45", "split_shop": sc, "split_end": "21:45"},
+        ]
+        # Verify exact cell-hours logic (home staff counts full 9.5h + 9.5h = 19h; arriving visitor split counts 2nd leg 6h)
+        self.assertEqual(_cell_hours_for_row(shifts[0], sc, sc), 9.5)
+        self.assertEqual(_cell_hours_for_row(shifts[1], sc, sc), 9.5)
+        self.assertEqual(_cell_hours_for_row(shifts[2], sc, sc), 0.0)
+        self.assertEqual(_cell_hours_for_row(shifts[3], sc, sc2), 6.0)
+
+        # Render per-shop JPEG + overview JPEG + PDF and verify valid dimensions (includes total-hours column)
+        jpg_shop = render_roster_week_jpeg(people, week, shifts, focus_shop=sc)
+        with Image.open(BytesIO(jpg_shop)) as im:
+            self.assertEqual(im.size[0], 1752)
+        jpg_all = render_all_shops_overview_jpeg(people, week, shifts, [sc])
+        with Image.open(BytesIO(jpg_all)) as im:
+            self.assertEqual(im.size[0], 1752)
+        pdf_all = render_all_shops_overview_pdf(people, week, shifts, [sc])
+        self.assertTrue(pdf_all.startswith(b"%PDF-"))
+
+        # WhatsApp text includes weekly total hours summary
+        wa_txt = format_whatsapp_shop_week(sc, week, shifts)
+        self.assertIn("本週總時數", wa_txt)
+        self.assertIn("甲一：9.5h", wa_txt)
+        self.assertIn("乙二：6h", wa_txt)
+
+        # Excel workbook col P (col 16) carries weekly total hours
+        wb_bytes = build_shop_workbook_bytes(
+            {"year": 2026, "month": 12, "month_token": "Dec", "sheet": "12月"},
+            sc,
+            shifts,
+            staff_list=people,
+        )
+        wb = load_workbook(BytesIO(wb_bytes))
+        ws = wb["12月"]
+        p_vals = [ws.cell(r, 16).value for r in range(1, ws.max_row + 1)]
+        self.assertIn("週總時數", p_vals)
+        self.assertIn(9.5, p_vals)
+
+    def test_incremental_refine_preserves_untouched_cells_and_history_and_repairs(self):
+        """Incremental refinement mode should send current_schedule + previous_rounds to AI,
+        patch ONLY targeted cells (no reshuffling), persist history, and auto-repair a critical gap."""
+        from datetime import timedelta
+        from payroll.roster.ai_scheduler import run_retail_ai_schedule
+        from payroll.roster.store import (
+            append_week_feedback_history,
+            bulk_upsert_shifts,
+            clear_week_feedback_history,
+            load_week_feedback_history,
+        )
+
+        sc = self.s1
+        week = [date(2026, 12, 28) + timedelta(days=i) for i in range(7)]
+        # Verify production-prefixed note/history keys are never truncated
+        hist_key = "production:2026-12-28"
+        clear_week_feedback_history(hist_key)
+        append_week_feedback_history(hist_key, {"mode": "refine", "note": "第一輪意見", "changes_zh": ["A 改休週三"]})
+        hist = load_week_feedback_history(hist_key)
+        self.assertEqual(len(hist), 1)
+        self.assertEqual(hist[0]["round"], 1)
+        self.assertEqual(hist[0]["note"], "第一輪意見")
+
+        rules = {
+            sc: {
+                "min_weekday": 2, "min_sat": 2, "min_sun": 2, "min_ph": 2,
+                "weekday_slots": [{"role": "am", "time": "08:15-17:45"}, {"role": "pm", "time": "11:45-21:15"}],
+                "sat_slots": [{"role": "am", "time": "08:15-17:45"}, {"role": "pm", "time": "11:45-21:15"}],
+                "sun_slots": [{"role": "am", "time": "08:15-17:45"}, {"role": "pm", "time": "11:45-21:15"}],
+                "ph_slots": [{"role": "am", "time": "08:15-17:45"}, {"role": "pm", "time": "11:45-21:15"}],
+            }
+        }
+        people = [
+            {"employee_no": "R201", "roster_name": "One", "display_name": "One", "pool": "retail", "home_shop": sc, "is_pt": False},
+            {"employee_no": "R202", "roster_name": "Two", "display_name": "Two", "pool": "retail", "home_shop": sc, "is_pt": False},
+            {"employee_no": "R203", "roster_name": "Three", "display_name": "Three", "pool": "retail", "home_shop": sc, "is_pt": False},
+        ]
+        # Seed a clean Round-1 schedule in DB
+        seed_rows = []
+        for idx, d in enumerate(week):
+            iso = d.isoformat()
+            seed_rows.append({"employee_no": "R201", "roster_name": "One", "pool": "retail", "home_shop": sc, "work_date": iso, "shop_code": sc, "shift_text": "休假" if idx == 0 else "08:15-17:45", "note": "ai"})
+            seed_rows.append({"employee_no": "R202", "roster_name": "Two", "pool": "retail", "home_shop": sc, "work_date": iso, "shop_code": sc, "shift_text": "休假" if idx == 1 else ("08:15-17:45" if idx == 0 else "11:45-21:15"), "note": "ai"})
+            seed_rows.append({"employee_no": "R203", "roster_name": "Three", "pool": "retail", "home_shop": sc, "work_date": iso, "shop_code": sc, "shift_text": "休假" if idx == 2 else "11:45-21:15", "note": "ai"})
+        bulk_upsert_shifts(seed_rows)
+
+        calls = []
+
+        def fake_refine_transport(_url, _token, body):
+            payload = json.loads(body["contents"][0]["parts"][0]["text"])
+            calls.append(payload)
+            if len(calls) == 1:
+                # Round 1 response intentionally forgets to cover AM opener on week[3] -> triggers auto-repair!
+                resp = {
+                    "edits": [
+                        {"employee_no": "R201", "work_date": week[3].isoformat(), "shop_code": sc, "shift_text": "休假", "reason_zh": "按主管要求改休假"},
+                    ],
+                    "changes_summary_zh": ["One 12-31 改休假"],
+                    "verdict_zh": "已將 One 週四改休假。",
+                }
+            else:
+                # Auto-repair turn swaps R203 (who rested week[2]!) onto AM opener on week[3]!
+                resp = {
+                    "edits": [
+                        {"employee_no": "R203", "work_date": week[3].isoformat(), "shop_code": sc, "shift_text": "08:15-17:45", "reason_zh": "補開門早更"},
+                    ],
+                    "changes_summary_zh": ["Three 12-31 頂開門早更 08:15-17:45"],
+                    "verdict_zh": "已微調 2 格並自動補齊週四早更，其餘 19 格原樣保留。",
+                }
+            return 200, {"candidates": [{"content": {"parts": [{"text": json.dumps(resp, ensure_ascii=False)}]}, "finishReason": "STOP"}]}
+
+        res = run_retail_ai_schedule(
+            week,
+            people,
+            user_instructions="One 週四改放假",
+            refine_existing=True,
+            feedback_history=hist,
+            selected_shops=[sc],
+            shop_rules=rules,
+            enable_ai_review=False,
+            cfg={"project": "test-proj", "location": "global", "model": "gemini-helium"},
+            transport=fake_refine_transport,
+        )
+        # Verify previous_rounds + current_schedule were sent, auto-repair ran, and ONLY 2 cells changed!
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[0]["previous_rounds"][0]["note"], "第一輪意見")
+        self.assertIn("R201", calls[0]["current_schedule"])
+        self.assertTrue(res["refine_mode"])
+        self.assertTrue(res["retried"])
+        self.assertEqual(res["changed_cell_count"], 2)
+        self.assertEqual(res["critical_violations"], [])
+        by_ed = {(s["employee_no"], s["work_date"]): s for s in res["shifts"]}
+        self.assertEqual(by_ed[("R201", week[3].isoformat())]["shift_text"], "休假")
+        self.assertEqual(by_ed[("R203", week[3].isoformat())]["shift_text"], "08:15-17:45")
+        # Untouched days (e.g. week[0], week[1], week[5], week[6]) stay 100% identical!
+        self.assertEqual(by_ed[("R201", week[0].isoformat())]["shift_text"], "休假")
+        self.assertEqual(by_ed[("R202", week[1].isoformat())]["shift_text"], "休假")
+        self.assertEqual(by_ed[("R203", week[2].isoformat())]["shift_text"], "休假")
+
 
 if __name__ == "__main__":
     unittest.main()

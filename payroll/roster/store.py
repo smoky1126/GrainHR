@@ -837,12 +837,15 @@ def bulk_save_ot_adjustments(items, *, who=""):
 
 
 def load_week_note(week_start):
-    """Return saved Cantonese weekly instruction note for `week_start` (YYYY-MM-DD)."""
+    """Return saved Cantonese weekly instruction note for `week_start` (e.g. '2026-12-28' or 'production:2026-12-28')."""
+    key = str(week_start or "").strip()
+    if not key:
+        return ""
     db = _connect()
     try:
         row = db.execute(
             "SELECT notes FROM roster_week_notes WHERE week_start = ?",
-            (str(week_start)[:10],),
+            (key,),
         ).fetchone()
         return str(row["notes"] or "") if row else ""
     finally:
@@ -851,6 +854,9 @@ def load_week_note(week_start):
 
 def save_week_note(week_start, notes, *, who=""):
     """Persist weekly AI scheduling note in roster.db so it survives regenerates & refreshes."""
+    key = str(week_start or "").strip()
+    if not key:
+        return
     now = _now()
     user = who or actor() or "user"
     db = _connect()
@@ -864,11 +870,49 @@ def save_week_note(week_start, notes, *, who=""):
                 updated_at = excluded.updated_at,
                 updated_by = excluded.updated_by
             """,
-            (str(week_start)[:10], str(notes or "").strip(), now, user),
+            (key, str(notes or "").strip(), now, user),
         )
         db.commit()
     finally:
         db.close()
+    snapshot_if_due()
+
+
+def _history_key(note_key):
+    return f"history:{str(note_key or '').strip()}"
+
+
+def load_week_feedback_history(note_key):
+    """Return chronological list of iterative AI modification rounds for a week."""
+    raw = load_week_note(_history_key(note_key))
+    if not raw:
+        return []
+    try:
+        parsed = json.loads(raw)
+        if isinstance(parsed, list):
+            return [x for x in parsed if isinstance(x, dict)]
+    except Exception:
+        pass
+    return []
+
+
+def append_week_feedback_history(note_key, entry, *, who=""):
+    """Append one round of manager feedback & applied changes (retaining latest 12 rounds)."""
+    if not isinstance(entry, dict):
+        return []
+    hist = load_week_feedback_history(note_key)
+    item = dict(entry)
+    item["round"] = (int(hist[-1].get("round") or len(hist)) + 1) if hist else 1
+    item.setdefault("ts", datetime.now().strftime("%m-%d %H:%M"))
+    hist.append(item)
+    hist = hist[-12:]
+    save_week_note(_history_key(note_key), json.dumps(hist, ensure_ascii=False), who=who)
+    return hist
+
+
+def clear_week_feedback_history(note_key, *, who=""):
+    """Clear iterative modification history for a week when starting fresh."""
+    save_week_note(_history_key(note_key), "[]", who=who)
 
 
 _AVOID_PAIRS_KEY = "__avoid_pairs__"

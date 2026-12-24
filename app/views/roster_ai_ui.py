@@ -21,11 +21,13 @@ from payroll.roster.history import build_staff_profiles, compute_retail_balances
 from payroll.roster.image import render_all_shops_overview_jpeg, render_all_shops_overview_pdf
 from payroll.roster.store import (
     bulk_save_ot_adjustments,
+    clear_week_feedback_history,
     clear_week_shifts,
     is_leave_text,
     load_avoid_pairs,
     load_shifts,
     load_shop_rules,
+    load_week_feedback_history,
     load_week_note,
     normalize_shift_text,
     save_avoid_pairs,
@@ -326,21 +328,30 @@ def render_roster_ai_panel(week_dates, pool_people, pool_shop_list, staff_df, *,
             auto_applied = bool(res.get("auto_applied"))
             applied_cnt = int(res.get("applied_count") or 0)
             hdr_badge = (
-                f"✅ 已自動套用到下方更表（共 {applied_cnt} 格）"
-                if auto_applied
-                else "📋 Plan B 預演完成（尚未覆蓋主更表）"
+                f"✅ 已基於原更表精準微調 {int(res.get('changed_cell_count') or 0)} 格（共 {applied_cnt} 格已更新）"
+                if (auto_applied and res.get("refine_mode"))
+                else (
+                    f"✅ 已自動套用到下方更表（共 {applied_cnt} 格）"
+                    if auto_applied
+                    else "📋 Plan B 預演完成（尚未覆蓋主更表）"
+                )
             )
             st.success(
                 f"**{hdr_badge}**（引擎：`{res.get('model', '')}`"
-                + (" · 已自動套用 AI 微調優化" if res.get("retried") else "")
+                + (" · 已自動補位修復" if res.get("retried") else "")
                 + f"）\n\n{res.get('summary_zh') or f'已完成{dept_short}下星期更表編排。'}"
             )
 
             img_changes = res.get("image_changes_zh") or []
             if img_changes:
+                chg_title = (
+                    f"🔄 本輪 AI 微調改動明細（共 {len(img_changes)} 項）"
+                    if res.get("refine_mode")
+                    else f"📸 AI 從圖片識別到的修改（共 {len(img_changes)} 項）"
+                )
                 st.info(
                     "\n".join(f"- {ln}" for ln in img_changes),
-                    title=f"📸 AI 從圖片識別到的修改（共 {len(img_changes)} 項）",
+                    title=chg_title,
                 )
 
             skipped_inactive = res.get("skipped_inactive") or []
@@ -607,15 +618,36 @@ def render_roster_ai_panel(week_dates, pool_people, pool_shop_list, staff_df, *,
                 else:
                     st.caption("📋 AI 會完整照圖片入面的版本（連同手寫修改）直接匯入更表，唔會自動重排其他格子，同時幫你檢查有無唔夠人或夜轉早。")
 
+        # Show accumulated per-week feedback history so iterative corrections never forget earlier rounds!
+        fb_history = load_week_feedback_history(note_storage_key)
+        if fb_history:
+            with st.expander(f"📝 本週 AI 修正紀錄（已記住 {len(fb_history)} 輪意見 · 唔會忘記上輪改動）", expanded=False):
+                for h_item in fb_history:
+                    r_no = h_item.get("round", "?")
+                    ts = h_item.get("ts", "")
+                    m_lbl = {"refine": "微調", "exact_image": "圖片匯入", "rebalance": "圖片重排"}.get(h_item.get("mode", ""), "排班")
+                    bits = [f"**第 {r_no} 輪**（{ts} · {m_lbl}）"]
+                    if h_item.get("image_count"):
+                        bits.append(f"附 {h_item['image_count']} 張圖片")
+                    if h_item.get("note"):
+                        bits.append(f"備註：{h_item['note']}")
+                    st.markdown(" — ".join(bits))
+                    for ch_ln in (h_item.get("changes_zh") or [])[:5]:
+                        st.caption(f"• {ch_ln}")
+                if st.button("🧹 清除本週修正紀錄（重新開始）", key=f"ai-clear-hist-{pool_norm}-{week_start.isoformat()}"):
+                    clear_week_feedback_history(note_storage_key)
+                    st.toast("已清除本週 AI 修正紀錄。")
+                    st.rerun()
+
         notes_key = f"ai-notes-{pool_norm}-{week_start.isoformat()}"
         if notes_key not in st.session_state:
             st.session_state[notes_key] = load_week_note(note_storage_key)
         notes = st.text_area(
-            "🗣️ 本週特別要求（自動儲存，重新生成唔使重打）",
+            "🗣️ 本輪特別要求／陳小姐意見（自動儲存，配合上方修正紀錄累積記住）",
             placeholder=(
                 "例如：星期三張師傅想放假；星期五灣仔餅房加多 1 個幫手；星期六楊師傅返半日 07:00-11:30…"
                 if is_prod
-                else "例如：兼職同事只返星期一二四 08:30-21:15；星期五六假期分店 A 要多 1 個幫手；陳小明想星期二放假…"
+                else "例如：陳小姐話 Eudora 改放三四五，Carol 唔好返週日早更，其餘照舊…"
             ),
             height=90,
             key=notes_key,
@@ -627,13 +659,23 @@ def render_roster_ai_panel(week_dates, pool_people, pool_shop_list, staff_df, *,
             if r.get("employee_no") in selected_emps
         ]
         existing_work_cnt = sum(1 for r in existing_week if r.get("shift_text") and not is_leave_text(r["shift_text"]))
-        mode_opts = ("fill_blanks", "keep_all_leaves", "fresh_all")
-        mode_labels = {
-            "fill_blanks": "只補空白格（保留已填班次及假期）",
-            "keep_all_leaves": "重排上班（保留全部休假／年假）",
-            "fresh_all": "整週重新排班（只保留年假／病假）",
-        }
-        default_mode = "fresh_all" if existing_work_cnt > 0 else "fill_blanks"
+        if existing_work_cnt > 0:
+            mode_opts = ("refine_existing", "fresh_all", "keep_all_leaves", "fill_blanks")
+            mode_labels = {
+                "refine_existing": "🔄 基於現有更表微調（推薦 · 唔成張重洗）",
+                "fresh_all": "整週從頭重排（只保留年假／病假）",
+                "keep_all_leaves": "重排上班（保留全部休假／年假）",
+                "fill_blanks": "只補空白格（保留已填班次及假期）",
+            }
+            default_mode = "refine_existing"
+        else:
+            mode_opts = ("fill_blanks", "keep_all_leaves", "fresh_all")
+            mode_labels = {
+                "fill_blanks": "只補空白格（保留已填班次及假期）",
+                "keep_all_leaves": "重排上班（保留全部休假／年假）",
+                "fresh_all": "整週從頭重排（只保留年假／病假）",
+            }
+            default_mode = "fill_blanks"
         mode = st.segmented_control(
             "排班模式",
             options=mode_opts,
@@ -641,8 +683,10 @@ def render_roster_ai_panel(week_dates, pool_people, pool_shop_list, staff_df, *,
             format_func=lambda k: mode_labels[k],
             key=f"ai-mode-{pool_norm}-{week_start.isoformat()}",
         ) or default_mode
-        if existing_work_cnt > 0 and mode == "fresh_all":
-            st.caption(f"🔄 偵測到所選分店下星期已有 {existing_work_cnt} 格舊班次，已切換為「整週重新排班」（自動重排例假休假，仍強制保留年假／病假／勞工假）。")
+        if existing_work_cnt > 0 and mode == "refine_existing":
+            st.caption(f"🔄 偵測到本週已有 {existing_work_cnt} 格班次：將直接在現有更表上按今輪意見／圖片做**最小幅度微調**（記住過往修正紀錄，其餘已確認班次全部保留）。")
+        elif existing_work_cnt > 0 and mode == "fresh_all":
+            st.caption(f"♻️ 「整週從頭重排」會由零重新運算全週更表（只保留年假／病假／勞工假，仍會參考本週修正紀錄）。")
         elif existing_work_cnt > 0 and mode == "fill_blanks":
             st.warning(f"⚠️ 所選分店下星期已有 {existing_work_cnt} 格上班班次——「只補空白格」不會覆蓋舊班次。")
 
@@ -754,9 +798,13 @@ def render_roster_ai_panel(week_dates, pool_people, pool_shop_list, staff_df, *,
                     st.rerun()
 
         go_label = (
-            f"📸 讀取 {len(uploaded_imgs)} 份圖片並開始 AI 修改更表"
+            f"📸 讀取 {len(uploaded_imgs)} 份圖片並開始 AI {'微調' if mode == 'refine_existing' else '修改'}更表"
             if uploaded_imgs
-            else "✨ 開始 AI 智能排班"
+            else (
+                "🔄 按今輪意見基於現有更表微調"
+                if mode == "refine_existing"
+                else "✨ 開始 AI 智能排班"
+            )
         )
         if st.button(
             go_label,
@@ -782,6 +830,9 @@ def render_roster_ai_panel(week_dates, pool_people, pool_shop_list, staff_df, *,
                 user_instructions=notes,
                 reference_images=ref_payload or None,
                 image_mode=img_mode,
+                refine_existing=(mode == "refine_existing"),
+                feedback_history=fb_history,
+                note_storage_key=note_storage_key,
                 keep_existing_work=(mode == "fill_blanks"),
                 keep_regular_rest=(mode != "fresh_all"),
                 selected_shops=list(picked_shops),
