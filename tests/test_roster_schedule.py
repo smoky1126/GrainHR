@@ -279,10 +279,22 @@ class TestRosterUIAndRBAC(unittest.TestCase):
             wa_btn.click().run()
             self.assertFalse(at.exception)
 
-            # Switch to Production pool
+            # Switch to Production pool and verify separated subgroups (shop bakeries vs central units)
             at.session_state["roster-pool"] = "production"
             at.run()
             self.assertFalse(at.exception)
+
+            from app.views.roster import _production_subgroups
+            subs = _production_subgroups([
+                ("P1_Bread", "Shop 1 Bakery"),
+                ("P2_Bread", "Shop 2 Bakery"),
+                ("3F_Bread", "Central Bakery"),
+                ("3F_Pastry", "Central Pastry"),
+            ])
+            self.assertEqual([k for k, _, _ in subs], ["shops", "3F_Bread", "3F_Pastry"])
+            self.assertEqual([c for c, _ in subs[0][2]], ["P1_Bread", "P2_Bread"])
+            self.assertEqual([c for c, _ in subs[1][2]], ["3F_Bread"])
+            self.assertEqual([c for c, _ in subs[2][2]], ["3F_Pastry"])
 
 
 if __name__ == "__main__":

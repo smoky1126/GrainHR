@@ -65,6 +65,22 @@ _SIMPLE_LEAVES = ("休假", "年假", "病假", "勞工假", "生日假", "無�
 _TIME_RANGE_RE = re.compile(r"(\d{1,2}:\d{2}\s*-\s*\d{1,2}:\d{2})")
 
 
+def _production_subgroups(all_prod_shops):
+    """Split production locations into:
+    - `shops`: retail-attached shop bakeries (codes not starting with `3F_`)
+    - one separate group per central `3F_*` unit (e.g. central bread / pastry), labeled from config.
+    """
+    shop_bakeries = [(c, lbl) for c, lbl in all_prod_shops if not c.startswith("3F_")]
+    central_units = [(c, lbl) for c, lbl in all_prod_shops if c.startswith("3F_")]
+    groups = []
+    if shop_bakeries:
+        groups.append(("shops", f"🏪 門市餅房（{len(shop_bakeries)} 店）", shop_bakeries))
+    for code, lbl in central_units:
+        icon = "🧁" if "pastry" in code.lower() else "🏭"
+        groups.append((code, f"{icon} {lbl}", [(code, lbl)]))
+    return groups
+
+
 def _week_title(monday, today=None):
     ref = today or date.today()
     this_mon = ref - timedelta(days=ref.weekday())
@@ -386,12 +402,10 @@ def page_roster():
             st.session_state["roster-monday"] = (monday + timedelta(days=7)).isoformat()
             st.rerun()
 
-    pool_shop_list = pool_shops(pool)
-    if not pool_shop_list:
+    all_pool_shop_list = pool_shops(pool)
+    if not all_pool_shop_list:
         st.info("尚未設定此部門的分店。")
         return
-    shop_codes = [c for c, _ in pool_shop_list]
-    shop_labels = dict(pool_shop_list)
 
     # Active staff for this week (staff resigning later in/after this week stay visible until their last day!)
     all_people = active_staff_roster(
@@ -401,7 +415,37 @@ def page_roster():
         lookback_months=3,
         week_start=week_dates[0],
     )
-    pool_people = [p for p in all_people if p["pool"] == pool]
+    all_pool_people = [p for p in all_people if p["pool"] == pool]
+
+    # Separate Production cleanly into Shop Bakeries vs each central 3F unit (for both viewing & exporting!)
+    prod_group = None
+    group_title_short = pool_labels[pool].split(" ")[-1]
+    if pool == "production":
+        subgroups = _production_subgroups(all_pool_shop_list)
+        if len(subgroups) > 1:
+            sub_opts = [k for k, _, _ in subgroups]
+            sub_labels = {k: lbl for k, lbl, _ in subgroups}
+            sub_shops = {k: lst for k, _, lst in subgroups}
+            prod_group = st.segmented_control(
+                "生產分區",
+                options=sub_opts,
+                default=sub_opts[0],
+                format_func=lambda k: sub_labels[k],
+                label_visibility="collapsed",
+                key="mom-prod-group",
+            ) or sub_opts[0]
+            pool_shop_list = sub_shops[prod_group]
+            group_title_short = "門市餅房" if prod_group == "shops" else (shop_label(prod_group) or prod_group)
+        else:
+            pool_shop_list = all_pool_shop_list
+            prod_group = subgroups[0][0] if subgroups else "shops"
+    else:
+        pool_shop_list = all_pool_shop_list
+
+    group_slug = f"production-{prod_group}" if (pool == "production" and prod_group) else pool
+    shop_codes = [c for c, _ in pool_shop_list]
+    shop_labels = dict(pool_shop_list)
+    group_shop_set = set(shop_codes)
 
     # Row 2: Shop selector pills
     if len(shop_codes) > 1:
@@ -410,16 +454,32 @@ def page_roster():
             "選擇分店",
             options=shop_opts,
             default=shop_codes[0],
-            format_func=lambda c: "全部店一覽" if c == "ALL" else short_shop_name(c),
+            format_func=lambda c: f"全部 {len(shop_codes)} 店一覽" if c == "ALL" else short_shop_name(c),
             label_visibility="collapsed",
-            key=f"mom-shop-{pool}",
+            key=f"mom-shop-{group_slug}",
         ) or shop_codes[0]
         focus_shop = None if picked_shop_opt == "ALL" else picked_shop_opt
     else:
         focus_shop = shop_codes[0]
 
     # Load shifts + live rolling OT/rest balances once (shared across exports & inline editable table)
-    week_shifts = load_shifts(week_dates[0].isoformat(), week_dates[-1].isoformat(), pool=pool)
+    all_week_shifts = load_shifts(week_dates[0].isoformat(), week_dates[-1].isoformat(), pool=pool)
+    group_loaned = {
+        r["employee_no"]
+        for r in all_week_shifts
+        if r.get("shop_code") in group_shop_set or r.get("split_shop") in group_shop_set
+    }
+    pool_people = [
+        p for p in all_pool_people
+        if p["home_shop"] in group_shop_set or p["employee_no"] in group_loaned
+    ]
+    pool_emp_set = {p["employee_no"] for p in pool_people}
+    week_shifts = [
+        r for r in all_week_shifts
+        if r.get("shop_code") in group_shop_set
+        or r.get("split_shop") in group_shop_set
+        or (is_leave_text(r.get("shift_text") or "") and r.get("employee_no") in pool_emp_set)
+    ]
     month_shifts = load_month_shifts(primary_info["year"], primary_info["month"], pool=pool)
     month_stats = summarize_month_by_employee(month_shifts)
     shop_rules_map = load_shop_rules(pool, shop_codes=shop_codes) if pool in {"retail", "production"} else {}
@@ -441,8 +501,8 @@ def page_roster():
     else:
         shown_people = pool_people
 
-    # Row 3: Mom's simple one-click action buttons (AI Smart Schedule for Retail & Production + Copy + Visiting + JPEG + Preview)
-    ai_enabled = pool in {"retail", "production"}
+    # Row 3: Simple one-click action buttons (AI Smart Schedule for Retail & Shop Bakeries + Copy + Visiting + JPEG + Preview)
+    ai_enabled = (pool == "retail") or (pool == "production" and prod_group == "shops")
     ai_panel_key = f"roster-ai-panel-open-{pool}" if pool != "retail" else "roster-ai-panel-open"
     ai_task_key = f"roster-ai-task-{pool}-{monday.isoformat()}" if pool != "retail" else f"roster-ai-task-{monday.isoformat()}"
     ai_task_id = st.session_state.get(ai_task_key)
@@ -471,12 +531,20 @@ def page_roster():
         else:
             st.info("上星期暫未有排班資料（或這星期已排好）。可按最下方「更多工具 → 匯入本月現有更表」。")
 
-    if b2.button("➕ 調他店同事／自訂時間", width="stretch", key=f"mom-special-{pool}-{focus_shop or 'all'}"):
-        _special_shift_dialog(pool, week_dates, pool_people, pool_shop_list, focus_shop)
+    if b2.button("➕ 調他店同事／自訂時間", width="stretch", key=f"mom-special-{group_slug}-{focus_shop or 'all'}"):
+        _special_shift_dialog(pool, week_dates, all_pool_people, all_pool_shop_list, focus_shop)
 
-    jpeg_title = f"{shop_label(focus_shop) or focus_shop} · 每週更表" if focus_shop else f"{pool_labels[pool].split(' ')[-1]} · 全 {len(shop_codes)} 店每週更表總覽"
+    jpeg_title = (
+        f"{shop_label(focus_shop) or focus_shop} · 每週更表"
+        if focus_shop
+        else f"{group_title_short} · 全 {len(shop_codes)} 店每週更表總覽"
+    )
     span_str = f"{week_dates[0].month}月{week_dates[0].day}日-{week_dates[-1].month}月{week_dates[-1].day}日"
-    jpeg_fname = f"{(shop_label(focus_shop) or focus_shop) if focus_shop else (pool + '_全店總覽')}_更表_{span_str}.jpg"
+    jpeg_fname = (
+        f"{shop_label(focus_shop) or focus_shop}_更表_{span_str}.jpg"
+        if focus_shop
+        else f"{group_title_short}_全{len(shop_codes)}店總覽_更表_{span_str}.jpg"
+    )
 
     def _make_jpeg():
         if focus_shop or len(shop_codes) <= 1:
@@ -499,25 +567,36 @@ def page_roster():
             rules_by_shop=shop_rules_map,
         )
 
+    pdf_title = (
+        f"{group_title_short} · 全 {len(shop_codes)} 店每週更表總覽"
+        if len(shop_codes) > 1
+        else f"{group_title_short} · 每週更表總覽"
+    )
+    pdf_fname = (
+        f"{group_title_short}_全{len(shop_codes)}店_一頁總表_{span_str}.pdf"
+        if len(shop_codes) > 1
+        else f"{group_title_short}_一頁總表_{span_str}.pdf"
+    )
+
     def _make_pdf():
         return render_all_shops_overview_pdf(
             pool_people,
             week_dates,
             week_shifts,
             shop_codes,
-            title_override=f"{pool_labels[pool].split(' ')[-1]} · 全 {len(shop_codes)} 店每週更表總覽",
+            title_override=pdf_title,
             balances=retail_balances,
             rules_by_shop=shop_rules_map,
         )
 
     b3.download_button(
-        "🖼️ 下載更表圖片 (JPEG)" if focus_shop else "🖼️ 全店總覽圖 (JPEG)",
+        "🖼️ 下載更表圖片 (JPEG)" if focus_shop else f"🖼️ {group_title_short}總覽圖 (JPEG)",
         data=_make_jpeg,
         file_name=jpeg_fname,
         mime="image/jpeg",
         width="stretch",
         on_click="ignore",
-        key=f"mom-dl-jpg-{pool}-{focus_shop or 'all'}-{monday.isoformat()}",
+        key=f"mom-dl-jpg-{group_slug}-{focus_shop or 'all'}-{monday.isoformat()}",
     )
 
     wa_toggle_key = f"mom-wa-open-{pool}"
@@ -530,13 +609,13 @@ def page_roster():
             if len(shop_codes) > 1:
                 x1, x2 = st.columns(2)
                 x1.download_button(
-                    f"📄 下載全 {len(shop_codes)} 店一頁總表 (PDF · 單頁審閱／列印)",
+                    f"📄 下載 {group_title_short}（全 {len(shop_codes)} 店）一頁總表 (PDF)",
                     data=_make_pdf,
-                    file_name=f"{pool}_全{len(shop_codes)}店_一頁總表_{span_str}.pdf",
+                    file_name=pdf_fname,
                     mime="application/pdf",
                     width="stretch",
                     on_click="ignore",
-                    key=f"mom-dl-pdf-{pool}-{monday.isoformat()}",
+                    key=f"mom-dl-pdf-{group_slug}-{monday.isoformat()}",
                 )
                 def _make_shop_jpegs_zip():
                     zbuf = BytesIO()
@@ -560,13 +639,23 @@ def page_roster():
                             zf.writestr(f"{shop_label(sc) or sc}_更表_{span_str}.jpg", img_bytes)
                     return zbuf.getvalue()
                 x2.download_button(
-                    f"📦 打包各分店獨立圖片 (ZIP · 發員工群組)",
+                    f"📦 打包 {group_title_short} 各店圖片 (ZIP · 發員工群組)",
                     data=_make_shop_jpegs_zip,
-                    file_name=f"{pool}_各分店圖片_{span_str}.zip",
+                    file_name=f"{group_title_short}_各店圖片_{span_str}.zip",
                     mime="application/zip",
                     width="stretch",
                     on_click="ignore",
-                    key=f"mom-dl-zipjpg-{pool}-{monday.isoformat()}",
+                    key=f"mom-dl-zipjpg-{group_slug}-{monday.isoformat()}",
+                )
+            else:
+                st.download_button(
+                    f"📄 下載 {group_title_short} 一頁總表 (PDF · 單頁審閱／列印)",
+                    data=_make_pdf,
+                    file_name=pdf_fname,
+                    mime="application/pdf",
+                    width="stretch",
+                    on_click="ignore",
+                    key=f"mom-dl-pdf-{group_slug}-{monday.isoformat()}",
                 )
             st.caption("👇 高清更表圖片預覽（手機上可直接長按圖片儲存或轉發 WhatsApp）：")
             st.image(_make_jpeg(), width="stretch", alt=jpeg_title)
@@ -574,7 +663,7 @@ def page_roster():
                 "或複製文字版給 WhatsApp（選擇分店）",
                 shop_codes,
                 format_func=lambda c: shop_labels.get(c, c),
-                key=f"mom-wa-shop-{pool}",
+                key=f"mom-wa-shop-{group_slug}",
             )
             st.code(
                 format_whatsapp_shop_week(
@@ -723,7 +812,7 @@ def page_roster():
             )
 
         st.caption("💡 **直接點擊下方表格任何一格即可選班次、放假或調店，選完即時自動儲存。**")
-        editor_key = f"roster-grid-{pool}-{focus_shop or 'all'}-{monday.isoformat()}"
+        editor_key = f"roster-grid-{group_slug}-{focus_shop or 'all'}-{monday.isoformat()}"
         st.data_editor(
             grid_df,
             key=editor_key,
@@ -787,56 +876,57 @@ def page_roster():
                     width="stretch",
                     key=f"mom-dl-one-{pool}-{dl_shop}",
                 )
-                zip_buf = BytesIO()
-                with zipfile.ZipFile(zip_buf, "w", zipfile.ZIP_DEFLATED) as zf:
-                    for code in shop_codes:
-                        zf.writestr(
-                            f"{code}_roaster_{primary_info['year']}_{primary_info['month_token']}.xlsx",
-                            build_shop_workbook_bytes(primary_info, code, month_shifts, staff_list=all_people),
-                        )
-                st.download_button(
-                    f"📦 下載全部 {len(shop_codes)} 店 Excel（ZIP）",
-                    data=zip_buf.getvalue(),
-                    file_name=f"rosters_{pool}_{primary_info['year']}_{primary_info['month_token']}.zip",
-                    mime="application/zip",
-                    width="stretch",
-                    key=f"mom-dl-zip-{pool}",
-                )
-
-                def _make_all_jpegs_zip():
-                    jbuf = BytesIO()
-                    with zipfile.ZipFile(jbuf, "w", zipfile.ZIP_DEFLATED) as zf:
+                if len(shop_codes) > 1:
+                    zip_buf = BytesIO()
+                    with zipfile.ZipFile(zip_buf, "w", zipfile.ZIP_DEFLATED) as zf:
                         for code in shop_codes:
-                            loaned = {
-                                r["employee_no"]
-                                for r in week_shifts
-                                if r["shop_code"] == code or r["split_shop"] == code
-                            }
-                            shop_ppl = [p for p in pool_people if p["home_shop"] == code or p["employee_no"] in loaned]
-                            shop_ppl.sort(key=lambda p: (0 if p["home_shop"] == code else 1, p["is_pt"], p["employee_no"]))
-                            jpg = render_roster_week_jpeg(
-                                shop_ppl,
-                                week_dates,
-                                week_shifts,
-                                focus_shop=code,
-                                balances=retail_balances,
-                                rules_by_shop=shop_rules_map,
-                            )
                             zf.writestr(
-                                f"{shop_label(code) or code}_更表_{week_dates[0].month}月{week_dates[0].day}日.jpg",
-                                jpg,
+                                f"{code}_roaster_{primary_info['year']}_{primary_info['month_token']}.xlsx",
+                                build_shop_workbook_bytes(primary_info, code, month_shifts, staff_list=all_people),
                             )
-                    return jbuf.getvalue()
+                    st.download_button(
+                        f"📦 下載 {group_title_short}（全部 {len(shop_codes)} 店）Excel（ZIP）",
+                        data=zip_buf.getvalue(),
+                        file_name=f"rosters_{group_slug}_{primary_info['year']}_{primary_info['month_token']}.zip",
+                        mime="application/zip",
+                        width="stretch",
+                        key=f"mom-dl-zip-{group_slug}",
+                    )
 
-                st.download_button(
-                    f"🖼️ 打包下載全部 {len(shop_codes)} 店更表圖片（JPEG ZIP）",
-                    data=_make_all_jpegs_zip,
-                    file_name=f"roster_images_{pool}_{week_dates[0].isoformat()}.zip",
-                    mime="application/zip",
-                    width="stretch",
-                    on_click="ignore",
-                    key=f"mom-dl-jpg-zip-{pool}-{monday.isoformat()}",
-                )
+                    def _make_all_jpegs_zip():
+                        jbuf = BytesIO()
+                        with zipfile.ZipFile(jbuf, "w", zipfile.ZIP_DEFLATED) as zf:
+                            for code in shop_codes:
+                                loaned = {
+                                    r["employee_no"]
+                                    for r in week_shifts
+                                    if r["shop_code"] == code or r["split_shop"] == code
+                                }
+                                shop_ppl = [p for p in pool_people if p["home_shop"] == code or p["employee_no"] in loaned]
+                                shop_ppl.sort(key=lambda p: (0 if p["home_shop"] == code else 1, p["is_pt"], p["employee_no"]))
+                                jpg = render_roster_week_jpeg(
+                                    shop_ppl,
+                                    week_dates,
+                                    week_shifts,
+                                    focus_shop=code,
+                                    balances=retail_balances,
+                                    rules_by_shop=shop_rules_map,
+                                )
+                                zf.writestr(
+                                    f"{shop_label(code) or code}_更表_{week_dates[0].month}月{week_dates[0].day}日.jpg",
+                                    jpg,
+                                )
+                        return jbuf.getvalue()
+
+                    st.download_button(
+                        f"🖼️ 打包下載 {group_title_short}（{len(shop_codes)} 店）更表圖片（JPEG ZIP）",
+                        data=_make_all_jpegs_zip,
+                        file_name=f"roster_images_{group_slug}_{week_dates[0].isoformat()}.zip",
+                        mime="application/zip",
+                        width="stretch",
+                        on_click="ignore",
+                        key=f"mom-dl-jpg-zip-{group_slug}-{monday.isoformat()}",
+                    )
 
             with m2:
                 st.markdown(f"**3. 發佈 {primary_info['key']} 給系統出糧／打卡用**")
@@ -847,10 +937,10 @@ def page_roster():
                     default=shop_codes,
                     format_func=lambda c: short_shop_name(c),
                     selection_mode="multi",
-                    key=f"mom-pub-shops-{pool}",
+                    key=f"mom-pub-shops-{group_slug}",
                 )
-                ok = st.checkbox("確認發佈並更新系統更表", key=f"mom-pub-ok-{pool}")
-                if st.button("🚀 發佈給出糧系統", type="primary", disabled=not (ok and chosen), width="stretch", key=f"mom-pub-go-{pool}"):
+                ok = st.checkbox("確認發佈並更新系統更表", key=f"mom-pub-ok-{group_slug}")
+                if st.button("🚀 發佈給出糧系統", type="primary", disabled=not (ok and chosen), width="stretch", key=f"mom-pub-go-{group_slug}"):
                     try:
                         written = publish_to_roster_inbox(primary_info, chosen, staff_list=all_people)
                     except Exception as exc:
