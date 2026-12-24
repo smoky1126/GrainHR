@@ -1508,6 +1508,62 @@ class TestRetailAIRoster(unittest.TestCase):
         # And PM->AM on boss's explicit cell is NOT flagged as a critical violation!
         self.assertFalse(any("夜轉早" in c for c in res["critical_violations"]))
 
+    def test_validate_live_week_roster_flags_missing_pm_and_filters_by_focus_shop(self):
+        """Main roster page live validator flags understaffed night shifts & clears once fixed."""
+        from datetime import timedelta
+        from payroll.roster.ai_scheduler import validate_live_week_roster
+
+        sc1 = self.s1
+        sc2 = self.s2 if self.s2 != sc1 else "S2_Retail"
+        week = [date(2026, 12, 28) + timedelta(days=i) for i in range(7)]
+        rules = {
+            sc1: {
+                "min_weekday": 3, "min_sat": 3, "min_sun": 3, "min_ph": 3,
+                "weekday_slots": [
+                    {"role": "am", "time": "08:15-17:45"},
+                    {"role": "pm", "time": "12:15-21:45"},
+                    {"role": "pm", "time": "12:15-21:45"},
+                ],
+            },
+            sc2: {
+                "min_weekday": 2, "min_sat": 2, "min_sun": 2, "min_ph": 2,
+                "weekday_slots": [
+                    {"role": "am", "time": "08:15-17:45"},
+                    {"role": "pm", "time": "11:45-21:15"},
+                ],
+            },
+        }
+        people = [
+            {"employee_no": "L1", "roster_name": "One", "display_name": "One", "home_shop": sc1, "is_pt": False},
+            {"employee_no": "L2", "roster_name": "Two", "display_name": "Two", "home_shop": sc1, "is_pt": False},
+            {"employee_no": "L3", "roster_name": "Three", "display_name": "Three", "home_shop": sc1, "is_pt": False},
+            {"employee_no": "L4", "roster_name": "Four", "display_name": "Four", "home_shop": sc2, "is_pt": False},
+            {"employee_no": "L5", "roster_name": "Five", "display_name": "Five", "home_shop": sc2, "is_pt": False},
+        ]
+        # Blank week stays quiet
+        blank = validate_live_week_roster([], week_dates=week, pool_people=people, pool="retail", shop_rules=rules)
+        self.assertFalse(blank["has_shifts"])
+        self.assertEqual(blank["critical"], [])
+
+        # Populate full week, but leave sc1 with only 1 PM on Mon (needs 2 PM!)
+        shifts = []
+        for idx, d in enumerate(week):
+            iso = d.isoformat()
+            shifts.append({"employee_no": "L1", "work_date": iso, "shop_code": sc1, "shift_text": "08:15-17:45"})
+            shifts.append({"employee_no": "L2", "work_date": iso, "shop_code": sc1, "shift_text": "12:15-21:45"})
+            shifts.append({"employee_no": "L3", "work_date": iso, "shop_code": sc1, "shift_text": "休假" if idx == 0 else "12:15-21:45"})
+            shifts.append({"employee_no": "L4", "work_date": iso, "shop_code": sc2, "shift_text": "08:15-17:45"})
+            shifts.append({"employee_no": "L5", "work_date": iso, "shop_code": sc2, "shift_text": "11:45-21:15"})
+
+        all_view = validate_live_week_roster(shifts, week_dates=week, pool_people=people, pool="retail", shop_rules=rules)
+        self.assertTrue(all_view["has_shifts"])
+        self.assertTrue(any("夜更人手不足" in m and week[0].isoformat() in m for m in all_view["critical"]))
+
+        # When focusing on sc2 (which is fully compliant), sc2 shows 0 criticals + reports 1 other-shop critical!
+        sc2_view = validate_live_week_roster(shifts, week_dates=week, pool_people=people, pool="retail", shop_rules=rules, focus_shop=sc2)
+        self.assertEqual(sc2_view["critical"], [])
+        self.assertGreaterEqual(sc2_view["other_shop_critical_count"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()

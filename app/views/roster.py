@@ -23,7 +23,7 @@ from app.views.roster_ai_ui import (
 from app.views.roster_board import render_headcount_strip_html, short_shop_name
 from payroll.core.config import parse_month
 from payroll.core.settings import shop_label
-from payroll.roster.ai_scheduler import default_ai_shops, get_roster_ai_job
+from payroll.roster.ai_scheduler import default_ai_shops, get_roster_ai_job, validate_live_week_roster
 from payroll.roster.history import compute_retail_balances
 from payroll.roster.image import (
     render_all_shops_overview_jpeg,
@@ -592,6 +592,36 @@ def page_roster():
 
     # Live 7-day headcount strip directly above the editable chart!
     st.html(render_headcount_strip_html(week_dates, week_shifts, focus_shop=focus_shop))
+
+    # Live rule-compliance check (same hard/soft rules as AI scheduler — updates instantly on every edit!)
+    if pool in {"retail", "production"}:
+        live_val = validate_live_week_roster(
+            week_shifts,
+            week_dates=week_dates,
+            pool_people=pool_people,
+            pool=pool,
+            shop_rules=shop_rules_map,
+            focus_shop=focus_shop,
+            staff_df=staff_df,
+            balances=retail_balances,
+        )
+        if live_val["has_shifts"]:
+            live_crit = live_val["critical"]
+            live_warn = live_val["warnings"]
+            other_crit = int(live_val.get("other_shop_critical_count") or 0)
+            if live_crit:
+                st.warning(
+                    "\n".join(f"- {m}" for m in live_crit),
+                    title=f"⚠️ 規則檢查：有 {len(live_crit)} 項硬性規則未滿足（可直接點擊下方表格微調）",
+                )
+            if live_warn:
+                with st.expander(f"💡 規則軟性提醒（共 {len(live_warn)} 項，可按需要微調）", expanded=False):
+                    for m in live_warn:
+                        st.markdown(f"- {m}")
+            if not live_crit and not live_warn and other_crit == 0:
+                st.caption("✅ 本週更表已通過全部規則檢查（開門／收舖人手、連更、連返天數全部合規）。")
+            elif other_crit > 0:
+                st.caption(f"ℹ️ 其他分店尚有 **{other_crit}** 項硬性規則未滿足，點上方「全部店一覽」可一次過查看。")
 
     # Render direct inline st.data_editor
 

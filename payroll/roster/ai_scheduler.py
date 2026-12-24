@@ -19,7 +19,12 @@ import uuid
 
 from payroll.core.settings import actor, shop_label
 from payroll.hiring.vertex import IMAGE_MIMES, call_vertex_ai, prepare_inline_part
-from payroll.roster.history import build_staff_profiles, load_historical_shifts, week_holiday_context
+from payroll.roster.history import (
+    _is_senior_baker_position,
+    build_staff_profiles,
+    load_historical_shifts,
+    week_holiday_context,
+)
 from payroll.roster.solver import solve_retail_schedule
 from payroll.roster.solver_production import (
     _early_slots_for_day as _prod_early_slots,
@@ -2746,3 +2751,156 @@ def wait_for_roster_ai_job(task_id, timeout=10.0):
             return info
         time.sleep(0.02)
     return get_roster_ai_job(task_id)
+
+
+def validate_live_week_roster(
+    week_shifts,
+    *,
+    week_dates,
+    pool_people,
+    pool="retail",
+    shop_rules=None,
+    focus_shop=None,
+    staff_df=None,
+    balances=None,
+):
+    """Fast (<2ms) deterministic live rule check for the main `更表排班` page.
+
+    Runs the exact same Python hard/soft validator used by AI scheduling against the
+    currently saved shifts in `roster.db`, including previous-week streak continuity
+    (10-day SQLite lookback), without running any AI calls or slow Excel history scans.
+    """
+    pool_norm = str(pool or "retail").strip().lower()
+    if pool_norm not in {"retail", "production"} or not week_dates or not pool_people:
+        return {"has_shifts": False, "critical": [], "warnings": [], "other_shop_critical_count": 0}
+
+    all_rules = dict(shop_rules or load_shop_rules(pool_norm))
+    if not all_rules:
+        return {"has_shifts": False, "critical": [], "warnings": [], "other_shop_critical_count": 0}
+
+    # In production overview mode, skip 3/F central kitchen unless the user explicitly selected that tab
+    if pool_norm == "production" and not focus_shop:
+        ai_prod = set(default_ai_shops("production"))
+        active_rules = {sc: r for sc, r in all_rules.items() if sc in ai_prod} or all_rules
+    elif focus_shop and focus_shop in all_rules:
+        # Validate across all active rules so cross-shop loans & split shifts stay valid, then filter display
+        if pool_norm == "production" and focus_shop.startswith("3F_"):
+            active_rules = {focus_shop: all_rules[focus_shop]}
+        elif pool_norm == "production":
+            ai_prod = set(default_ai_shops("production")) | {focus_shop}
+            active_rules = {sc: r for sc, r in all_rules.items() if sc in ai_prod} or all_rules
+        else:
+            active_rules = all_rules
+    else:
+        active_rules = all_rules
+
+    active_shop_set = set(active_rules.keys())
+    eval_shifts = [
+        r for r in (week_shifts or [])
+        if r.get("shift_text")
+        and (is_leave_text(r["shift_text"]) or str(r.get("shop_code") or "") in active_shop_set)
+    ]
+    has_work = any(not is_leave_text(r["shift_text"]) for r in eval_shifts)
+    if not has_work:
+        return {"has_shifts": False, "critical": [], "warnings": [], "other_shop_critical_count": 0}
+
+    # Fast 10-day SQLite lookback for cross-week streak & Sunday PM -> Monday AM continuity
+    wk_start = week_dates[0]
+    prev_rows = load_shifts(
+        (wk_start - timedelta(days=10)).isoformat(),
+        (wk_start - timedelta(days=1)).isoformat(),
+        pool=pool_norm,
+    )
+    prev_by_ed = {}
+    for pr in prev_rows:
+        emp = str(pr.get("employee_no") or "").strip()
+        iso = str(pr.get("work_date") or "").strip()[:10]
+        txt = normalize_shift_text(pr.get("shift_text") or "")
+        if emp and iso and txt:
+            prev_by_ed[(emp, iso)] = pr
+
+    pos_by_emp = {}
+    if pool_norm == "production" and staff_df is not None and not getattr(staff_df, "empty", True):
+        if "employee_no" in staff_df.columns and "position" in staff_df.columns:
+            for _, sr in staff_df.iterrows():
+                e_no = str(sr.get("employee_no") or "").strip()
+                if e_no:
+                    pos_by_emp[e_no] = str(sr.get("position") or "").strip()
+
+    bal_map = balances or {}
+    profiles = []
+    for p in pool_people:
+        emp = str(p.get("employee_no") or "").strip()
+        if not emp:
+            continue
+        streak = 0
+        last_pol = ""
+        cursor = wk_start - timedelta(days=1)
+        for step in range(10):
+            pr = prev_by_ed.get((emp, cursor.isoformat()))
+            if not pr or is_leave_text(pr.get("shift_text") or ""):
+                break
+            streak += 1
+            if step == 0:
+                last_pol = shift_polarity(pr.get("shift_text") or "", pr.get("split_end") or "") or ""
+            cursor -= timedelta(days=1)
+        prof = {
+            "employee_no": emp,
+            "roster_name": p.get("roster_name") or p.get("display_name") or emp,
+            "display_name": p.get("display_name") or p.get("roster_name") or emp,
+            "is_pt": bool(p.get("is_pt")),
+            "home_shop": str(p.get("home_shop") or ""),
+            "prev_streak_end": {"consecutive_days": streak, "last_polarity": last_pol},
+            "balance": bal_map.get(emp) or {},
+        }
+        if pool_norm == "production":
+            prof["is_senior_baker"] = _is_senior_baker_position(pos_by_emp.get(emp, ""))
+        profiles.append(prof)
+
+    h_ctx = week_holiday_context(week_dates, pool=pool_norm)
+    validator = validate_production_schedule if pool_norm == "production" else validate_schedule
+    val = validator(
+        eval_shifts,
+        week_dates=week_dates,
+        staff_profiles=profiles,
+        locked_cells={},
+        shop_rules=active_rules,
+        holiday_ctx=h_ctx,
+    )
+    all_crit = list(val.get("critical") or [])
+    all_warn = list(val.get("warnings") or [])
+
+    if focus_shop and focus_shop in active_rules:
+        lbl = shop_label(focus_shop) or focus_shop
+        loaned = {
+            r["employee_no"]
+            for r in eval_shifts
+            if r.get("shop_code") == focus_shop or r.get("split_shop") == focus_shop
+        }
+        focus_names = {
+            p["display_name"]
+            for p in profiles
+            if p["home_shop"] == focus_shop or p["employee_no"] in loaned
+        }
+
+        def _matches_focus(msg):
+            if lbl in msg or focus_shop in msg:
+                return True
+            return any(nm and nm in msg for nm in focus_names)
+
+        crit_shown = [m for m in all_crit if _matches_focus(m)]
+        warn_shown = [m for m in all_warn if _matches_focus(m)]
+        other_crit = len(all_crit) - len(crit_shown)
+        return {
+            "has_shifts": True,
+            "critical": crit_shown,
+            "warnings": warn_shown,
+            "other_shop_critical_count": other_crit,
+        }
+
+    return {
+        "has_shifts": True,
+        "critical": all_crit,
+        "warnings": all_warn,
+        "other_shop_critical_count": 0,
+    }
