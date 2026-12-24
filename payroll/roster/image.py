@@ -291,69 +291,37 @@ def _classify_cell(row, focus_shop, home_shop):
     legs = parse_shift_legs(row)
     pretty_time = txt.replace("-", " - ")
 
-    # 3-leg shifts (e.g. HKU 11:15-14:30 -> WC 14:30-17:30 -> HKU 17:30-20:45)
-    if len(legs) >= 3:
-        s1, st1, _e1 = legs[0]
-        s2, st2, e2 = legs[1]
-        s3, st3, e3 = legs[2]
-        full_compact = f"{st1}-{e3}" if (st1 and e3) else txt
-        full_pretty = f"{st1} - {e3}" if (st1 and e3) else pretty_time
-        leg2_compact = f"{st2}-{e2}" if (st2 and e2) else e2
-        leg2_pretty = f"{st2} - {e2}" if (st2 and e2) else leg2_compact
-        returns_to_s1 = bool(s1 and s3 == s1)
-
+    # Multi-leg split shifts (2-leg or 3-leg): ALWAYS list every leg literally in chronological order
+    # ("西環 11:15-14:30" / "灣仔 14:30-17:30" / "西環 17:30-20:45") — zero mental math!
+    if len(legs) >= 2:
+        leg_lines = [
+            f"{_short_shop(ls)} {la}-{lb}" if (la and lb) else f"{_short_shop(ls)} {la or lb}".strip()
+            for ls, la, lb in legs
+        ]
+        main_l = leg_lines[0]
+        sub_l = "\n".join(leg_lines[1:])
         if focus_shop:
-            if returns_to_s1 and focus_shop == s1:
-                return _STYLE_SPLIT, full_pretty, f"中途{_short_shop(s2)} {leg2_compact}", True
-            if returns_to_s1 and focus_shop == s2:
-                return _STYLE_SPLIT, leg2_pretty, f"前後{_short_shop(s1)} {full_compact}", True
-            if focus_shop == s1:
-                return _STYLE_SPLIT, pretty_time, f"轉{_short_shop(s2)}→{_short_shop(s3)}-{e3}", True
-            if focus_shop == s2:
-                return _STYLE_SPLIT, leg2_pretty, f"先{_short_shop(s1)} 後{_short_shop(s3)}", True
-            if focus_shop == s3:
-                return _STYLE_SPLIT, f"{st3} - {e3}", f"先{_short_shop(s1)}→{_short_shop(s2)}", True
+            works_here = any(ls == focus_shop for ls, _, _ in legs)
+            if works_here:
+                return _STYLE_SPLIT, main_l, sub_l, True
             if home_shop == focus_shop:
-                if returns_to_s1:
-                    return _STYLE_LOAN_OUT, f"{_short_shop(s1)} {full_compact}", f"中途{_short_shop(s2)} {leg2_compact}", False
-                return _STYLE_LOAN_OUT, f"{_short_shop(s1)} {txt}", f"→{_short_shop(s2)}→{_short_shop(s3)} {e3}", False
+                return _STYLE_LOAN_OUT, main_l, sub_l, False
             return _STYLE_EMPTY, "—", "", False
-
-        # All-shops overview mode for 3-leg shift
-        if returns_to_s1:
-            return _STYLE_SPLIT, f"{_short_shop(s1)} {full_compact}", f"中途{_short_shop(s2)} {leg2_compact}", True
-        return _STYLE_SPLIT, f"{_short_shop(s1)} {txt}", f"→{_short_shop(s2)} {leg2_compact}→{_short_shop(s3)}", True
-
-    split_end = row.get("split_end") or ""
-    parts = txt.split("-")
-    start_2 = parts[1].strip() if len(parts) > 1 else ""
-    leg2_compact = f"{start_2}-{split_end}" if (start_2 and split_end) else split_end
-    leg2_pretty = f"{start_2} - {split_end}" if (start_2 and split_end) else (split_end or pretty_time)
+        return _STYLE_SPLIT, main_l, sub_l, True
 
     if focus_shop:
         if shop == focus_shop:
             is_visitor = bool(home_shop and home_shop != focus_shop)
-            if split_shop:
-                sub = f"轉{_short_shop(split_shop)} {leg2_compact}" if leg2_compact else f"轉{_short_shop(split_shop)}"
-                return _STYLE_SPLIT, pretty_time, sub, True
             if is_visitor:
                 return _STYLE_LOAN_IN, pretty_time, _visible_note(row), True
             return _STYLE_WORK, pretty_time, _visible_note(row), True
-        if split_shop == focus_shop:
-            return _STYLE_SPLIT, leg2_pretty, f"先{_short_shop(shop)} {txt}", True
         if home_shop == focus_shop:
-            if split_shop:
-                sub = f"→ {_short_shop(split_shop)} {leg2_compact}" if leg2_compact else f"→ {_short_shop(split_shop)}"
-                return _STYLE_LOAN_OUT, f"{_short_shop(shop)} {txt}", sub, False
             return _STYLE_LOAN_OUT, f"去 {_short_shop(shop)}", pretty_time, False
         return _STYLE_EMPTY, "—", "", False
 
-    # All-shops overview mode
+    # All-shops overview mode (single-leg shift)
     s_name = _short_shop(shop)
     is_loan = bool(home_shop and shop and shop != home_shop)
-    if split_shop:
-        sub = f"→ {_short_shop(split_shop)} {leg2_compact}" if leg2_compact else f"→ {_short_shop(split_shop)}"
-        return _STYLE_SPLIT, f"{s_name} {txt}", sub, True
     if is_loan:
         return _STYLE_LOAN_OUT, f"調 {s_name}", pretty_time, True
     return _STYLE_WORK, pretty_time, s_name, True
@@ -513,12 +481,25 @@ def _render_roster_week_image(
 
                 m = 5
                 draw.rounded_rectangle([cx0 + m, ry0 + m, cx1 - m, ry1 - m], radius=9, fill=c_bg, outline=c_bd, width=2)
-                main_font = _fit_font(draw, main_line, day_col_w - 16, 22, min_size=14, bold=is_leave_text(main_line))
-                if sub_line:
-                    sub_font = _fit_font(draw, sub_line, day_col_w - 14, 17, min_size=12)
-                    _draw_centered(draw, (cx0 + m, ry0 + 10, cx1 - m, ry0 + 48), main_line, main_font, c_fg)
-                    _draw_centered(draw, (cx0 + m, ry0 + 47, cx1 - m, ry1 - 8), sub_line, sub_font, c_fg)
+                all_lines = [main_line] + [ln for ln in str(sub_line or "").split("\n") if ln]
+                if len(all_lines) >= 3:
+                    inner_top = ry0 + m + 3
+                    inner_h = (ry1 - m - 3) - inner_top
+                    slot_h = inner_h / len(all_lines)
+                    for li, ltxt in enumerate(all_lines):
+                        lf = _fit_font(draw, ltxt, day_col_w - 14, 17, min_size=12)
+                        _draw_centered(draw, (cx0 + m, inner_top + li * slot_h, cx1 - m, inner_top + (li + 1) * slot_h), ltxt, lf, c_fg)
+                elif len(all_lines) == 2:
+                    is_multi_leg = style == _STYLE_SPLIT or (style == _STYLE_LOAN_OUT and "-" in all_lines[0] and "-" in all_lines[1])
+                    top_sz = 19 if is_multi_leg else 22
+                    bot_sz = 19 if is_multi_leg else 17
+                    f_top = _fit_font(draw, all_lines[0], day_col_w - 14, top_sz, min_size=13, bold=is_leave_text(all_lines[0]))
+                    f_bot = _fit_font(draw, all_lines[1], day_col_w - 14, bot_sz, min_size=12)
+                    mid_y = (ry0 + ry1) / 2
+                    _draw_centered(draw, (cx0 + m, ry0 + m + 2, cx1 - m, mid_y + 1), all_lines[0], f_top, c_fg)
+                    _draw_centered(draw, (cx0 + m, mid_y - 1, cx1 - m, ry1 - m - 2), all_lines[1], f_bot, c_fg)
                 else:
+                    main_font = _fit_font(draw, main_line, day_col_w - 16, 22, min_size=14, bold=is_leave_text(main_line))
                     _draw_centered(draw, (cx0 + m, ry0 + m, cx1 - m, ry1 - m), main_line, main_font, c_fg)
 
             total_table_hours += row_hours
@@ -831,13 +812,26 @@ def _render_all_shops_overview_image(
                     c_bg, c_bd, c_fg = style
                     m = 4
                     draw.rounded_rectangle([cx0 + m, ry0 + m, cx1 - m, ry1 - m], radius=8, fill=c_bg, outline=c_bd, width=2)
-                    main_font = _fit_font(draw, main_line, day_col_w - 14, cell_sz, min_size=13, bold=is_leave_text(main_line))
-                    if sub_line:
-                        sub_font = _fit_font(draw, sub_line, day_col_w - 12, sub_sz, min_size=11)
-                        mid_y = ry0 + int(row_h * 0.54)
-                        _draw_centered(draw, (cx0 + m, ry0 + 4, cx1 - m, mid_y), main_line, main_font, c_fg)
-                        _draw_centered(draw, (cx0 + m, mid_y - 2, cx1 - m, ry1 - 4), sub_line, sub_font, c_fg)
+                    all_lines = [main_line] + [ln for ln in str(sub_line or "").split("\n") if ln]
+                    if len(all_lines) >= 3:
+                        inner_top = ry0 + m + 1
+                        inner_h = (ry1 - m - 1) - inner_top
+                        slot_h = inner_h / len(all_lines)
+                        leg_sz = min(sub_sz, max(12, int(slot_h * 0.78)))
+                        for li, ltxt in enumerate(all_lines):
+                            lf = _fit_font(draw, ltxt, day_col_w - 12, leg_sz, min_size=10)
+                            _draw_centered(draw, (cx0 + m, inner_top + li * slot_h, cx1 - m, inner_top + (li + 1) * slot_h), ltxt, lf, c_fg)
+                    elif len(all_lines) == 2:
+                        is_multi_leg = style == _STYLE_SPLIT or (style == _STYLE_LOAN_OUT and "-" in all_lines[0] and "-" in all_lines[1])
+                        top_sz = max(13, cell_sz - 2) if is_multi_leg else cell_sz
+                        bot_sz = max(13, cell_sz - 2) if is_multi_leg else sub_sz
+                        f_top = _fit_font(draw, all_lines[0], day_col_w - 12, top_sz, min_size=11, bold=is_leave_text(all_lines[0]))
+                        f_bot = _fit_font(draw, all_lines[1], day_col_w - 12, bot_sz, min_size=11)
+                        mid_y = (ry0 + ry1) / 2
+                        _draw_centered(draw, (cx0 + m, ry0 + m, cx1 - m, mid_y + 1), all_lines[0], f_top, c_fg)
+                        _draw_centered(draw, (cx0 + m, mid_y - 1, cx1 - m, ry1 - m), all_lines[1], f_bot, c_fg)
                     else:
+                        main_font = _fit_font(draw, main_line, day_col_w - 14, cell_sz, min_size=13, bold=is_leave_text(main_line))
                         _draw_centered(draw, (cx0 + m, ry0 + m, cx1 - m, ry1 - m), main_line, main_font, c_fg)
 
                 # Right 3 Separate Columns: 1. 本週時數 | 2. 累計補鐘 | 3. 剩餘休假

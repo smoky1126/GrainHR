@@ -106,49 +106,29 @@ def _cell_display(row, focus_shop, home_shop, multi_shop):
         return txt
 
     shop = row.get("shop_code") or home_shop
-    split_shop = row.get("split_shop") or ""
-    split_end = row.get("split_end") or ""
     legs = parse_shift_legs(row)
-    if len(legs) >= 3:
-        s1, st1, e1 = legs[0]
-        s2, st2, e2 = legs[1]
-        s3, st3, e3 = legs[2]
-        chain_full = f"{short_shop_name(s1)} {st1}-{e1} → {short_shop_name(s2)} {st2}-{e2} → {short_shop_name(s3)} {st3}-{e3}"
+    if len(legs) >= 2:
+        chain_full = " → ".join(
+            f"{short_shop_name(ls)} {la}-{lb}" if (la and lb) else f"{short_shop_name(ls)} {la or lb}".strip()
+            for ls, la, lb in legs
+        )
         if focus_shop:
-            if focus_shop == s1:
-                return f"{st1}-{e1} → {short_shop_name(s2)} {st2}-{e2} → {short_shop_name(s3)} {st3}-{e3}"
-            if focus_shop == s2 and s3 == s1:
-                return f"{st2}-{e2} (前後{short_shop_name(s1)} {st1}-{e3})"
             if any(ls == focus_shop for ls, _, _ in legs) or home_shop == focus_shop:
                 return chain_full
             return ""
         return chain_full
 
-    parts = txt.split("-")
-    start_2 = parts[1].strip() if len(parts) > 1 else ""
-    leg2_span = f"{start_2}-{split_end}" if (start_2 and split_end) else split_end
-
     if focus_shop:
         if shop == focus_shop:
-            if split_shop and leg2_span:
-                return f"{txt} → {short_shop_name(split_shop)} {leg2_span}"
-            if split_shop:
-                return f"{txt} → {short_shop_name(split_shop)}"
             return txt
-        if split_shop == focus_shop:
-            span = leg2_span or txt
-            return f"{span} (先{short_shop_name(shop)} {txt})"
         if home_shop == focus_shop:
-            if split_shop and leg2_span:
-                return f"🔄 {short_shop_name(shop)} {txt} → {short_shop_name(split_shop)} {leg2_span}"
             return f"🔄 去{short_shop_name(shop)} {txt}"
         return ""
 
-    # All-shops overview mode: always include shop prefix + full start-end for both legs of any split shift
+    # All-shops overview mode (single-leg shift)
     if multi_shop and shop:
-        prefix = f"🔄 {short_shop_name(shop)} " if (home_shop and shop != home_shop and not split_shop) else f"{short_shop_name(shop)} "
-        suffix = f" → {short_shop_name(split_shop)} {leg2_span}" if (split_shop and leg2_span) else (f" → {short_shop_name(split_shop)}" if split_shop else "")
-        return f"{prefix}{txt}{suffix}"
+        prefix = f"🔄 {short_shop_name(shop)} " if (home_shop and shop != home_shop) else f"{short_shop_name(shop)} "
+        return f"{prefix}{txt}"
     return txt
 
 

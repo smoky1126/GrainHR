@@ -642,52 +642,21 @@ def format_whatsapp_shop_week(shop_code, week_dates, shifts, *, balances=None, r
         name = row.get("roster_name") or emp
         name_by_emp[emp] = name
         legs = parse_shift_legs(row)
-        if len(legs) >= 3:
-            s1, st1, _e1 = legs[0]
-            s2, st2, e2 = legs[1]
-            s3, st3, e3 = legs[2]
-            s1_lbl = (shop_label(s1) or short_shop_token(s1)).replace("零售", "").replace("生產", "")
-            s2_lbl = (shop_label(s2) or short_shop_token(s2)).replace("零售", "").replace("生產", "")
-            s3_lbl = (shop_label(s3) or short_shop_token(s3)).replace("零售", "").replace("生產", "")
-            full_span = f"{st1}-{e3}" if (st1 and e3) else txt
-            leg2_span = f"{st2}-{e2}" if (st2 and e2) else e2
-            if shop_code == s1 and s3 == s1:
-                by_date.setdefault(wd, []).append(f"  • {name}：{full_span}（中途{s2_lbl} {leg2_span}）")
-                hrs_by_emp[emp] = round(hrs_by_emp.get(emp, 0.0) + shift_hours(txt, row.get("split_end") or ""), 2)
-            elif shop_code == s2 and s3 == s1:
-                by_date.setdefault(wd, []).append(f"  • {name}：{leg2_span}（前後{s1_lbl} {full_span}）")
-                if st2 and e2:
-                    hrs_by_emp[emp] = round(hrs_by_emp.get(emp, 0.0) + shift_hours(f"{st2}-{e2}"), 2)
-            elif any(ls == shop_code for ls, _, _ in legs):
+        if len(legs) >= 2:
+            if any(ls == shop_code for ls, _, _ in legs):
                 chain = " → ".join(
                     f"{(shop_label(ls) or short_shop_token(ls)).replace('零售', '').replace('生產', '')} {la}-{lb}"
                     for ls, la, lb in legs
                 )
                 by_date.setdefault(wd, []).append(f"  • {name}：{chain}")
-                hrs_here = sum(shift_hours(f"{la}-{lb}") for ls, la, lb in legs if ls == shop_code and la and lb)
-                hrs_by_emp[emp] = round(hrs_by_emp.get(emp, 0.0) + hrs_here, 2)
+                if shop == shop_code:
+                    hrs_by_emp[emp] = round(hrs_by_emp.get(emp, 0.0) + shift_hours(txt, row.get("split_end") or ""), 2)
+                else:
+                    hrs_here = sum(shift_hours(f"{la}-{lb}") for ls, la, lb in legs if ls == shop_code and la and lb)
+                    hrs_by_emp[emp] = round(hrs_by_emp.get(emp, 0.0) + hrs_here, 2)
         elif shop == shop_code:
-            if split_shop:
-                end_part = row.get("split_end") or ""
-                m = _SHIFT_RE.search(txt)
-                start_at_second = m.group(1).split("-")[1].strip() if m else ""
-                leg2 = f"{start_at_second}-{end_part}" if (start_at_second and end_part) else end_part
-                s2_lbl = (shop_label(split_shop) or short_shop_token(split_shop)).replace("零售", "").replace("生產", "")
-                tag = f" → {s2_lbl} {leg2}" if leg2 else f" → {s2_lbl}"
-            else:
-                tag = ""
-            by_date.setdefault(wd, []).append(f"  • {name}：{txt}{tag}")
-            hrs_by_emp[emp] = round(hrs_by_emp.get(emp, 0.0) + shift_hours(txt, row.get("split_end") or ""), 2)
-        elif split_shop == shop_code:
-            # Mid-day transfer arriving at this shop
-            end_part = row.get("split_end") or ""
-            m = _SHIFT_RE.search(txt)
-            start_at_second = m.group(1).split("-")[1].strip() if m else ""
-            span = f"{start_at_second}-{end_part}" if (start_at_second and end_part) else (end_part or txt)
-            s1_lbl = (shop_label(shop) or short_shop_token(shop)).replace("零售", "").replace("生產", "")
-            by_date.setdefault(wd, []).append(f"  • {name}：{span}（先{s1_lbl} {txt}）")
-            if start_at_second and end_part:
-                hrs_by_emp[emp] = round(hrs_by_emp.get(emp, 0.0) + shift_hours(f"{start_at_second}-{end_part}"), 2)
+            by_date.setdefault(wd, []).append(f"  • {name}：{txt}")
+            hrs_by_emp[emp] = round(hrs_by_emp.get(emp, 0.0) + shift_hours(txt), 2)
 
     for d in valid_dates:
         wd_zh = _WEEKDAYS_ZH[d.weekday()]

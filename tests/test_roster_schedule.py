@@ -198,8 +198,8 @@ class TestRosterStoreAndIO(unittest.TestCase):
         self.assertIn("陳大文", wa)
         self.assertIn("08:45-18:15", wa)
         self.assertNotIn("支援", wa)
-        self.assertIn("13:00-21:45（先", wa)
-        self.assertIn("09:45-13:00）", wa)
+        self.assertIn("09:45-13:00 →", wa)
+        self.assertIn("13:00-21:45", wa)
 
         # Staff-friendly JPEG poster renders cleanly (valid JPEG magic bytes)
         from payroll.roster.image import render_roster_week_jpeg
@@ -286,9 +286,8 @@ class TestRosterUIAndRBAC(unittest.TestCase):
             [(s1, "11:15", "14:30"), (s2, "14:30", "17:30"), (s1, "17:30", "20:45")],
         )
         _, main_ov, sub_ov, _ = _classify_cell(e4d, None, s2)
-        self.assertIn("11:15-20:45", main_ov)
-        self.assertIn("中途", sub_ov)
-        self.assertIn("14:30-17:30", sub_ov)
+        self.assertEqual(main_ov, f"{short_shop_name(s1)} 11:15-14:30")
+        self.assertEqual(sub_ov, f"{short_shop_name(s2)} 14:30-17:30\n{short_shop_name(s1)} 17:30-20:45")
         # Visiting s1 gets both legs at s1 (3.25 + 3.25 = 6.5h); home s2 gets full 9.5h
         self.assertEqual(_cell_hours_for_row(e4d, s1, s2), 6.5)
         self.assertEqual(_cell_hours_for_row(e4d, s2, s2), 9.5)
