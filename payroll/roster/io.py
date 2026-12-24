@@ -191,6 +191,10 @@ def active_staff_roster(staff_df=None, *, ref_year=None, ref_month=None, lookbac
                 continue
         elif status and status not in {"在職", ""}:
             continue
+        contract_end_dt = _as_date(rec.get("contract_end"))
+        if contract_end_dt is not None and contract_end_dt < as_of:
+            # Fixed-term contract already ended before the target week (e.g. awaiting renewal / long leave)
+            continue
         seen.add(emp)
         name_zh = _text(rec.get("name_zh"))
         name_en = _text(rec.get("name_en"))

@@ -171,9 +171,19 @@ class TestRosterStoreAndIO(unittest.TestCase):
             {
                 "employee_no": "R001", "name_zh": "陳大文", "name_en": "CHAN TAI MAN",
                 "status": "在職", "department": s1, "employment": "全職", "position": "店員",
-                "sheet": "BG & MD", "roster_hint": "",
-            }
+                "sheet": "BG & MD", "roster_hint": "", "contract_end": "",
+            },
+            {
+                "employee_no": "ESL999", "name_zh": "約滿測試", "name_en": "EXPIRED CONTRACT",
+                "status": "在職", "department": s1, "employment": "24個月", "position": "麵包師傅",
+                "sheet": "內地勞工", "roster_hint": "", "contract_end": "2026.11.28",
+            },
         ])
+        from payroll.roster.io import active_staff_roster
+        active_dec = active_staff_roster(fake_staff, ref_year=2026, ref_month=12, week_start=date(2026, 12, 28))
+        self.assertEqual([p["employee_no"] for p in active_dec], ["R001"])
+        active_nov = active_staff_roster(fake_staff, ref_year=2026, ref_month=11, week_start=date(2026, 11, 23))
+        self.assertEqual(sorted(p["employee_no"] for p in active_nov), ["ESL999", "R001"])
         res = import_month_from_inbox(info, source_roots=[inbox], staff_df=fake_staff, pool="retail")
         self.assertEqual(res["shifts_imported"], 3)
         reimported = {r["work_date"]: r for r in load_month_shifts(2026, 12, pool="retail")}
@@ -259,9 +269,19 @@ class TestRosterUIAndRBAC(unittest.TestCase):
             {
                 "employee_no": "R001", "name_zh": "陳大文", "name_en": "CHAN TAI MAN",
                 "status": "在職", "department": s1, "employment": "全職", "position": "店員",
-                "sheet": "BG & MD", "roster_hint": "",
-            }
+                "sheet": "BG & MD", "roster_hint": "", "contract_end": "",
+            },
+            {
+                "employee_no": "ESL999", "name_zh": "約滿測試", "name_en": "EXPIRED CONTRACT",
+                "status": "在職", "department": s1, "employment": "24個月", "position": "麵包師傅",
+                "sheet": "內地勞工", "roster_hint": "", "contract_end": "2026.11.28",
+            },
         ])
+        from payroll.roster.io import active_staff_roster
+        active_dec = active_staff_roster(fake_staff, ref_year=2026, ref_month=12, week_start=date(2026, 12, 28))
+        self.assertEqual([p["employee_no"] for p in active_dec], ["R001"])
+        active_nov = active_staff_roster(fake_staff, ref_year=2026, ref_month=11, week_start=date(2026, 11, 23))
+        self.assertEqual(sorted(p["employee_no"] for p in active_nov), ["ESL999", "R001"])
         upsert_shift("R001", "2026-12-01", roster_name="陳大文", pool="retail", home_shop=s1, shop_code=s2, shift_text="08:45-18:15")
 
         def run_page():
