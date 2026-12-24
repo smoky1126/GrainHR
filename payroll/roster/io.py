@@ -606,7 +606,7 @@ def publish_to_roster_inbox(info, shop_codes, *, dest_root=None, staff_list=None
 
 
 def format_whatsapp_shop_week(shop_code, week_dates, shifts, *, balances=None, rules_by_shop=None):
-    """Format a crisp copy-paste WhatsApp roster message for one shop's week (with weekly hours & rolling OT)."""
+    """Format a crisp copy-paste WhatsApp roster message for one shop's week (staff-safe: weekly hours only, no private OT/holiday balances)."""
     label = shop_label(shop_code) or shop_code
     valid_dates = [d for d in week_dates if d is not None]
     if not valid_dates:
@@ -617,7 +617,6 @@ def format_whatsapp_shop_week(shop_code, week_dates, shifts, *, balances=None, r
     by_date = {}
     hrs_by_emp = {}
     name_by_emp = {}
-    home_by_emp = {}
     for row in shifts:
         wd = row["work_date"]
         if wd not in valid_isos:
@@ -630,8 +629,6 @@ def format_whatsapp_shop_week(shop_code, week_dates, shifts, *, balances=None, r
             continue
         name = row.get("roster_name") or emp
         name_by_emp[emp] = name
-        if row.get("home_shop"):
-            home_by_emp[emp] = row["home_shop"]
         if shop == shop_code:
             tag = f"（→ {short_shop_token(split_shop)}-{row.get('split_end', '')}）" if split_shop else ""
             by_date.setdefault(wd, []).append(f"  • {name}：{txt}{tag}")
@@ -660,28 +657,5 @@ def format_whatsapp_shop_week(shop_code, week_dates, shifts, *, balances=None, r
         for emp, h in sorted(hrs_by_emp.items(), key=lambda kv: name_by_emp.get(kv[0], kv[0])):
             nm = name_by_emp.get(emp, emp)
             h_txt = f"{int(h)}h" if h == int(h) else f"{h:g}h"
-            ot_suffix = ""
-            if balances and emp in balances and home_by_emp.get(emp, shop_code) == shop_code:
-                b = balances.get(emp) or {}
-                if b.get("ot_balance") is not None:
-                    ot0 = round(float(b.get("ot_balance") or 0.0), 1)
-                    wk_d = sum(
-                        shift_ot_delta(
-                            r.get("shift_text") or "",
-                            shop_code=r.get("shop_code") or "",
-                            split_end=r.get("split_end") or "",
-                            rules_by_shop=rules_by_shop,
-                        )
-                        for r in shifts
-                        if r.get("employee_no") == emp and r.get("work_date") in valid_isos
-                        and r.get("shift_text") and not is_leave_text(r["shift_text"])
-                    )
-                    ot1 = round(ot0 + wk_d, 1)
-                    if abs(ot1 - ot0) >= 0.05:
-                        ot_suffix = f"（累計補鐘 {ot0:+g}→{ot1:+g}h）"
-                    elif abs(ot1) >= 0.05:
-                        ot_suffix = f"（累計{'補鐘' if ot1 > 0 else '欠鐘'} {ot1:+g}h）"
-                    else:
-                        ot_suffix = "（累計補鐘 0h）"
-            lines.append(f"  • {nm}：{h_txt}{ot_suffix}")
+            lines.append(f"  • {nm}：{h_txt}")
     return "\n".join(lines)

@@ -546,7 +546,7 @@ def refine_schedule_with_ai(
         fname = str((item.get("filename") if isinstance(item, dict) else "") or f"roster_{idx + 1}.jpg")
         mime = str((item.get("mime_type") if isinstance(item, dict) else "") or "")
         inline_parts.append(
-            prepare_inline_part(raw, fname, mime, allowed_mimes=allowed_img_mimes, max_image_edge=2200)
+            prepare_inline_part(raw, fname, mime, allowed_mimes=allowed_img_mimes, max_image_edge=3000)
         )
 
     def _schedule_matrix(shifts_list):
@@ -627,16 +627,17 @@ def refine_schedule_with_ai(
         user_prompt=json.dumps(base_payload, ensure_ascii=False),
         inline_parts=inline_parts or None,
         expect_json=True,
-        temperature=0.15,
+        temperature=0.05 if inline_parts else 0.15,
         max_output_tokens=16384,
-        thinking_budget=2048,
-        thinking_level="LOW",
+        thinking_budget=4096 if inline_parts else 2048,
+        thinking_level="MEDIUM" if inline_parts else "LOW",
         cfg=cfg,
         transport=transport,
     )
     parsed1 = res1.get("parsed") or {}
     model_used = res1.get("model") or "gemini-helium"
     all_summaries = [str(x).strip() for x in (parsed1.get("changes_summary_zh") or []) if str(x).strip()]
+    unclear_items = _normalize_unclear_items(parsed1.get("unclear_items"))
     verdict_zh = str(parsed1.get("verdict_zh") or "").strip()
 
     patched_shifts, changed_cnt = _apply_patch_edits(
@@ -720,6 +721,7 @@ def refine_schedule_with_ai(
         "retried": retried,
         "changed_cell_count": changed_cnt,
         "changes_summary_zh": all_summaries,
+        "unclear_items": unclear_items,
         "verdict_zh": verdict_zh,
     }
 
@@ -759,7 +761,12 @@ MODE BEHAVIOR (check `mode` in the user payload):
    - If a cell in the image was crossed out / left blank (especially for PT staff), include it in `clear_cells`.
    - Do NOT invent cells for stores or staff that are NOT visible in the uploaded image(s).
 
-Always fill `image_changes_zh` with clear, concise Hong Kong Traditional Chinese bullet strings summarizing every handwritten edit / adjustment you recognized from the image(s) (mentioning staff name, date `MM-DD`, and the exact new shift/shop/leave), so the scheduler can verify accuracy at a glance!
+Always fill `image_changes_zh` with clear, concise Hong Kong Traditional Chinese bullet strings summarizing every handwritten edit / adjustment you clearly recognized from the image(s) (mentioning staff name, date `MM-DD`, and the exact new shift/shop/leave), so the scheduler can verify accuracy at a glance!
+
+CRITICAL ANTI-GUESSING RULE (VERY IMPORTANT):
+- Read the uploaded table systematically ROW BY ROW and COLUMN BY COLUMN (verify the exact date column header and staff row name before recording any edit!).
+- NEVER blindly guess blurry, illegible, ambiguous, partially cropped, or conflicting handwriting, arrows, or strikeouts!
+- If ANY mark or cell is unclear or could mean more than one thing, DO NOT include a guessed edit for it in `force_off` / `force_shift` / `full_shifts` / `clear_cells`. Instead, add an entry to `unclear_items` explaining clearly what you see and asking the user a specific Cantonese question!
 
 Return STRICT JSON ONLY:
 {
@@ -772,7 +779,10 @@ Return STRICT JSON ONLY:
   "extra_headcount": [],
   "prefer_extra_off": [],
   "avoid_pairs": [],
-  "image_changes_zh": ["簡短列出從圖片識別到的每一項修改"],
+  "unclear_items": [
+    {"staff_label": "員工姓名", "work_date": "2026-12-31", "what_ai_saw": "簡述圖片上睇到但唔確定嘅筆跡或箭嘴", "question_zh": "請向用戶發問嘅具體問題（廣東話）"}
+  ],
+  "image_changes_zh": ["簡短列出從圖片清晰識別到的每一項修改"],
   "notes_parsed_zh": ["如同時有文字備註，簡短列出已讀懂的要求"]
 }"""
 
@@ -793,16 +803,25 @@ Use ONLY `employee_no` from `staff`, `shop_code` from `shops`, and ISO dates fro
 Normalize working shifts to `HH:MM-HH:MM` (24h). For half-day splits across two shops, set `shop_code` to shop 1, `shift_text` to leg 1, `split_shop` to shop 2, `split_end` to final end time. For leave, use standard labels (`休假`, `年假`, `病假`, `勞工假`, `生日假`, `無薪假`).
 
 Output ONLY the cells that CHANGE in `edits` (plus any removed cells in `clear_cells`). Do NOT output unchanged cells!
+
+CRITICAL ANTI-GUESSING RULE (WHEN READING UPLOADED PHOTOS OR AMBIGUOUS NOTES):
+- Verify the exact staff row name and date column header for every single handwritten mark, arrow, or strikeout.
+- NEVER blindly guess blurry, illegible, ambiguous, or conflicting marks on an uploaded image!
+- Put every unclear/ambiguous item into `unclear_items` with a clear Cantonese question explaining what you see and what needs confirmation, and do NOT guess an edit for that cell.
+
 Return STRICT JSON ONLY:
 {
   "edits": [
     {"employee_no": "R001", "work_date": "2026-12-30", "shop_code": "S1_Retail", "shift_text": "休假", "split_shop": "", "split_end": "", "reason_zh": "按主管意見改休假"}
   ],
   "clear_cells": [{"employee_no": "RPT001", "work_date": "2027-01-03"}],
+  "unclear_items": [
+    {"staff_label": "員工姓名", "work_date": "2026-12-31", "what_ai_saw": "簡述圖片上唔確定嘅筆跡", "question_zh": "請問該格應該點排？"}
+  ],
   "changes_summary_zh": [
     "簡短清晰列出今輪改動了哪幾格（員工、日期、新班次及原因）"
   ],
-  "verdict_zh": "1-2句總結今輪微調結果（例如保留其餘已確認班次，已自動補齊相關分店人手）。"
+  "verdict_zh": "1-2句總結今輪微調結果（如有唔確定嘅位置，清楚提醒用戶先確認）。"
 }"""
 
 OPTIMALITY_REVIEW_SYSTEM = """You are a senior Hong Kong retail bakery operations director reviewing a proposed 7-day 5-shop roster generated by a deterministic solver.
@@ -914,7 +933,7 @@ def parse_roster_images_with_ai(
                 fname,
                 mime,
                 allowed_mimes=allowed_img_mimes,
-                max_image_edge=2200,
+                max_image_edge=3000,
             )
         )
     if not inline_parts:
@@ -971,15 +990,34 @@ def parse_roster_images_with_ai(
         user_prompt=json.dumps(compact_payload, ensure_ascii=False),
         inline_parts=inline_parts,
         expect_json=True,
-        temperature=0.1,
+        temperature=0.05,
         max_output_tokens=16384,
-        thinking_budget=2048,
-        thinking_level="LOW",
+        thinking_budget=4096,
+        thinking_level="MEDIUM",
         cfg=cfg,
         transport=transport,
     )
     parsed = res.get("parsed") or {}
     return parsed, res.get("model") or "gemini-helium"
+
+
+def _normalize_unclear_items(raw_items):
+    out = []
+    for it in raw_items or []:
+        if isinstance(it, str) and it.strip():
+            out.append({"staff_label": "", "work_date": "", "what_ai_saw": "", "question_zh": it.strip()})
+        elif isinstance(it, dict):
+            q = str(it.get("question_zh") or it.get("question") or "").strip()
+            saw = str(it.get("what_ai_saw") or it.get("detail") or "").strip()
+            if not q and not saw:
+                continue
+            out.append({
+                "staff_label": str(it.get("staff_label") or it.get("employee_no") or "").strip(),
+                "work_date": str(it.get("work_date") or "").strip()[:10],
+                "what_ai_saw": saw,
+                "question_zh": q or f"請確認：{saw}",
+            })
+    return out
 
 
 def _apply_image_overrides_to_locked(locked_cells, constraints, staff_profiles, shop_rules, week_dates, *, pt_offers=None):
@@ -1291,7 +1329,7 @@ def refine_schedule_with_ai(
         fname = str((item.get("filename") if isinstance(item, dict) else "") or f"roster_{idx + 1}.jpg")
         mime = str((item.get("mime_type") if isinstance(item, dict) else "") or "")
         inline_parts.append(
-            prepare_inline_part(raw, fname, mime, allowed_mimes=allowed_img_mimes, max_image_edge=2200)
+            prepare_inline_part(raw, fname, mime, allowed_mimes=allowed_img_mimes, max_image_edge=3000)
         )
 
     def _schedule_matrix(shifts_list):
@@ -1372,16 +1410,17 @@ def refine_schedule_with_ai(
         user_prompt=json.dumps(base_payload, ensure_ascii=False),
         inline_parts=inline_parts or None,
         expect_json=True,
-        temperature=0.15,
+        temperature=0.05 if inline_parts else 0.15,
         max_output_tokens=16384,
-        thinking_budget=2048,
-        thinking_level="LOW",
+        thinking_budget=4096 if inline_parts else 2048,
+        thinking_level="MEDIUM" if inline_parts else "LOW",
         cfg=cfg,
         transport=transport,
     )
     parsed1 = res1.get("parsed") or {}
     model_used = res1.get("model") or "gemini-helium"
     all_summaries = [str(x).strip() for x in (parsed1.get("changes_summary_zh") or []) if str(x).strip()]
+    unclear_items = _normalize_unclear_items(parsed1.get("unclear_items"))
     verdict_zh = str(parsed1.get("verdict_zh") or "").strip()
 
     patched_shifts, changed_cnt = _apply_patch_edits(
@@ -1465,6 +1504,7 @@ def refine_schedule_with_ai(
         "retried": retried,
         "changed_cell_count": changed_cnt,
         "changes_summary_zh": all_summaries,
+        "unclear_items": unclear_items,
         "verdict_zh": verdict_zh,
     }
 
@@ -1743,6 +1783,7 @@ def run_retail_ai_schedule(
     ai_model_used = ""
     ai_warnings = []
     image_changes_zh = []
+    unclear_items_img = []
     notes_clean = str(user_instructions or "").strip()
     has_images = bool([x for x in (reference_images or []) if isinstance(x, dict) and x.get("bytes")])
     img_mode_norm = "exact_image" if image_mode == "exact_image" else "rebalance"
@@ -1767,6 +1808,7 @@ def run_retail_ai_schedule(
         ref_val = ref_out["validation"]
         chg_list = ref_out.get("changes_summary_zh") or []
         chg_cnt = int(ref_out.get("changed_cell_count") or 0)
+        unclear_list = ref_out.get("unclear_items") or []
         return {
             "pool": "retail",
             "week_start": week_dates[0].isoformat(),
@@ -1784,6 +1826,8 @@ def run_retail_ai_schedule(
             "changed_cell_count": chg_cnt,
             "image_mode": img_mode_norm if has_images else "",
             "image_changes_zh": chg_list,
+            "unclear_items": unclear_list,
+            "needs_clarification": bool(unclear_list),
             "summary_zh": (
                 ref_out.get("verdict_zh")
                 or f"已基於原更表精準微調 {chg_cnt} 格（其餘已確認班次全部保留，唔會成張重洗）。"
@@ -1820,6 +1864,7 @@ def run_retail_ai_schedule(
         image_changes_zh = [
             str(x).strip() for x in (constraints.get("image_changes_zh") or []) if str(x).strip()
         ]
+        unclear_items_img = _normalize_unclear_items(constraints.get("unclear_items"))
         if img_mode_norm == "exact_image":
             _stage("步驟 2/2：按圖片版本直接匯入並以 Python 規則引擎驗證人手與連更…")
             final_shifts = _build_exact_image_shifts(
@@ -1854,6 +1899,8 @@ def run_retail_ai_schedule(
                 "retried": False,
                 "image_mode": "exact_image",
                 "image_changes_zh": image_changes_zh,
+                "unclear_items": unclear_items_img,
+                "needs_clarification": bool(unclear_items_img),
                 "summary_zh": (
                     f"已按上載的圖片版本（連手寫標註，共識別 {chg_cnt} 項修改）直接匯入 {len(final_shifts)} 格班次，未自動重排其餘格子。"
                     if chg_cnt
@@ -2055,6 +2102,8 @@ def run_retail_ai_schedule(
         "retried": bool(applied_tweaks),
         "image_mode": img_mode_norm if has_images else "",
         "image_changes_zh": image_changes_zh,
+        "unclear_items": unclear_items_img,
+        "needs_clarification": bool(unclear_items_img),
         "summary_zh": plan_b_prefix + (solved.get("summary_zh") or ""),
         "ot_adjustments_summary": solved.get("ot_adjustments_summary") or [],
         "rest_balance_summary": solved.get("rest_balance_summary") or [],
@@ -2434,6 +2483,7 @@ def run_production_ai_schedule(
     ai_model_used = ""
     ai_warnings = []
     image_changes_zh = []
+    unclear_items_img = []
     notes_clean = str(user_instructions or "").strip()
     has_images = bool([x for x in (reference_images or []) if isinstance(x, dict) and x.get("bytes")])
     img_mode_norm = "exact_image" if image_mode == "exact_image" else "rebalance"
@@ -2456,6 +2506,7 @@ def run_production_ai_schedule(
         ref_val = ref_out["validation"]
         chg_list = ref_out.get("changes_summary_zh") or []
         chg_cnt = int(ref_out.get("changed_cell_count") or 0)
+        unclear_list = ref_out.get("unclear_items") or []
         return {
             "pool": "production",
             "week_start": week_dates[0].isoformat(),
@@ -2474,6 +2525,8 @@ def run_production_ai_schedule(
             "changed_cell_count": chg_cnt,
             "image_mode": img_mode_norm if has_images else "",
             "image_changes_zh": chg_list,
+            "unclear_items": unclear_list,
+            "needs_clarification": bool(unclear_list),
             "summary_zh": (
                 ref_out.get("verdict_zh")
                 or f"已基於原餅房更表精準微調 {chg_cnt} 格（其餘已確認班次全部保留，唔會成張重洗）。"
@@ -2510,6 +2563,7 @@ def run_production_ai_schedule(
         image_changes_zh = [
             str(x).strip() for x in (constraints.get("image_changes_zh") or []) if str(x).strip()
         ]
+        unclear_items_img = _normalize_unclear_items(constraints.get("unclear_items"))
         if img_mode_norm == "exact_image":
             _stage("步驟 2/2：按圖片版本直接匯入並以 Python 規則引擎驗證各餅房人手與早更…")
             final_shifts = _build_exact_image_shifts(
@@ -2545,6 +2599,8 @@ def run_production_ai_schedule(
                 "retried": False,
                 "image_mode": "exact_image",
                 "image_changes_zh": image_changes_zh,
+                "unclear_items": unclear_items_img,
+                "needs_clarification": bool(unclear_items_img),
                 "summary_zh": (
                     f"已按上載的圖片版本（連手寫標註，共識別 {chg_cnt} 項修改）直接匯入 {len(final_shifts)} 格餅房班次，未自動重排其餘格子。"
                     if chg_cnt
@@ -2746,6 +2802,8 @@ def run_production_ai_schedule(
         "retried": bool(applied_tweaks),
         "image_mode": img_mode_norm if has_images else "",
         "image_changes_zh": image_changes_zh,
+        "unclear_items": unclear_items_img,
+        "needs_clarification": bool(unclear_items_img),
         "summary_zh": plan_b_prefix + (solved.get("summary_zh") or ""),
         "ot_adjustments_summary": solved.get("ot_adjustments_summary") or [],
         "rest_balance_summary": solved.get("rest_balance_summary") or [],
@@ -2895,7 +2953,10 @@ def submit_roster_ai_job(
                     transport=transport,
                     progress_cb=_on_progress,
                 )
-            if auto_apply and not (res.get("excluded_employees") or []):
+            has_img_in_job = bool([x for x in (reference_images or []) if isinstance(x, dict) and x.get("bytes")])
+            must_confirm = bool(res.get("needs_clarification")) or has_img_in_job
+            res["pending_confirmation"] = must_confirm
+            if auto_apply and not (res.get("excluded_employees") or []) and not must_confirm:
                 _on_progress("正在自動套用到下星期更表…")
                 applied_cnt = apply_ai_schedule(res)
                 res["auto_applied"] = True
@@ -2920,6 +2981,9 @@ def submit_roster_ai_job(
             else:
                 res["auto_applied"] = False
                 res["applied_count"] = 0
+                res["note_storage_key"] = hist_key
+                res["user_instructions"] = str(user_instructions or "").strip()
+                res["image_count"] = len([x for x in (reference_images or []) if isinstance(x, dict) and x.get("bytes")])
             with _LOCK:
                 if task_id in _JOBS:
                     _JOBS[task_id].update(status="done", stage="完成", result=res, error="", updated_at=time.time())

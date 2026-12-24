@@ -652,26 +652,28 @@ def page_roster():
                                 2,
                             )
 
-            st_info = month_stats.get(emp, {})
-            rest_days = st_info.get("rest_days", 0)
+            # 3 separate summary columns in exact order: 1. 本週時數 | 2. 累計補鐘 | 3. 剩餘休假
+            row_dict["本週時數"] = f"{int(wk_hrs)}h" if wk_hrs == int(wk_hrs) else f"{wk_hrs:g}h"
             if person["is_pt"]:
-                row_dict["休假／工時"] = f"休{rest_days}日 · {wk_hrs:g}h"
+                row_dict["累計補鐘"] = "—"
+                row_dict["剩餘休假"] = "—"
             elif pool in {"retail", "production"} and emp in retail_balances and retail_balances[emp].get("rest_remaining") is not None:
                 b = retail_balances[emp]
                 rem = round(float(b["rest_remaining"]) - wk_rest, 1)
                 ot_b = round(float(b.get("ot_balance") or 0.0), 1)
                 ot_a = round(ot_b + wk_ot_delta, 1)
                 if abs(ot_a - ot_b) >= 0.05:
-                    ot_part = f" · 補鐘{ot_b:+g}→{ot_a:+g}h"
-                elif ot_a > 0.05:
-                    ot_part = f" · 補鐘{ot_a:+g}h"
-                elif ot_a < -0.05:
-                    ot_part = f" · 欠鐘{ot_a:+g}h"
+                    row_dict["累計補鐘"] = f"{ot_b:+g}→{ot_a:+g}h"
+                elif abs(ot_a) >= 0.05:
+                    row_dict["累計補鐘"] = f"{ot_a:+g}h"
                 else:
-                    ot_part = " · 補鐘0h"
-                row_dict["休假／工時"] = f"剩{rem:g}休 · {wk_hrs:g}h{ot_part}"
+                    row_dict["累計補鐘"] = "0h"
+                row_dict["剩餘休假"] = f"{int(rem)}日" if rem == int(rem) else f"{rem:g}日"
             else:
-                row_dict["休假／工時"] = f"休{rest_days}日 · {wk_hrs:g}h"
+                st_info = month_stats.get(emp, {})
+                rest_days = st_info.get("rest_days", 0)
+                row_dict["累計補鐘"] = "—"
+                row_dict["剩餘休假"] = f"已休{rest_days}日"
             records.append(row_dict)
 
         grid_df = pd.DataFrame(records)
@@ -679,7 +681,9 @@ def page_roster():
 
         col_cfg = {
             "同事": st.column_config.TextColumn("同事", pinned=True, width="medium"),
-            "休假／工時": st.column_config.TextColumn("餘假／總時數／累計補鐘", width="medium"),
+            "本週時數": st.column_config.TextColumn("本週時數", width="small"),
+            "累計補鐘": st.column_config.TextColumn("累計補鐘", width="small"),
+            "剩餘休假": st.column_config.TextColumn("剩餘休假", width="small"),
         }
         for col_name in day_cols:
             col_cfg[col_name] = st.column_config.SelectboxColumn(
@@ -695,7 +699,7 @@ def page_roster():
             key=editor_key,
             hide_index=True,
             num_rows="fixed",
-            disabled=["同事", "休假／工時"],
+            disabled=["同事", "本週時數", "累計補鐘", "剩餘休假"],
             column_config=col_cfg,
             width="stretch",
             height=min(680, 44 + len(records) * 38),

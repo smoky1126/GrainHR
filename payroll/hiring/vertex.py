@@ -84,7 +84,7 @@ def normalize_mime(mime_type, filename=""):
 
 
 def compress_image_bytes(raw_bytes, mime_type="image/jpeg", max_edge=MAX_IMAGE_EDGE):
-    """Downscale large phone photos / scans to <=1400px JPEG to save tokens and latency."""
+    """Downscale large phone photos / scans to <=max_edge JPEG to save tokens and latency."""
     try:
         from PIL import Image
     except ImportError:
@@ -92,14 +92,16 @@ def compress_image_bytes(raw_bytes, mime_type="image/jpeg", max_edge=MAX_IMAGE_E
     try:
         with Image.open(BytesIO(raw_bytes)) as img:
             w, h = img.size
-            if max(w, h) <= max_edge and len(raw_bytes) <= 1_200_000 and mime_type in IMAGE_MIMES:
+            size_limit = 3_500_000 if max_edge > 1800 else 1_200_000
+            if max(w, h) <= max_edge and len(raw_bytes) <= size_limit and mime_type in IMAGE_MIMES:
                 return raw_bytes, mime_type
             if max(w, h) > max_edge:
                 img.thumbnail((max_edge, max_edge))
             if img.mode not in ("RGB", "L"):
                 img = img.convert("RGB")
             buf = BytesIO()
-            img.save(buf, format="JPEG", quality=84, optimize=True)
+            jpg_q = 92 if max_edge > 1800 else 84
+            img.save(buf, format="JPEG", quality=jpg_q, optimize=True)
             return buf.getvalue(), "image/jpeg"
     except Exception:
         return raw_bytes, mime_type

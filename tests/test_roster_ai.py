@@ -1218,33 +1218,35 @@ class TestRetailAIRoster(unittest.TestCase):
         self.assertEqual(_cell_hours_for_row(shifts[2], sc, sc), 0.0)
         self.assertEqual(_cell_hours_for_row(shifts[3], sc, sc2), 6.0)
 
-        # Render per-shop JPEG + overview JPEG + PDF with rolling OT balances and verify dimensions
-        from payroll.roster.image import _compute_ot_before_after, _format_ot_subline
+        # Render per-shop JPEG (staff-safe: weekly hours ONLY, 1792px wide) + full A4 overview JPEG/PDF (1754px wide, 3 separate cols)
+        from payroll.roster.image import _compute_ot_before_after, _compute_rest_after, _format_ot_cell, _format_rest_cell
 
         fake_balances = {"H1": {"ot_balance": 4.5, "rest_remaining": 3.0}}
         fake_rules = {sc: {"standard_hours": 9.5}, sc2: {"standard_hours": 9.5}}
-        ot_pair = _compute_ot_before_after("H1", shifts, {d.isoformat() for d in week}, fake_balances, fake_rules)
+        valid_isos = {d.isoformat() for d in week}
+        ot_pair = _compute_ot_before_after("H1", shifts, valid_isos, fake_balances, fake_rules)
         self.assertEqual(ot_pair, (4.5, 4.5))
-        lbl_same, _ = _format_ot_subline(ot_pair)
-        self.assertEqual(lbl_same, "補鐘 +4.5h")
-        lbl_chg, _ = _format_ot_subline((13.0, 10.0))
-        self.assertEqual(lbl_chg, "補鐘 +13→+10h")
-        lbl_neg, _ = _format_ot_subline((-3.5, -3.5))
-        self.assertEqual(lbl_neg, "欠鐘 -3.5h")
+        self.assertEqual(_format_ot_cell(ot_pair)[0], "+4.5h")
+        self.assertEqual(_format_ot_cell((13.0, 10.0))[0], "+13→+10h")
+        self.assertEqual(_format_ot_cell((-3.5, -3.5))[0], "-3.5h")
+        rest_after = _compute_rest_after("H1", shifts, valid_isos, fake_balances)
+        self.assertEqual(rest_after, 2.0)  # 3.0 - 1 rest day on week[2]
+        self.assertEqual(_format_rest_cell(rest_after)[0], "2日")
 
         jpg_shop = render_roster_week_jpeg(people, week, shifts, focus_shop=sc, balances=fake_balances, rules_by_shop=fake_rules)
         with Image.open(BytesIO(jpg_shop)) as im:
-            self.assertEqual(im.size[0], 1780)
+            self.assertEqual(im.size[0], 1792)
         jpg_all = render_all_shops_overview_jpeg(people, week, shifts, [sc], balances=fake_balances, rules_by_shop=fake_rules)
         with Image.open(BytesIO(jpg_all)) as im:
-            self.assertEqual(im.size[0], 1780)
+            self.assertEqual(im.size[0], 1754)
         pdf_all = render_all_shops_overview_pdf(people, week, shifts, [sc], balances=fake_balances, rules_by_shop=fake_rules)
         self.assertTrue(pdf_all.startswith(b"%PDF-"))
 
-        # WhatsApp text includes weekly total hours + rolling OT balance summary
+        # Shop WhatsApp text includes weekly total hours ONLY (excludes private OT/holiday balances!)
         wa_txt = format_whatsapp_shop_week(sc, week, shifts, balances=fake_balances, rules_by_shop=fake_rules)
         self.assertIn("本週總時數", wa_txt)
-        self.assertIn("甲一：9.5h（累計補鐘 +4.5h）", wa_txt)
+        self.assertIn("甲一：9.5h", wa_txt)
+        self.assertNotIn("補鐘", wa_txt)
         self.assertIn("乙二：6h", wa_txt)
 
         # Excel workbook col P (col 16) carries weekly total hours
@@ -1358,6 +1360,75 @@ class TestRetailAIRoster(unittest.TestCase):
         self.assertEqual(by_ed[("R201", week[0].isoformat())]["shift_text"], "休假")
         self.assertEqual(by_ed[("R202", week[1].isoformat())]["shift_text"], "休假")
         self.assertEqual(by_ed[("R203", week[2].isoformat())]["shift_text"], "休假")
+
+    def test_photo_unclear_items_pause_without_auto_overwriting_db(self):
+        """When an uploaded roster photo has unclear handwriting, AI must return unclear_items
+        and submit_roster_ai_job must pause (`auto_applied=False`, `pending_confirmation=True`) without overwriting DB."""
+        from datetime import timedelta
+        from io import BytesIO
+        from PIL import Image
+        from payroll.roster.ai_scheduler import submit_roster_ai_job, wait_for_roster_ai_job
+        from payroll.roster.store import bulk_upsert_shifts, load_shifts
+
+        buf = BytesIO()
+        Image.new("RGB", (100, 80), color=(255, 255, 255)).save(buf, format="PNG")
+        png_bytes = buf.getvalue()
+
+        sc = self.s1
+        week = [date(2026, 12, 28) + timedelta(days=i) for i in range(7)]
+        rules = {
+            sc: {
+                "min_weekday": 2, "min_sat": 2, "min_sun": 2, "min_ph": 2,
+                "weekday_slots": [{"role": "am", "time": "08:15-17:45"}, {"role": "pm", "time": "11:45-21:15"}],
+                "sat_slots": [{"role": "am", "time": "08:15-17:45"}, {"role": "pm", "time": "11:45-21:15"}],
+                "sun_slots": [{"role": "am", "time": "08:15-17:45"}, {"role": "pm", "time": "11:45-21:15"}],
+                "ph_slots": [{"role": "am", "time": "08:15-17:45"}, {"role": "pm", "time": "11:45-21:15"}],
+            }
+        }
+        people = [
+            {"employee_no": "R301", "roster_name": "Alpha", "display_name": "Alpha", "pool": "retail", "home_shop": sc, "is_pt": False},
+            {"employee_no": "R302", "roster_name": "Beta", "display_name": "Beta", "pool": "retail", "home_shop": sc, "is_pt": False},
+        ]
+        bulk_upsert_shifts([
+            {"employee_no": "R301", "roster_name": "Alpha", "pool": "retail", "home_shop": sc, "work_date": week[0].isoformat(), "shop_code": sc, "shift_text": "08:15-17:45", "note": "ai"},
+            {"employee_no": "R302", "roster_name": "Beta", "pool": "retail", "home_shop": sc, "work_date": week[0].isoformat(), "shop_code": sc, "shift_text": "11:45-21:15", "note": "ai"},
+        ])
+
+        def fake_unclear_transport(_url, _token, _body):
+            resp = {
+                "edits": [],
+                "unclear_items": [
+                    {"staff_label": "Alpha", "work_date": week[0].isoformat(), "what_ai_saw": "紅筆字模糊", "question_zh": "請問 Alpha 週一改做休假定係夜更？"}
+                ],
+                "changes_summary_zh": [],
+                "verdict_zh": "圖片有一處手寫模糊，請先確認。",
+            }
+            return 200, {"candidates": [{"content": {"parts": [{"text": json.dumps(resp, ensure_ascii=False)}]}, "finishReason": "STOP"}]}
+
+        jid = submit_roster_ai_job(
+            week,
+            people,
+            pool="retail",
+            reference_images=[{"bytes": png_bytes, "filename": "blurry.png", "mime_type": "image/png"}],
+            image_mode="rebalance",
+            refine_existing=True,
+            selected_shops=[sc],
+            shop_rules=rules,
+            auto_apply=True,
+            cfg={"project": "test-proj", "location": "global", "model": "gemini-helium"},
+            transport=fake_unclear_transport,
+        )
+        info = wait_for_roster_ai_job(jid, timeout=5.0)
+        self.assertEqual(info["status"], "done")
+        res = info["result"]
+        self.assertTrue(res["needs_clarification"])
+        self.assertTrue(res["pending_confirmation"])
+        self.assertFalse(res["auto_applied"])
+        self.assertEqual(len(res["unclear_items"]), 1)
+        # DB must remain untouched until user confirms!
+        db_rows = load_shifts(week[0].isoformat(), week[0].isoformat(), pool="retail")
+        by_e = {r["employee_no"]: r["shift_text"] for r in db_rows}
+        self.assertEqual(by_e["R301"], "08:15-17:45")
 
 
 if __name__ == "__main__":

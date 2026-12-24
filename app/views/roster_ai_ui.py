@@ -20,6 +20,7 @@ from payroll.roster.ai_scheduler import (
 from payroll.roster.history import build_staff_profiles, compute_retail_balances, week_holiday_context
 from payroll.roster.image import render_all_shops_overview_jpeg, render_all_shops_overview_pdf
 from payroll.roster.store import (
+    append_week_feedback_history,
     bulk_save_ot_adjustments,
     clear_week_feedback_history,
     clear_week_shifts,
@@ -232,6 +233,7 @@ def render_roster_ai_panel(week_dates, pool_people, pool_shop_list, staff_df, *,
     week_start = week_dates[0]
     week_end = week_dates[-1]
     task_key = f"roster-ai-task-{pool_norm}-{week_start.isoformat()}" if is_prod else f"roster-ai-task-{week_start.isoformat()}"
+    last_req_key = f"roster-ai-last-req-{pool_norm}-{week_start.isoformat()}"
     note_storage_key = f"production:{week_start.isoformat()}" if is_prod else week_start.isoformat()
 
     # For production, strictly scope AI scheduling to the 4 shop bakeries (3F central kitchen & pastry untouched!)
@@ -322,25 +324,34 @@ def render_roster_ai_panel(week_dates, pool_people, pool_shop_list, staff_df, *,
                 st.rerun()
             return
 
-        # Result summary (auto-applied for normal runs; preview-first for Plan B simulations)
+        # Result summary (auto-applied for normal runs; confirmation/clarification gate for photo edits & Plan B)
         if job and job["status"] == "done" and job.get("result"):
             res = job["result"]
             auto_applied = bool(res.get("auto_applied"))
             applied_cnt = int(res.get("applied_count") or 0)
-            hdr_badge = (
-                f"✅ 已基於原更表精準微調 {int(res.get('changed_cell_count') or 0)} 格（共 {applied_cnt} 格已更新）"
-                if (auto_applied and res.get("refine_mode"))
-                else (
-                    f"✅ 已自動套用到下方更表（共 {applied_cnt} 格）"
-                    if auto_applied
-                    else "📋 Plan B 預演完成（尚未覆蓋主更表）"
+            unclear_items = res.get("unclear_items") or []
+            pending_confirm = bool(res.get("pending_confirmation")) and not auto_applied
+            if auto_applied and res.get("refine_mode"):
+                hdr_badge = f"✅ 已基於原更表精準微調 {int(res.get('changed_cell_count') or 0)} 格（共 {applied_cnt} 格已更新）"
+            elif auto_applied:
+                hdr_badge = f"✅ 已自動套用到下方更表（共 {applied_cnt} 格）"
+            elif unclear_items:
+                hdr_badge = f"❓ 圖片有 {len(unclear_items)} 處唔夠清晰，尚未套用（請先確認以下問題，AI 沒有亂估）"
+            elif pending_confirm:
+                hdr_badge = "👀 圖片識別完成（尚未套用，請核對下方改動後按「確認套用」）"
+            else:
+                hdr_badge = "📋 Plan B 預演完成（尚未覆蓋主更表）"
+
+            if unclear_items:
+                st.warning(
+                    f"**{hdr_badge}**（引擎：`{res.get('model', '')}`）\n\n{res.get('summary_zh') or '請先確認圖片中不清晰的位置，確認後 AI 會立即按你的回覆準確更新更表。'}"
                 )
-            )
-            st.success(
-                f"**{hdr_badge}**（引擎：`{res.get('model', '')}`"
-                + (" · 已自動補位修復" if res.get("retried") else "")
-                + f"）\n\n{res.get('summary_zh') or f'已完成{dept_short}下星期更表編排。'}"
-            )
+            else:
+                st.success(
+                    f"**{hdr_badge}**（引擎：`{res.get('model', '')}`"
+                    + (" · 已自動補位修復" if res.get("retried") else "")
+                    + f"）\n\n{res.get('summary_zh') or f'已完成{dept_short}下星期更表編排。'}"
+                )
 
             img_changes = res.get("image_changes_zh") or []
             if img_changes:
@@ -353,6 +364,71 @@ def render_roster_ai_panel(week_dates, pool_people, pool_shop_list, staff_df, *,
                     "\n".join(f"- {ln}" for ln in img_changes),
                     title=chg_title,
                 )
+
+            # Interactive Clarification / Correction box whenever AI has unclear items OR photo confirmation is pending
+            last_req = st.session_state.get(last_req_key) or {}
+            if unclear_items or pending_confirm:
+                with st.container(border=True):
+                    if unclear_items:
+                        st.markdown("#### ❓ AI 睇唔清楚以下項目（請逐項回覆或說明，唔使重新上載圖片）")
+                        answers = []
+                        for u_idx, u_it in enumerate(unclear_items):
+                            tag_parts = [x for x in (u_it.get("staff_label"), u_it.get("work_date")) if x]
+                            hdr_u = f"**{' · '.join(tag_parts)}**：" if tag_parts else f"**項目 {u_idx + 1}**："
+                            st.markdown(f"{hdr_u}{u_it.get('question_zh') or ''}")
+                            if u_it.get("what_ai_saw"):
+                                st.caption(f"AI 睇到：{u_it['what_ai_saw']}")
+                            ans = st.text_input(
+                                f"你的確認回覆（項目 {u_idx + 1}）",
+                                placeholder="例如：改做休假 / 維持原班 / 調去荃灣 12:15-21:45",
+                                key=f"ai-clarify-{task_id}-{u_idx}",
+                            )
+                            if ans.strip():
+                                label_prefix = f"{' '.join(tag_parts)}：" if tag_parts else ""
+                                answers.append(f"{label_prefix}{ans.strip()}")
+                    else:
+                        answers = []
+                        st.markdown("**✏️ 核對上方識別結果——如果有讀錯／漏改，可直接喺度補充叫 AI 再修正（唔使重新上載圖片）**")
+                    extra_fix = st.text_input(
+                        "額外補充／更正說明（可選）",
+                        placeholder="例如：陳小姐紅筆寫嘅係 Eudora 放週五唔係週四；Carol 唔使去 TW",
+                        key=f"ai-clarify-extra-{task_id}",
+                    )
+                    if extra_fix.strip():
+                        answers.append(extra_fix.strip())
+                    if st.button(
+                        "🔁 帶住以上回覆，再請 AI 精準修改",
+                        type="primary" if unclear_items else "secondary",
+                        width="stretch",
+                        disabled=not answers,
+                        key=f"ai-clarify-rerun-{task_id}",
+                    ):
+                        prev_note = str(last_req.get("user_instructions") or "").strip()
+                        clarify_block = "【用戶確認及更正】\n" + "\n".join(f"- {a}" for a in answers)
+                        combined_note = (prev_note + "\n" + clarify_block).strip() if prev_note else clarify_block
+                        save_week_note(note_storage_key, combined_note)
+                        clear_roster_ai_job(task_id)
+                        new_id = submit_roster_ai_job(
+                            week_dates,
+                            ai_people,
+                            pool=pool_norm,
+                            staff_df=staff_df,
+                            user_instructions=combined_note,
+                            reference_images=last_req.get("reference_images"),
+                            image_mode=last_req.get("image_mode") or "rebalance",
+                            refine_existing=bool(last_req.get("refine_existing", True)),
+                            feedback_history=load_week_feedback_history(note_storage_key),
+                            note_storage_key=note_storage_key,
+                            keep_existing_work=bool(last_req.get("keep_existing_work", False)),
+                            keep_regular_rest=bool(last_req.get("keep_regular_rest", True)),
+                            selected_shops=last_req.get("selected_shops") or list(res.get("selected_shops") or []),
+                            auto_fill_pt=False,
+                            flexible_pt=bool(last_req.get("flexible_pt", True)),
+                            auto_apply=True,
+                        )
+                        st.session_state[last_req_key] = {**last_req, "user_instructions": combined_note}
+                        st.session_state[task_key] = new_id
+                        st.rerun()
 
             skipped_inactive = res.get("skipped_inactive") or []
             if skipped_inactive:
@@ -484,12 +560,36 @@ def render_roster_ai_panel(week_dates, pool_people, pool_shop_list, staff_df, *,
                     st.session_state[panel_key] = False
                     st.rerun()
             else:
-                if a1.button("✅ 改用此 Plan B 套用到下星期更表", type="primary", width="stretch", key=f"ai-apply-{task_id}"):
+                apply_lbl = (
+                    "⚠️ 忽略未明項目，直接套用目前預覽"
+                    if unclear_items
+                    else ("✅ 確認圖片識別無誤，套用到下星期更表" if pending_confirm else "✅ 改用此 Plan B 套用到下星期更表")
+                )
+                if a1.button(
+                    apply_lbl,
+                    type="secondary" if unclear_items else "primary",
+                    width="stretch",
+                    key=f"ai-apply-{task_id}",
+                ):
                     count = apply_ai_schedule(res)
+                    if pending_confirm:
+                        try:
+                            append_week_feedback_history(
+                                res.get("note_storage_key") or note_storage_key,
+                                {
+                                    "mode": "refine" if res.get("refine_mode") else (res.get("image_mode") or "solve"),
+                                    "note": str(res.get("user_instructions") or "")[:300],
+                                    "image_count": int(res.get("image_count") or 0),
+                                    "changes_zh": list(res.get("image_changes_zh") or [])[:12],
+                                },
+                            )
+                        except Exception:
+                            pass
                     clear_roster_ai_job(task_id)
                     st.session_state.pop(task_key, None)
+                    st.session_state.pop(last_req_key, None)
                     st.session_state[panel_key] = False
-                    st.toast(f"✅ 已套用 {count} 格 Plan B 更表！可直接點擊格子微調或下載圖片。")
+                    st.toast(f"✅ 已套用 {count} 格更表！可直接點擊格子微調或下載圖片。")
                     st.rerun()
             if a2.button("🔄 重新生成", width="stretch", key=f"ai-regen-{task_id}"):
                 clear_roster_ai_job(task_id)
@@ -831,6 +931,17 @@ def render_roster_ai_panel(week_dates, pool_people, pool_shop_list, staff_df, *,
                 }
                 for uf in uploaded_imgs
             ]
+            req_kwargs = {
+                "user_instructions": notes,
+                "reference_images": ref_payload or None,
+                "image_mode": img_mode,
+                "refine_existing": (mode == "refine_existing"),
+                "keep_existing_work": (mode == "fill_blanks"),
+                "keep_regular_rest": (mode != "fresh_all"),
+                "selected_shops": list(picked_shops),
+                "flexible_pt": flexible_pt,
+            }
+            st.session_state[last_req_key] = req_kwargs
             new_id = submit_roster_ai_job(
                 week_dates,
                 ai_people,

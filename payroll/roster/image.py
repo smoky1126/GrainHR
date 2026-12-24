@@ -226,28 +226,49 @@ def _compute_ot_before_after(emp, shifts, valid_iso_set, balances, rules_by_shop
     return round(ot_before, 1), ot_after
 
 
-def _format_ot_subline(ot_pair):
-    """Return (short_label, hex_color) for the total-hours column subline."""
+def _compute_rest_after(emp, shifts, valid_iso_set, balances):
+    """Return projected remaining rest days after this week's `休假` shifts, or None."""
+    if not balances or emp not in balances:
+        return None
+    b = balances.get(emp) or {}
+    if b.get("rest_remaining") is None:
+        return None
+    wk_rest = sum(
+        1 for row in (shifts or [])
+        if row.get("employee_no") == emp and row.get("work_date") in valid_iso_set
+        and is_leave_text(row.get("shift_text") or "") and "休假" in str(row.get("shift_text") or "")
+    )
+    return round(float(b["rest_remaining"]) - wk_rest, 1)
+
+
+def _format_ot_cell(ot_pair):
+    """Return (text, hex_color) for the dedicated `累計補鐘` column on management overviews."""
     if ot_pair is None:
-        return "", _MUTED
+        return "—", _MUTED
     before, after = ot_pair
     b_s = _fmt_signed_h(before).rstrip("h")
     a_s = _fmt_signed_h(after)
-    if abs(before - after) >= 0.05:
-        lbl = f"補鐘 {b_s}→{a_s}"
-    elif after > 0.05:
-        lbl = f"補鐘 {a_s}"
-    elif after < -0.05:
-        lbl = f"欠鐘 {a_s}"
-    else:
-        lbl = "結餘 0h"
+    txt = f"{b_s}→{a_s}" if abs(before - after) >= 0.05 else a_s
     if after > 0.05:
         col = "#18593B" if after < before - 0.05 else "#9A5610"
     elif after < -0.05:
         col = "#1A4A8A"
     else:
         col = "#18593B"
-    return lbl, col
+    return txt, col
+
+
+def _format_rest_cell(rest_after):
+    """Return (text, hex_color) for the dedicated `剩餘休假` column on management overviews."""
+    if rest_after is None:
+        return "—", _MUTED
+    r = round(float(rest_after), 1)
+    txt = f"{int(r)}日" if r == int(r) else f"{r:g}日"
+    if r >= 3.0:
+        return txt, "#9A5610"
+    if r < 0:
+        return txt, "#A82C2C"
+    return txt, "#18593B"
 
 
 def _classify_cell(row, focus_shop, home_shop):
@@ -310,29 +331,33 @@ def _render_roster_week_image(
     balances=None,
     rules_by_shop=None,
 ):
-    """Build a crisp, mobile-readable PIL Image weekly roster poster for staff WhatsApp groups."""
+    """Build a crisp, edge-to-edge mobile-readable JPEG poster for individual shop WhatsApp groups.
+
+    Privacy invariant: Individual shop posters display ONLY each staff member's 7 days + weekly total
+    hours (`本週時數`), strictly excluding private rollover OT hours and remaining holiday balances.
+    """
     valid_dates = [d for d in week_dates if d is not None]
     if not valid_dates:
         raise ValueError("沒有有效的日期可匯出。")
 
     title = title_override or (f"{shop_label(focus_shop) or focus_shop} · 每週更表" if focus_shop else "每週更表總覽")
     date_span = f"{valid_dates[0].year}年{valid_dates[0].month}月{valid_dates[0].day}日（一）至 {valid_dates[-1].month}月{valid_dates[-1].day}日（日）"
-    stamp = updated_text or f"更新時間：{datetime.now():%Y-%m-%d %H:%M}"
+    stamp = updated_text or f"更新：{datetime.now():%m-%d %H:%M}"
 
-    # Layout dimensions (1780px wide -> super sharp on iPhone & Android WhatsApp)
-    pad = 36
-    name_col_w = 264
-    day_col_w = 186
-    hrs_col_w = 142
+    # Tight, edge-to-edge layout (1792px wide -> maximum legibility on phone screens with zero wasted space)
+    pad = 16
+    name_col_w = 260
+    day_col_w = 198
+    hrs_col_w = 114
     table_w = name_col_w + day_col_w * 7 + hrs_col_w
     width = table_w + pad * 2
 
-    header_h = 122
-    legend_h = 54
-    th_h = 74
-    row_h = 86
-    foot_h = 62
-    bottom_h = 54
+    header_h = 84
+    legend_h = 42
+    th_h = 70
+    row_h = 88
+    foot_h = 56
+    bottom_h = 34
 
     display_people = list(people)
     body_rows = max(1, len(display_people))
@@ -344,31 +369,31 @@ def _render_roster_week_image(
     f_title = _load_font(34, bold=True)
     f_sub = _load_font(22)
     f_small = _load_font(17)
-    f_th = _load_font(21, bold=True)
-    f_th_date = _load_font(18)
-    f_name = _load_font(24)
+    f_th = _load_font(22, bold=True)
+    f_th_date = _load_font(19)
     f_tag = _load_font(15)
-    f_cell = _load_font(21)
-    f_cell_bold = _load_font(21, bold=True)
-    f_cell_sub = _load_font(15)
-    f_foot = _load_font(21, bold=True)
+    f_cell = _load_font(23)
+    f_cell_bold = _load_font(23, bold=True)
+    f_cell_sub = _load_font(16)
+    f_foot = _load_font(22, bold=True)
 
-    # 1. Header Banner
+    # 1. Compact Header Banner
     hx0, hy0, hx1, hy1 = pad, pad, width - pad, pad + header_h
-    draw.rounded_rectangle([hx0, hy0, hx1, hy1], radius=18, fill=_HEADER_BG, outline=_BORDER_STRONG, width=2)
-    draw.text((hx0 + 28, hy0 + 20), title, font=f_title, fill=_INK)
-    draw.text((hx0 + 28, hy0 + 74), date_span, font=f_sub, fill="#554B40")
-    sw, _sh = _text_size(draw, stamp, f_small)
-    draw.text((hx1 - sw - 26, hy0 + 78), stamp, font=f_small, fill=_MUTED)
+    draw.rounded_rectangle([hx0, hy0, hx1, hy1], radius=14, fill=_HEADER_BG, outline=_BORDER_STRONG, width=2)
+    draw.text((hx0 + 22, hy0 + 12), title, font=f_title, fill=_INK)
+    sw_d, _ = _text_size(draw, date_span, f_sub)
+    sw_s, _ = _text_size(draw, stamp, f_small)
+    draw.text((hx1 - sw_d - 22, hy0 + 14), date_span, font=f_sub, fill="#554B40")
+    draw.text((hx1 - sw_s - 22, hy0 + 50), stamp, font=f_small, fill=_MUTED)
 
-    # 2. Color Legend Strip
-    ly = hy1 + 14
-    lx = pad + 4
-    lx = _draw_pill(draw, lx, ly, "正常上班", f_small, *_STYLE_WORK) + 12
-    lx = _draw_pill(draw, lx, ly, "跨店調動", f_small, *_STYLE_LOAN_IN) + 12
-    lx = _draw_pill(draw, lx, ly, "調去他店 / 半日轉店", f_small, *_STYLE_LOAN_OUT) + 12
-    lx = _draw_pill(draw, lx, ly, "休假", f_small, *_STYLE_REST) + 12
-    _draw_pill(draw, lx, ly, "年假 / 勞工假", f_small, *_STYLE_AL)
+    # 2. Slim Color Legend Strip
+    ly = hy1 + 7
+    lx = pad + 2
+    lx = _draw_pill(draw, lx, ly, "正常上班", f_small, *_STYLE_WORK, pad_x=10, pad_y=3) + 10
+    lx = _draw_pill(draw, lx, ly, "跨店調動", f_small, *_STYLE_LOAN_IN, pad_x=10, pad_y=3) + 10
+    lx = _draw_pill(draw, lx, ly, "調去他店 / 半日轉店", f_small, *_STYLE_LOAN_OUT, pad_x=10, pad_y=3) + 10
+    lx = _draw_pill(draw, lx, ly, "休假", f_small, *_STYLE_REST, pad_x=10, pad_y=3) + 10
+    _draw_pill(draw, lx, ly, "年假 / 勞工假", f_small, *_STYLE_AL, pad_x=10, pad_y=3)
 
     # 3. Table Frame
     tx0 = pad
@@ -376,7 +401,7 @@ def _render_roster_week_image(
     tx1 = tx0 + table_w
     ty_foot = ty0 + th_h + body_rows * row_h
     ty_end = ty_foot + foot_h
-    draw.rounded_rectangle([tx0, ty0, tx1, ty_end], radius=14, fill=_WHITE, outline=_BORDER_STRONG, width=2)
+    draw.rounded_rectangle([tx0, ty0, tx1, ty_end], radius=12, fill=_WHITE, outline=_BORDER_STRONG, width=2)
 
     # Table Header Row
     draw.rectangle([tx0 + 2, ty0 + 2, tx0 + name_col_w, ty0 + th_h], fill=_TH_BG)
@@ -392,17 +417,15 @@ def _render_roster_week_image(
         date_txt = f"{d.month}/{d.day} {ph_lbl}" if ph_lbl else f"{d.month}/{d.day}"
         draw.rectangle([cx0, ty0 + 2, cx1 - 2, ty0 + th_h], fill=bg)
         draw.line([cx0, ty0, cx0, ty_end], fill=_BORDER, width=1)
-        _draw_centered(draw, (cx0, ty0 + 8, cx1, ty0 + 40), _WEEKDAYS_ZH[d.weekday()], f_th, wd_fg)
-        _draw_centered(draw, (cx0, ty0 + 40, cx1, ty0 + th_h - 6), date_txt, f_th_date, date_fg)
+        _draw_centered(draw, (cx0, ty0 + 6, cx1, ty0 + 38), _WEEKDAYS_ZH[d.weekday()], f_th, wd_fg)
+        _draw_centered(draw, (cx0, ty0 + 38, cx1, ty0 + th_h - 4), date_txt, f_th_date, date_fg)
     hx_col0 = tx0 + name_col_w + 7 * day_col_w
     draw.rectangle([hx_col0, ty0 + 2, tx1 - 2, ty0 + th_h], fill="#EFE6D7")
     draw.line([hx_col0, ty0, hx_col0, ty_end], fill=_BORDER_STRONG, width=2)
-    _draw_centered(draw, (hx_col0, ty0 + 8, tx1, ty0 + 40), "總時數", f_th, "#5A3812")
-    _draw_centered(draw, (hx_col0, ty0 + 40, tx1, ty0 + th_h - 6), "累計補鐘" if balances else "週計", f_th_date, _MUTED)
+    _draw_centered(draw, (hx_col0, ty0, tx1, ty0 + th_h), "本週時數", f_th, "#5A3812")
     draw.line([tx0, ty0 + th_h, tx1, ty0 + th_h], fill=_BORDER_STRONG, width=2)
 
     # Index shifts
-    valid_iso_set = {d.isoformat() for d in valid_dates[:7]}
     by_key = {(r["employee_no"], r["work_date"]): r for r in shifts}
     day_counts = [0] * 7
     total_table_hours = 0.0
@@ -417,11 +440,9 @@ def _render_roster_week_image(
             emp = person["employee_no"]
             home = person["home_shop"]
 
-            # Alternating subtle tint on name column
             name_bg = "#FDFBF8" if r_idx % 2 == 0 else "#F8F4ED"
             draw.rectangle([tx0 + 1, ry0, tx0 + name_col_w, ry1], fill=name_bg)
 
-            # Name + small role/origin tag
             tags = []
             if person.get("is_pt"):
                 tags.append("兼職")
@@ -431,15 +452,15 @@ def _render_roster_week_image(
                 tags.append(_short_shop(home))
 
             name_text = _full_display_name(person)
-            name_font = _fit_font(draw, name_text, name_col_w - 30, 23)
+            name_font = _fit_font(draw, name_text, name_col_w - 24, 25)
             if tags:
-                draw.text((tx0 + 16, ry0 + 16), name_text, font=name_font, fill=_INK)
+                draw.text((tx0 + 14, ry0 + 14), name_text, font=name_font, fill=_INK)
                 tag_str = " · ".join(tags)
-                _draw_pill(draw, tx0 + 16, ry0 + 50, tag_str, f_tag, "#EFEAE1", "#DCD4C7", "#5B5248", pad_x=8, pad_y=2)
+                _draw_pill(draw, tx0 + 14, ry0 + 50, tag_str, f_tag, "#EFEAE1", "#DCD4C7", "#5B5248", pad_x=8, pad_y=2)
             else:
-                draw.text((tx0 + 16, ry0 + 28), name_text, font=name_font, fill=_INK)
+                draw.text((tx0 + 14, ry0 + 28), name_text, font=name_font, fill=_INK)
 
-            # 7 Day Cells + Weekly Total Hours Cell
+            # 7 Day Cells + Weekly Total Hours ONLY (no private rollover/holiday balances!)
             row_hours = 0.0
             for i, d in enumerate(valid_dates[:7]):
                 cx0 = tx0 + name_col_w + i * day_col_w
@@ -451,15 +472,14 @@ def _render_roster_week_image(
                 row_hours += _cell_hours_for_row(srow, focus_shop, home)
                 c_bg, c_bd, c_fg = style
 
-                # Inset soft-rounded cell pill for ultra-clean readability
-                m = 6
-                draw.rounded_rectangle([cx0 + m, ry0 + m, cx1 - m, ry1 - m], radius=10, fill=c_bg, outline=c_bd, width=2)
+                m = 5
+                draw.rounded_rectangle([cx0 + m, ry0 + m, cx1 - m, ry1 - m], radius=9, fill=c_bg, outline=c_bd, width=2)
                 main_font = f_cell_bold if is_leave_text(main_line) else f_cell
                 if sub_line:
                     if len(sub_line) > 13:
                         sub_line = sub_line[:12] + "…"
-                    _draw_centered(draw, (cx0 + m, ry0 + 12, cx1 - m, ry0 + 48), main_line, main_font, c_fg)
-                    _draw_centered(draw, (cx0 + m, ry0 + 46, cx1 - m, ry1 - 10), sub_line, f_cell_sub, c_fg)
+                    _draw_centered(draw, (cx0 + m, ry0 + 10, cx1 - m, ry0 + 48), main_line, main_font, c_fg)
+                    _draw_centered(draw, (cx0 + m, ry0 + 47, cx1 - m, ry1 - 8), sub_line, f_cell_sub, c_fg)
                 else:
                     _draw_centered(draw, (cx0 + m, ry0 + m, cx1 - m, ry1 - m), main_line, main_font, c_fg)
 
@@ -467,18 +487,9 @@ def _render_roster_week_image(
             hrs_bg = "#FAF5EC" if r_idx % 2 == 0 else "#F4EDE0"
             draw.rectangle([hx_col0 + 1, ry0, tx1 - 2, ry1], fill=hrs_bg)
             is_visitor_row = bool(focus_shop and home and home != focus_shop)
-            ot_sub, ot_col = ("", _MUTED)
-            if not is_visitor_row and not person.get("is_pt") and balances:
-                ot_sub, ot_col = _format_ot_subline(
-                    _compute_ot_before_after(emp, shifts, valid_iso_set, balances, rules_by_shop)
-                )
             if is_visitor_row:
                 _draw_centered(draw, (hx_col0, ry0 + 14, tx1, ry0 + 50), _fmt_hours(row_hours), f_cell_bold, "#1A4A8A")
                 _draw_centered(draw, (hx_col0, ry0 + 48, tx1, ry1 - 8), "本店", f_cell_sub, _MUTED)
-            elif ot_sub:
-                sub_f = _fit_font(draw, ot_sub, hrs_col_w - 10, 15, min_size=12)
-                _draw_centered(draw, (hx_col0, ry0 + 12, tx1, ry0 + 48), _fmt_hours(row_hours), f_cell_bold, "#5A3812" if row_hours > 0 else _MUTED)
-                _draw_centered(draw, (hx_col0, ry0 + 46, tx1, ry1 - 8), ot_sub, sub_f, ot_col)
             else:
                 _draw_centered(draw, (hx_col0, ry0, tx1, ry1), _fmt_hours(row_hours), f_cell_bold, "#5A3812" if row_hours > 0 else _MUTED)
 
@@ -487,8 +498,7 @@ def _render_roster_week_image(
     # 5. Daily Headcount Footer Row
     draw.rectangle([tx0 + 2, ty_foot, tx1 - 2, ty_end - 2], fill=_FOOT_BG)
     draw.line([tx0, ty_foot, tx1, ty_foot], fill=_BORDER_STRONG, width=2)
-    foot_lbl = "當日上班人數"
-    _draw_centered(draw, (tx0, ty_foot, tx0 + name_col_w, ty_end), foot_lbl, f_foot, _INK, stroke_width=1)
+    _draw_centered(draw, (tx0, ty_foot, tx0 + name_col_w, ty_end), "當日上班人數", f_foot, _INK, stroke_width=1)
     for i in range(7):
         cx0 = tx0 + name_col_w + i * day_col_w
         cx1 = cx0 + day_col_w
@@ -499,16 +509,11 @@ def _render_roster_week_image(
     draw.line([hx_col0, ty_foot, hx_col0, ty_end], fill=_BORDER_STRONG, width=2)
     _draw_centered(draw, (hx_col0, ty_foot, tx1, ty_end), _fmt_hours(total_table_hours), f_foot, "#5A3812", stroke_width=1)
 
-    # Redraw crisp outer frame over corner fills
-    draw.rounded_rectangle([tx0, ty0, tx1, ty_end], radius=14, outline=_BORDER_STRONG, width=2)
+    draw.rounded_rectangle([tx0, ty0, tx1, ty_end], radius=12, outline=_BORDER_STRONG, width=2)
 
-    # 6. Friendly Staff Notice Footer
-    note_txt = (
-        "※ 請各位同事核對上班分店及時間；「累計補鐘」為上月／上週結轉加計本週後之預計結餘（正數為待補鐘、負數為欠鐘）。"
-        if balances
-        else "※ 請各位同事核對上班分店及時間；如有疑問或需要調更，請盡快通知主管。"
-    )
-    draw.text((pad + 4, ty_end + 18), note_txt, font=f_small, fill=_MUTED)
+    # 6. Compact Staff Notice Footer
+    note_txt = "※ 請各位同事核對上班分店及時間；如有疑問或需要調更，請盡快通知主管。"
+    draw.text((pad + 2, ty_end + 10), note_txt, font=f_small, fill=_MUTED)
     return img
 
 
@@ -523,7 +528,7 @@ def render_roster_week_jpeg(
     balances=None,
     rules_by_shop=None,
 ):
-    """Render a crisp, mobile-readable JPEG weekly roster poster for staff WhatsApp groups."""
+    """Render a crisp, edge-to-edge JPEG weekly roster poster for staff WhatsApp groups (weekly hours only)."""
     img = _render_roster_week_image(
         people,
         week_dates,
@@ -531,8 +536,8 @@ def render_roster_week_jpeg(
         focus_shop=focus_shop,
         title_override=title_override,
         updated_text=updated_text,
-        balances=balances,
-        rules_by_shop=rules_by_shop,
+        balances=None,
+        rules_by_shop=None,
     )
     buf = BytesIO()
     img.save(buf, format="JPEG", quality=92, optimize=True)
@@ -573,8 +578,11 @@ def _render_all_shops_overview_image(
     updated_text="",
     balances=None,
     rules_by_shop=None,
+    fit_a4=True,
 ):
-    """Render ONE combined high-res poster showing ALL selected shops grouped neatly for Mom/manager review."""
+    """Render ONE full-A4-proportioned high-res management overview showing ALL selected shops
+    with 3 separate summary columns in order: `本週時數` | `累計補鐘` | `剩餘休假`.
+    """
     valid_dates = [d for d in week_dates if d is not None]
     if not valid_dates:
         raise ValueError("沒有有效的日期可匯出。")
@@ -588,13 +596,11 @@ def _render_all_shops_overview_image(
             focus_shop=None,
             title_override=title_override,
             updated_text=updated_text,
-            balances=balances,
-            rules_by_shop=rules_by_shop,
         )
 
     title = title_override or f"零售全 {len(codes)} 店 · 每週更表總覽（審閱版）"
     date_span = f"{valid_dates[0].year}年{valid_dates[0].month}月{valid_dates[0].day}日（一）至 {valid_dates[-1].month}月{valid_dates[-1].day}日（日）"
-    stamp = updated_text or f"更新時間：{datetime.now():%Y-%m-%d %H:%M}"
+    stamp = updated_text or f"更新：{datetime.now():%m-%d %H:%M}"
 
     valid_iso_set = {d.isoformat() for d in valid_dates[:7]}
     by_key = {(r["employee_no"], r["work_date"]): r for r in shifts}
@@ -603,64 +609,91 @@ def _render_all_shops_overview_image(
         sp = _shop_roster_people(people, shifts, sc)
         sections.append((sc, sp))
 
-    notes_clean = [str(x).strip() for x in (summary_notes or []) if str(x).strip()][:10]
+    notes_clean = [str(x).strip() for x in (summary_notes or []) if str(x).strip()][:8]
 
-    pad = 36
-    name_col_w = 264
-    day_col_w = 186
-    hrs_col_w = 142
-    table_w = name_col_w + day_col_w * 7 + hrs_col_w
-    width = table_w + pad * 2
+    # Exact A4 portrait canvas width (1754px x 2480px @ 212.15 DPI = 210mm x 297mm, zero wasted space!)
+    pad = 16
+    name_col_w = 236
+    day_col_w = 164
+    hrs_col_w = 100
+    ot_col_w = 144
+    rest_col_w = 94
+    table_w = name_col_w + day_col_w * 7 + hrs_col_w + ot_col_w + rest_col_w  # 1722px
+    width = table_w + pad * 2  # 1754px
+    a4_target_h = 2480
 
-    header_h = 116
-    legend_h = 52
-    th_h = 70
-    shop_hdr_h = 52
-    row_h = 78
-    section_gap = 18
-    notes_h = (52 + len(notes_clean) * 28 + 20) if notes_clean else 0
-    bottom_h = 46
+    header_h = 74
+    legend_h = 38
+    th_h = 60
+    bottom_h = 28
+    notes_line_h = 24
+    notes_h = (40 + len(notes_clean) * notes_line_h + 12) if notes_clean else 0
 
-    total_sections_h = sum(shop_hdr_h + max(1, len(sp)) * row_h + section_gap for _sc, sp in sections)
-    height = pad + header_h + legend_h + th_h + total_sections_h + notes_h + bottom_h + pad
+    total_rows = sum(max(1, len(sp)) for _sc, sp in sections)
+    n_sec = len(sections)
+    fixed_h = pad * 2 + header_h + legend_h + th_h + 8 + notes_h + bottom_h
+
+    # Dynamically size row_h / shop_hdr_h / section_gap to utilize the full A4 height crisply!
+    if fit_a4:
+        avail = max(400, a4_target_h - fixed_h)
+        shop_hdr_h = 42 if total_rows <= 26 else 36
+        section_gap = 10 if total_rows <= 26 else 7
+        rem_for_rows = avail - n_sec * (shop_hdr_h + section_gap)
+        row_h = max(56, min(88, rem_for_rows // max(1, total_rows)))
+        # If even at min row_h it overflows 2480 (e.g. 35+ rows), grow height cleanly without clipping
+        content_h = fixed_h + n_sec * (shop_hdr_h + section_gap) + total_rows * row_h
+        height = max(a4_target_h, content_h) if total_rows >= 8 else content_h
+    else:
+        shop_hdr_h = 44
+        section_gap = 12
+        row_h = 74
+        height = fixed_h + n_sec * (shop_hdr_h + section_gap) + total_rows * row_h
 
     img = Image.new("RGB", (width, height), _BG)
     draw = ImageDraw.Draw(img)
 
-    f_title = _load_font(34, bold=True)
-    f_sub = _load_font(21)
-    f_small = _load_font(17)
-    f_th = _load_font(20, bold=True)
-    f_th_date = _load_font(17)
-    f_shop = _load_font(22, bold=True)
-    f_name = _load_font(23)
-    f_tag = _load_font(14)
-    f_cell = _load_font(20)
-    f_cell_bold = _load_font(20, bold=True)
-    f_cell_sub = _load_font(14)
+    cell_sz = 20 if row_h >= 70 else (18 if row_h >= 62 else 17)
+    sub_sz = 14 if row_h >= 70 else 13
+    name_sz = 22 if row_h >= 70 else (20 if row_h >= 62 else 18)
 
-    # 1. Header Banner
+    f_title = _load_font(30, bold=True)
+    f_sub = _load_font(20)
+    f_small = _load_font(16)
+    f_th = _load_font(19, bold=True)
+    f_th_date = _load_font(16)
+    f_shop = _load_font(20, bold=True)
+    f_tag = _load_font(13)
+    f_cell = _load_font(cell_sz)
+    f_cell_bold = _load_font(cell_sz, bold=True)
+    f_cell_sub = _load_font(sub_sz)
+
+    # 1. Compact Header Banner
     hx0, hy0, hx1, hy1 = pad, pad, width - pad, pad + header_h
-    draw.rounded_rectangle([hx0, hy0, hx1, hy1], radius=18, fill=_HEADER_BG, outline=_BORDER_STRONG, width=2)
-    draw.text((hx0 + 26, hy0 + 18), title, font=f_title, fill=_INK)
-    draw.text((hx0 + 26, hy0 + 70), date_span, font=f_sub, fill="#554B40")
-    sw, _sh = _text_size(draw, stamp, f_small)
-    draw.text((hx1 - sw - 26, hy0 + 74), stamp, font=f_small, fill=_MUTED)
+    draw.rounded_rectangle([hx0, hy0, hx1, hy1], radius=12, fill=_HEADER_BG, outline=_BORDER_STRONG, width=2)
+    draw.text((hx0 + 18, hy0 + 12), title, font=f_title, fill=_INK)
+    sw_d, _ = _text_size(draw, date_span, f_sub)
+    sw_s, _ = _text_size(draw, stamp, f_small)
+    draw.text((hx1 - sw_d - 18, hy0 + 10), date_span, font=f_sub, fill="#554B40")
+    draw.text((hx1 - sw_s - 18, hy0 + 44), stamp, font=f_small, fill=_MUTED)
 
-    # 2. Color Legend Strip
-    ly = hy1 + 12
-    lx = pad + 4
-    lx = _draw_pill(draw, lx, ly, "正常上班", f_small, *_STYLE_WORK) + 12
-    lx = _draw_pill(draw, lx, ly, "跨店調動", f_small, *_STYLE_LOAN_IN) + 12
-    lx = _draw_pill(draw, lx, ly, "調去他店 / 半日轉店", f_small, *_STYLE_LOAN_OUT) + 12
-    lx = _draw_pill(draw, lx, ly, "休假", f_small, *_STYLE_REST) + 12
-    _draw_pill(draw, lx, ly, "年假 / 勞工假", f_small, *_STYLE_AL)
+    # 2. Slim Color Legend Strip
+    ly = hy1 + 6
+    lx = pad + 2
+    lx = _draw_pill(draw, lx, ly, "正常上班", f_small, *_STYLE_WORK, pad_x=9, pad_y=2) + 8
+    lx = _draw_pill(draw, lx, ly, "跨店調動", f_small, *_STYLE_LOAN_IN, pad_x=9, pad_y=2) + 8
+    lx = _draw_pill(draw, lx, ly, "調去他店 / 半日轉店", f_small, *_STYLE_LOAN_OUT, pad_x=9, pad_y=2) + 8
+    lx = _draw_pill(draw, lx, ly, "休假", f_small, *_STYLE_REST, pad_x=9, pad_y=2) + 8
+    _draw_pill(draw, lx, ly, "年假 / 勞工假", f_small, *_STYLE_AL, pad_x=9, pad_y=2)
 
-    # 3. Shared Weekday Header Bar
+    # 3. Shared Weekday + 3 Summary Columns Header Bar
     tx0 = pad
     ty = hy1 + legend_h
     tx1 = tx0 + table_w
-    draw.rounded_rectangle([tx0, ty, tx1, ty + th_h], radius=12, fill=_TH_BG, outline=_BORDER_STRONG, width=2)
+    hrs_x0 = tx0 + name_col_w + 7 * day_col_w
+    ot_x0 = hrs_x0 + hrs_col_w
+    rest_x0 = ot_x0 + ot_col_w
+
+    draw.rounded_rectangle([tx0, ty, tx1, ty + th_h], radius=10, fill=_TH_BG, outline=_BORDER_STRONG, width=2)
     _draw_centered(draw, (tx0, ty, tx0 + name_col_w, ty + th_h), "分店 / 同事", f_th, _INK)
     for i, d in enumerate(valid_dates[:7]):
         cx0 = tx0 + name_col_w + i * day_col_w
@@ -671,26 +704,29 @@ def _render_all_shops_overview_image(
         wd_fg = _HOLIDAY_RED if is_red_day else ("#8A460B" if d.weekday() == 5 else _INK)
         date_fg = _HOLIDAY_RED if is_red_day else _MUTED
         date_txt = f"{d.month}/{d.day} {ph_lbl}" if ph_lbl else f"{d.month}/{d.day}"
-        draw.rectangle([cx0 + 1, ty + 2, cx1 - 2, ty + th_h - 2], fill=bg)
+        draw.rectangle([cx0 + 1, ty + 2, cx1 - 1, ty + th_h - 2], fill=bg)
         draw.line([cx0, ty, cx0, ty + th_h], fill=_BORDER, width=1)
-        _draw_centered(draw, (cx0, ty + 6, cx1, ty + 38), _WEEKDAYS_ZH[d.weekday()], f_th, wd_fg)
-        _draw_centered(draw, (cx0, ty + 38, cx1, ty + th_h - 4), date_txt, f_th_date, date_fg)
-    hx_ov0 = tx0 + name_col_w + 7 * day_col_w
-    draw.rectangle([hx_ov0 + 1, ty + 2, tx1 - 2, ty + th_h - 2], fill="#EFE6D7")
-    draw.line([hx_ov0, ty, hx_ov0, ty + th_h], fill=_BORDER_STRONG, width=2)
-    _draw_centered(draw, (hx_ov0, ty + 6, tx1, ty + 38), "總時數", f_th, "#5A3812")
-    _draw_centered(draw, (hx_ov0, ty + 38, tx1, ty + th_h - 4), "累計補鐘" if balances else "週計", f_th_date, _MUTED)
-    draw.rounded_rectangle([tx0, ty, tx1, ty + th_h], radius=12, outline=_BORDER_STRONG, width=2)
-    ty += th_h + 10
+        _draw_centered(draw, (cx0, ty + 4, cx1, ty + 32), _WEEKDAYS_ZH[d.weekday()], f_th, wd_fg)
+        _draw_centered(draw, (cx0, ty + 32, cx1, ty + th_h - 4), date_txt, f_th_date, date_fg)
+
+    # 3 Separate Right Columns: 1. 本週時數 | 2. 累計補鐘 | 3. 剩餘休假
+    draw.rectangle([hrs_x0 + 1, ty + 2, tx1 - 2, ty + th_h - 2], fill="#EFE6D7")
+    draw.line([hrs_x0, ty, hrs_x0, ty + th_h], fill=_BORDER_STRONG, width=2)
+    draw.line([ot_x0, ty, ot_x0, ty + th_h], fill=_BORDER, width=1)
+    draw.line([rest_x0, ty, rest_x0, ty + th_h], fill=_BORDER, width=1)
+    _draw_centered(draw, (hrs_x0, ty, ot_x0, ty + th_h), "本週時數", f_th, "#5A3812")
+    _draw_centered(draw, (ot_x0, ty, rest_x0, ty + th_h), "累計補鐘", f_th, "#5A3812")
+    _draw_centered(draw, (rest_x0, ty, tx1, ty + th_h), "剩餘休假", f_th, "#5A3812")
+    draw.rounded_rectangle([tx0, ty, tx1, ty + th_h], radius=10, outline=_BORDER_STRONG, width=2)
+    ty += th_h + 8
 
     # 4. Per-shop stacked cards
     for sc, sp in sections:
         rows_cnt = max(1, len(sp))
         sec_h = shop_hdr_h + rows_cnt * row_h
         sy0, sy1 = ty, ty + sec_h
-        draw.rounded_rectangle([tx0, sy0, tx1, sy1], radius=12, fill=_WHITE, outline=_BORDER_STRONG, width=2)
+        draw.rounded_rectangle([tx0, sy0, tx1, sy1], radius=10, fill=_WHITE, outline=_BORDER_STRONG, width=2)
 
-        # Compute daily headcount & total shop hours for this shop first so we display them on the shop header bar!
         shop_counts = [0] * 7
         shop_row_hours = {}
         shop_total_hours = 0.0
@@ -707,8 +743,7 @@ def _render_all_shops_overview_image(
 
         # Shop Header Bar
         draw.rectangle([tx0 + 2, sy0 + 2, tx1 - 2, sy0 + shop_hdr_h], fill="#EFE4D2")
-        s_title = f"{shop_label(sc) or sc}"
-        draw.text((tx0 + 18, sy0 + 12), s_title, font=f_shop, fill=_INK)
+        draw.text((tx0 + 14, sy0 + max(6, (shop_hdr_h - 24) // 2)), f"{shop_label(sc) or sc}", font=f_shop, fill=_INK)
         for i in range(7):
             cx0 = tx0 + name_col_w + i * day_col_w
             cx1 = cx0 + day_col_w
@@ -716,8 +751,12 @@ def _render_all_shops_overview_image(
             cnt = shop_counts[i]
             col = "#18593B" if cnt >= 2 else ("#9A5610" if cnt == 1 else "#A82C2C")
             _draw_centered(draw, (cx0, sy0, cx1, sy0 + shop_hdr_h), f"{cnt} 人", f_th, col)
-        draw.line([hx_ov0, sy0, hx_ov0, sy1], fill=_BORDER_STRONG, width=2)
-        _draw_centered(draw, (hx_ov0, sy0, tx1, sy0 + shop_hdr_h), _fmt_hours(shop_total_hours), f_th, "#5A3812")
+        draw.line([hrs_x0, sy0, hrs_x0, sy1], fill=_BORDER_STRONG, width=2)
+        draw.line([ot_x0, sy0, ot_x0, sy1], fill=_BORDER, width=1)
+        draw.line([rest_x0, sy0, rest_x0, sy1], fill=_BORDER, width=1)
+        _draw_centered(draw, (hrs_x0, sy0, ot_x0, sy0 + shop_hdr_h), _fmt_hours(shop_total_hours), f_th, "#5A3812")
+        _draw_centered(draw, (ot_x0, sy0, rest_x0, sy0 + shop_hdr_h), "—", f_small, _MUTED)
+        _draw_centered(draw, (rest_x0, sy0, tx1, sy0 + shop_hdr_h), "—", f_small, _MUTED)
         draw.line([tx0, sy0 + shop_hdr_h, tx1, sy0 + shop_hdr_h], fill=_BORDER_STRONG, width=2)
 
         # Staff Rows
@@ -738,12 +777,13 @@ def _render_all_shops_overview_image(
                 if home and home != sc:
                     tags.append(f"原{_short_shop(home)}")
                 name_text = _full_display_name(person)
-                name_font = _fit_font(draw, name_text, name_col_w - 28, 22)
+                name_font = _fit_font(draw, name_text, name_col_w - 20, name_sz, min_size=14)
                 if tags:
-                    draw.text((tx0 + 16, ry0 + 12), name_text, font=name_font, fill=_INK)
-                    _draw_pill(draw, tx0 + 16, ry0 + 44, " · ".join(tags), f_tag, "#EFEAE1", "#DCD4C7", "#5B5248", pad_x=7, pad_y=2)
+                    draw.text((tx0 + 12, ry0 + max(6, row_h // 7)), name_text, font=name_font, fill=_INK)
+                    _draw_pill(draw, tx0 + 12, ry0 + max(30, int(row_h * 0.54)), " · ".join(tags), f_tag, "#EFEAE1", "#DCD4C7", "#5B5248", pad_x=6, pad_y=1)
                 else:
-                    draw.text((tx0 + 16, ry0 + 24), name_text, font=name_font, fill=_INK)
+                    _nh = _text_size(draw, name_text, name_font)[1]
+                    draw.text((tx0 + 12, ry0 + max(6, (row_h - _nh) // 2 - 2)), name_text, font=name_font, fill=_INK)
 
                 for i, d in enumerate(valid_dates[:7]):
                     cx0 = tx0 + name_col_w + i * day_col_w
@@ -751,55 +791,66 @@ def _render_all_shops_overview_image(
                     srow = by_key.get((emp, d.isoformat()))
                     style, main_line, sub_line, _is_w = _classify_cell(srow, sc, home)
                     c_bg, c_bd, c_fg = style
-                    m = 5
-                    draw.rounded_rectangle([cx0 + m, ry0 + m, cx1 - m, ry1 - m], radius=9, fill=c_bg, outline=c_bd, width=2)
-                    main_font = f_cell_bold if is_leave_text(main_line) else f_cell
+                    m = 4
+                    draw.rounded_rectangle([cx0 + m, ry0 + m, cx1 - m, ry1 - m], radius=8, fill=c_bg, outline=c_bd, width=2)
+                    main_font = _fit_font(draw, main_line, day_col_w - 14, cell_sz, min_size=14, bold=is_leave_text(main_line))
                     if sub_line:
-                        if len(sub_line) > 13:
-                            sub_line = sub_line[:12] + "…"
-                        _draw_centered(draw, (cx0 + m, ry0 + 9, cx1 - m, ry0 + 42), main_line, main_font, c_fg)
-                        _draw_centered(draw, (cx0 + m, ry0 + 42, cx1 - m, ry1 - 8), sub_line, f_cell_sub, c_fg)
+                        if len(sub_line) > 12:
+                            sub_line = sub_line[:11] + "…"
+                        mid_y = ry0 + int(row_h * 0.54)
+                        _draw_centered(draw, (cx0 + m, ry0 + 4, cx1 - m, mid_y), main_line, main_font, c_fg)
+                        _draw_centered(draw, (cx0 + m, mid_y - 2, cx1 - m, ry1 - 4), sub_line, f_cell_sub, c_fg)
                     else:
                         _draw_centered(draw, (cx0 + m, ry0 + m, cx1 - m, ry1 - m), main_line, main_font, c_fg)
 
+                # Right 3 Separate Columns: 1. 本週時數 | 2. 累計補鐘 | 3. 剩餘休假
                 r_hrs = shop_row_hours.get(emp, 0.0)
-                hrs_bg = "#FAF5EC" if r_idx % 2 == 0 else "#F4EDE0"
-                draw.rectangle([hx_ov0 + 1, ry0, tx1 - 2, ry1 - 1], fill=hrs_bg)
                 is_vis = bool(home and home != sc)
-                ot_sub, ot_col = ("", _MUTED)
-                if not is_vis and not person.get("is_pt") and balances:
-                    ot_sub, ot_col = _format_ot_subline(
-                        _compute_ot_before_after(emp, shifts, valid_iso_set, balances, rules_by_shop)
-                    )
+                is_pt = bool(person.get("is_pt"))
+                hrs_bg = "#FAF5EC" if r_idx % 2 == 0 else "#F4EDE0"
+                draw.rectangle([hrs_x0 + 1, ry0, tx1 - 2, ry1 - 1], fill=hrs_bg)
+                draw.line([ot_x0, ry0, ot_x0, ry1], fill=_BORDER, width=1)
+                draw.line([rest_x0, ry0, rest_x0, ry1], fill=_BORDER, width=1)
+
+                # Col 1: 本週時數
                 if is_vis:
-                    _draw_centered(draw, (hx_ov0, ry0 + 11, tx1, ry0 + 44), _fmt_hours(r_hrs), f_cell_bold, "#1A4A8A")
-                    _draw_centered(draw, (hx_ov0, ry0 + 42, tx1, ry1 - 8), "本店", f_cell_sub, _MUTED)
-                elif ot_sub:
-                    sub_f = _fit_font(draw, ot_sub, hrs_col_w - 10, 14, min_size=11)
-                    _draw_centered(draw, (hx_ov0, ry0 + 10, tx1, ry0 + 43), _fmt_hours(r_hrs), f_cell_bold, "#5A3812" if r_hrs > 0 else _MUTED)
-                    _draw_centered(draw, (hx_ov0, ry0 + 41, tx1, ry1 - 7), ot_sub, sub_f, ot_col)
+                    mid_y = ry0 + int(row_h * 0.54)
+                    _draw_centered(draw, (hrs_x0, ry0 + 4, ot_x0, mid_y), _fmt_hours(r_hrs), f_cell_bold, "#1A4A8A")
+                    _draw_centered(draw, (hrs_x0, mid_y - 2, ot_x0, ry1 - 4), "本店", f_cell_sub, _MUTED)
                 else:
-                    _draw_centered(draw, (hx_ov0, ry0, tx1, ry1), _fmt_hours(r_hrs), f_cell_bold, "#5A3812" if r_hrs > 0 else _MUTED)
+                    _draw_centered(draw, (hrs_x0, ry0, ot_x0, ry1), _fmt_hours(r_hrs), f_cell_bold, "#5A3812" if r_hrs > 0 else _MUTED)
+
+                # Col 2: 累計補鐘 (FT home staff only)
+                if not is_vis and not is_pt and balances:
+                    ot_txt, ot_col = _format_ot_cell(_compute_ot_before_after(emp, shifts, valid_iso_set, balances, rules_by_shop))
+                    ot_f = _fit_font(draw, ot_txt, ot_col_w - 10, cell_sz - 1, min_size=13, bold=True)
+                    _draw_centered(draw, (ot_x0, ry0, rest_x0, ry1), ot_txt, ot_f, ot_col)
+                else:
+                    _draw_centered(draw, (ot_x0, ry0, rest_x0, ry1), "—", f_small, _MUTED)
+
+                # Col 3: 剩餘休假 (FT home staff only)
+                if not is_vis and not is_pt and balances:
+                    rest_txt, rest_col = _format_rest_cell(_compute_rest_after(emp, shifts, valid_iso_set, balances))
+                    _draw_centered(draw, (rest_x0, ry0, tx1, ry1), rest_txt, f_cell_bold, rest_col)
+                else:
+                    _draw_centered(draw, (rest_x0, ry0, tx1, ry1), "—", f_small, _MUTED)
+
                 draw.line([tx0, ry1, tx1, ry1], fill=_BORDER, width=1)
 
-        draw.rounded_rectangle([tx0, sy0, tx1, sy1], radius=12, outline=_BORDER_STRONG, width=2)
+        draw.rounded_rectangle([tx0, sy0, tx1, sy1], radius=10, outline=_BORDER_STRONG, width=2)
         ty = sy1 + section_gap
 
     # 5. Optional Cross-Shop / Manager Summary Box
     if notes_clean:
-        ny0, ny1 = ty, ty + notes_h - 10
-        draw.rounded_rectangle([tx0, ny0, tx1, ny1], radius=12, fill="#FBF5EA", outline=_BORDER_STRONG, width=2)
-        draw.text((tx0 + 20, ny0 + 14), "本週跨店調動及重點備註（管理層審閱）", font=f_th, fill="#6A3E10")
+        ny0, ny1 = ty, ty + notes_h - 8
+        draw.rounded_rectangle([tx0, ny0, tx1, ny1], radius=10, fill="#FBF5EA", outline=_BORDER_STRONG, width=2)
+        draw.text((tx0 + 16, ny0 + 10), "本週跨店調動及重點備註（管理層審閱）", font=f_th, fill="#6A3E10")
         for idx_n, line in enumerate(notes_clean):
-            draw.text((tx0 + 24, ny0 + 48 + idx_n * 28), f"• {line}", font=f_small, fill=_INK)
-        ty = ny1 + 14
+            draw.text((tx0 + 20, ny0 + 38 + idx_n * notes_line_h), f"• {line}", font=f_small, fill=_INK)
+        ty = ny1 + 8
 
-    foot_ov = (
-        "※ 管理層總覽版：右欄顯示每位同事本週總時數及「累計補鐘」（上月／上週結轉 → 本週後預計結餘，正數待補、負數欠鐘）。"
-        if balances
-        else "※ 管理層總覽版：此表包含全部所選分店及跨店調動，方便主管一頁核對；發給員工時建議按各分店獨立圖片發送。"
-    )
-    draw.text((pad + 4, ty + 4), foot_ov, font=f_small, fill=_MUTED)
+    foot_ov = "※ 管理層審閱版：右方依序為「本週時數」「累計補鐘（結轉→本週後）」「剩餘休假（本週後預計）」；發給各分店之獨立圖片不含個人補鐘及餘假。"
+    draw.text((pad + 2, min(ty + 2, height - pad - 20)), foot_ov, font=f_small, fill=_MUTED)
     return img
 
 
@@ -826,6 +877,7 @@ def render_all_shops_overview_jpeg(
         updated_text=updated_text,
         balances=balances,
         rules_by_shop=rules_by_shop,
+        fit_a4=True,
     )
     buf = BytesIO()
     img.save(buf, format="JPEG", quality=92, optimize=True)
@@ -844,7 +896,7 @@ def render_all_shops_overview_pdf(
     balances=None,
     rules_by_shop=None,
 ):
-    """Render ONE single crisp A4-proportioned PDF page containing ALL selected stores for instant review & printing."""
+    """Render ONE crisp edge-to-edge A4 PDF page (210mm x 297mm) containing ALL selected stores."""
     overview = _render_all_shops_overview_image(
         people,
         week_dates,
@@ -855,7 +907,10 @@ def render_all_shops_overview_pdf(
         updated_text=updated_text,
         balances=balances,
         rules_by_shop=rules_by_shop,
+        fit_a4=True,
     ).convert("RGB")
+    # Compute exact DPI so PDF page width is literally 210mm (A4) with zero wasted print margin
+    a4_dpi = round(overview.size[0] / (210.0 / 25.4), 2)
     buf = BytesIO()
-    overview.save(buf, format="PDF", resolution=150.0)
+    overview.save(buf, format="PDF", resolution=a4_dpi)
     return buf.getvalue()
