@@ -120,6 +120,15 @@ CREATE TABLE IF NOT EXISTS roster_week_notes (
     updated_at TEXT NOT NULL DEFAULT '',
     updated_by TEXT NOT NULL DEFAULT ''
 );
+
+CREATE TABLE IF NOT EXISTS staff_default_shifts (
+    shop_code TEXT NOT NULL,
+    employee_no TEXT NOT NULL,
+    default_shift TEXT NOT NULL DEFAULT '',
+    updated_at TEXT NOT NULL DEFAULT '',
+    updated_by TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (shop_code, employee_no)
+);
 """
 
 
@@ -146,7 +155,7 @@ def _roster_watermark(path):
             return ("", 0, 0)
         max_ts = ""
         cnt = int(conn.execute("SELECT COUNT(*) FROM shifts").fetchone()[0] or 0)
-        for tbl in ("shifts", "roster_rules", "ot_bank_adjustments", "ot_baselines", "ot_day_overrides", "roster_week_notes"):
+        for tbl in ("shifts", "roster_rules", "ot_bank_adjustments", "ot_baselines", "ot_day_overrides", "roster_week_notes", "staff_default_shifts"):
             if tbl in tables:
                 ts = conn.execute(f"SELECT COALESCE(MAX(updated_at), '') FROM {tbl}").fetchone()[0]
                 if str(ts or "") > max_ts:
@@ -596,6 +605,72 @@ def delete_shift(employee_no, work_date):
         db.commit()
     finally:
         db.close()
+
+
+def load_staff_default_shifts(shop_code):
+    """Return saved `{employee_no: 'HH:MM-HH:MM'}` fixed default shifts for `shop_code`."""
+    sc = str(shop_code or "").strip()
+    if not sc:
+        return {}
+    db = _connect()
+    try:
+        rows = db.execute(
+            "SELECT employee_no, default_shift FROM staff_default_shifts WHERE shop_code = ?",
+            (sc,),
+        ).fetchall()
+        out = {}
+        for r in rows:
+            emp = str(r["employee_no"] or "").strip()
+            val = normalize_shift_text(r["default_shift"] or "")
+            if emp and val and not is_leave_text(val):
+                out[emp] = val
+        return out
+    finally:
+        db.close()
+
+
+def save_staff_default_shifts(shop_code, mapping, *, who=""):
+    """Persist `{employee_no: 'HH:MM-HH:MM'}` fixed default shifts for `shop_code` (blank deletes)."""
+    sc = str(shop_code or "").strip()
+    if not sc or not isinstance(mapping, dict):
+        return 0
+    now = _now()
+    user = who or actor() or "user"
+    upserts = []
+    deletes = []
+    for emp_raw, shift_raw in mapping.items():
+        emp = str(emp_raw or "").strip()
+        if not emp:
+            continue
+        val = normalize_shift_text(shift_raw or "")
+        if not val or is_leave_text(val):
+            deletes.append((sc, emp))
+        else:
+            upserts.append((sc, emp, val, now, user))
+    db = _connect()
+    try:
+        if deletes:
+            db.executemany(
+                "DELETE FROM staff_default_shifts WHERE shop_code = ? AND employee_no = ?",
+                deletes,
+            )
+        if upserts:
+            db.executemany(
+                """
+                INSERT INTO staff_default_shifts(shop_code, employee_no, default_shift, updated_at, updated_by)
+                VALUES(?, ?, ?, ?, ?)
+                ON CONFLICT(shop_code, employee_no) DO UPDATE SET
+                    default_shift = excluded.default_shift,
+                    updated_at = excluded.updated_at,
+                    updated_by = excluded.updated_by
+                """,
+                upserts,
+            )
+        db.commit()
+    finally:
+        db.close()
+    snapshot_if_due()
+    return len(upserts) + len(deletes)
 
 
 def clear_week_shifts(start_iso, end_iso, *, employee_nos):

@@ -787,7 +787,18 @@ class TestRosterUIAndRBAC(unittest.TestCase):
             self.assertTrue(c_jpg.startswith(b"\xff\xd8\xff") and len(c_jpg) > 20_000)
             self.assertTrue(c_pdf.startswith(b"%PDF-") and len(c_pdf) > 20_000)
 
-        # 4. Phone-first `roster_manager` 3-tab UI smoke + action tests
+        # 4. Whole-month phone-first `roster_manager` UI (v1.18.0):
+        #    - Persistent staff_default_shifts override
+        #    - FT default-working 1-tap full-month init + tap-to-toggle holiday
+        #    - PT Option A (starts blank -> tap dates to toggle working)
+        #    - Classic Google-Sheet whole-month table ('sheet'), daily check ('day'), HR calendar, JPEG-only exports
+        from payroll.roster.store import load_staff_default_shifts, save_staff_default_shifts
+
+        save_staff_default_shifts(shop_use, {"PT01": "08:30-17:00"})
+        self.assertEqual(load_staff_default_shifts(shop_use).get("PT01"), "08:30-17:00")
+        usual_ov = infer_usual_shifts_for_shop(shop_use, ppl_jan04, ref_year=2027, ref_month=1)
+        self.assertEqual(usual_ov.get("PT01"), "08:30-17:00")
+
         info_jan = parse_month("2027-01")
 
         def run_mobile_mgr():
@@ -800,37 +811,65 @@ class TestRosterUIAndRBAC(unittest.TestCase):
              patch("payroll.roster.io.frozen_status", return_value={"P003": "工傷，狀況凍結"}), \
              patch("payroll.roster.io._facts_shop_counts", return_value={}):
             at = AppTest.from_function(run_mobile_mgr)
-            at.session_state["roster-monday"] = "2027-01-04"
+            at.session_state["mob-cal-ym"] = (2027, 1)
             at.run()
             self.assertFalse(at.exception)
-            # Strict RBAC: no department switcher, no AI button, no sidebar leakage
+            # Strict RBAC: no department switcher, no AI button
             self.assertFalse(any(getattr(w, "key", "") == "roster-pool" for w in at.segmented_control))
             self.assertFalse(any("AI 智能" in str(b.label) for b in at.button))
 
-            # Click '✨ 預填全職常用更' -> fills remaining blank FT days for P001 & P002 (NOT P003 or PT01)
-            prefill_btn = next(b for b in at.button if b.key == f"mob-prefill-ft-{shop_use}-2027-01-04")
-            prefill_btn.click().run()
+            # Click 1-tap full-month FT default working button -> fills all employed FT days (NOT PT01, NOT frozen P003, NOT past P002 leave_date 1/10)
+            init_btn = next(b for b in at.button if b.key == f"mob-init-ft-{shop_use}-2027-1")
+            init_btn.click().run()
             self.assertFalse(at.exception)
-            after_prefill = load_month_shifts(2027, 1, pool="production")
-            p001_dates = {r["work_date"] for r in after_prefill if r["employee_no"] == "P001"}
-            self.assertIn("2027-01-08", p001_dates)
-            self.assertFalse(any(r["employee_no"] == "P003" for r in after_prefill))
+            after_init = load_month_shifts(2027, 1, pool="production")
+            p001_dates = {r["work_date"]: r["shift_text"] for r in after_init if r["employee_no"] == "P001"}
+            p002_dates = {r["work_date"]: r["shift_text"] for r in after_init if r["employee_no"] == "P002"}
+            pt01_dates = {r["work_date"]: r["shift_text"] for r in after_init if r["employee_no"] == "PT01"}
+            self.assertEqual(len(p001_dates), 31)
+            self.assertEqual(p001_dates["2027-01-20"], "05:30-15:00")
+            self.assertNotIn("2027-01-11", p002_dates)  # past P002 leave_date (2027-01-10)
+            self.assertNotIn("2027-01-20", pt01_dates)  # Option A: PT stays blank unless tapped!
+            self.assertFalse(any(r["employee_no"] == "P003" for r in after_init))
 
-            # Switch to Day mode ('📅 逐日睇人手') & Grid mode ('📊 電腦總表')
+            # FT tap 2027-01-20 -> toggles from working ('05:30-15:00') to '休假'!
+            day_btn = next(b for b in at.button if b.key == "mob-calbtn-P001-2027-01-20")
+            day_btn.click().run()
+            self.assertFalse(at.exception)
+            after_tap = {r["work_date"]: r["shift_text"] for r in load_month_shifts(2027, 1, pool="production") if r["employee_no"] == "P001"}
+            self.assertEqual(after_tap["2027-01-20"], "休假")
+
+            # PT Option A: select PT01, tap 2027-01-20 -> sets fixed PT shift ('08:30-17:00')!
+            at.session_state[f"mob-cal-emp-{shop_use}"] = "PT01"
+            at.run()
+            self.assertFalse(at.exception)
+            pt_btn = next(b for b in at.button if b.key == "mob-calbtn-PT01-2027-01-20")
+            pt_btn.click().run()
+            self.assertFalse(at.exception)
+            pt_after = {r["work_date"]: r["shift_text"] for r in load_month_shifts(2027, 1, pool="production") if r["employee_no"] == "PT01"}
+            self.assertEqual(pt_after["2027-01-20"], "08:30-17:00")
+
+            # Switch to Classic Google-Sheet Whole-Month Table ('sheet') & Daily Coverage ('day')
+            at.session_state["mob-sched-mode"] = "sheet"
+            at.run()
+            self.assertFalse(at.exception)
             at.session_state["mob-sched-mode"] = "day"
             at.run()
             self.assertFalse(at.exception)
-            at.session_state["mob-sched-mode"] = "grid"
-            at.run()
-            self.assertFalse(at.exception)
 
-            # Switch to Tab 2 ('🗓️ 休假月曆') -> live HR calendar + quick leave form
+            # Switch to Tab 2 ('🗓️ 休假月曆') -> live HR calendar JPEG only (no PDF!)
             at.session_state["mob-main-tab"] = "calendar"
             at.run()
             self.assertFalse(at.exception)
 
-            # Switch to Tab 3 ('📤 匯出／分享') -> all 3 export sections
+            # Switch to Tab 3 ('🖼️ 匯出圖片') -> all 3 JPEG-only export modes (monthly, weekly, calendar)
             at.session_state["mob-main-tab"] = "export"
+            at.run()
+            self.assertFalse(at.exception)
+            at.session_state[f"mob-exp-kind-{shop_use}"] = "weekly"
+            at.run()
+            self.assertFalse(at.exception)
+            at.session_state[f"mob-exp-kind-{shop_use}"] = "calendar"
             at.run()
             self.assertFalse(at.exception)
 
@@ -841,7 +880,7 @@ class TestRosterUIAndRBAC(unittest.TestCase):
              patch("payroll.roster.io._facts_shop_counts", return_value={}):
             at_adm = AppTest.from_function(run_mobile_mgr)
             at_adm.session_state["roster-mgr-preview-shop"] = shop_use
-            at_adm.session_state["roster-monday"] = "2027-01-04"
+            at_adm.session_state["mob-cal-ym"] = (2027, 1)
             at_adm.run()
             self.assertFalse(at_adm.exception)
             exit_btn = next(b for b in at_adm.button if b.key == "roster-mgr-preview-exit")

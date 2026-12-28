@@ -30,6 +30,7 @@ from payroll.roster.store import (
     load_month_shifts,
     load_office_schedule_config,
     load_shifts,
+    load_staff_default_shifts,
     month_weeks,
     normalize_shift_text,
     parse_shift_legs,
@@ -430,6 +431,17 @@ def infer_usual_shifts_for_shop(shop_code, people, *, ref_year=None, ref_month=N
     emp_set = {p["employee_no"] for p in people if p.get("employee_no")}
     usual = {}
 
+    # 0. Explicitly saved per-staff fixed default shifts always take top priority
+    try:
+        for emp, saved_shift in load_staff_default_shifts(shop_code).items():
+            if emp in emp_set and saved_shift:
+                usual[emp] = saved_shift
+    except Exception:
+        pass
+
+    if all(e in usual for e in emp_set):
+        return usual
+
     # 1. Recent roster.db shifts (last ~90 days + current month)
     try:
         db_rows = load_shifts(
@@ -443,13 +455,13 @@ def infer_usual_shifts_for_shop(shop_code, people, *, ref_year=None, ref_month=N
     for r in db_rows:
         emp = str(r.get("employee_no") or "").strip()
         txt = str(r.get("shift_text") or "").strip()
-        if emp not in emp_set or not txt or is_leave_text(txt) or r.get("split_shop"):
+        if emp not in emp_set or emp in usual or not txt or is_leave_text(txt) or r.get("split_shop"):
             continue
         sm = _SHIFT_RE.search(txt)
         if sm:
             db_counts.setdefault(emp, Counter())[normalize_shift_text(sm.group(1))] += 1
     for emp, cnt in db_counts.items():
-        if cnt:
+        if cnt and emp not in usual:
             usual[emp] = cnt.most_common(1)[0][0]
 
     missing = [p for p in people if p.get("employee_no") and p["employee_no"] not in usual]
