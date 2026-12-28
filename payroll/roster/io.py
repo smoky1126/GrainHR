@@ -1259,21 +1259,23 @@ def format_whatsapp_shop_week(shop_code, week_dates, shifts, *, balances=None, r
         name = row.get("roster_name") or emp
         name_by_emp[emp] = name
         legs = parse_shift_legs(row)
+        day_h_tot = round(shift_hours(txt, row.get("split_end") or ""), 2)
+        day_h_str = f" ({int(day_h_tot)}h)" if day_h_tot == int(day_h_tot) else f" ({day_h_tot:g}h)"
         if len(legs) >= 2:
             if any(ls == shop_code for ls, _, _ in legs):
                 chain = " → ".join(
                     f"{(shop_label(ls) or short_shop_token(ls)).replace('零售', '').replace('生產', '')} {la}-{lb}"
                     for ls, la, lb in legs
                 )
-                by_date.setdefault(wd, []).append(f"  • {name}：{chain}")
+                by_date.setdefault(wd, []).append(f"  • {name}：{chain}{day_h_str if day_h_tot > 0 else ''}")
                 if shop == shop_code:
-                    hrs_by_emp[emp] = round(hrs_by_emp.get(emp, 0.0) + shift_hours(txt, row.get("split_end") or ""), 2)
+                    hrs_by_emp[emp] = round(hrs_by_emp.get(emp, 0.0) + day_h_tot, 2)
                 else:
                     hrs_here = sum(shift_hours(f"{la}-{lb}") for ls, la, lb in legs if ls == shop_code and la and lb)
                     hrs_by_emp[emp] = round(hrs_by_emp.get(emp, 0.0) + hrs_here, 2)
         elif shop == shop_code:
-            by_date.setdefault(wd, []).append(f"  • {name}：{txt}")
-            hrs_by_emp[emp] = round(hrs_by_emp.get(emp, 0.0) + shift_hours(txt), 2)
+            by_date.setdefault(wd, []).append(f"  • {name}：{txt}{day_h_str if day_h_tot > 0 else ''}")
+            hrs_by_emp[emp] = round(hrs_by_emp.get(emp, 0.0) + day_h_tot, 2)
 
     for d in valid_dates:
         wd_zh = _WEEKDAYS_ZH[d.weekday()]

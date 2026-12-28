@@ -187,10 +187,88 @@ def _cell_hours_for_row(row, focus_shop, home_shop):
 
 
 def _fmt_hours(hours):
-    h = round(float(hours or 0.0), 1)
+    h = round(float(hours or 0.0), 2)
     if h <= 0:
         return "0h"
     return f"{int(h)}h" if h == int(h) else f"{h:g}h"
+
+
+def _daily_hours_tag(row, focus_shop, home_shop):
+    """Crisp daily total-hours tag for a working cell (e.g. '9.5h', '12.75h', or '本店 3h / 共 9.5h')."""
+    if not row or not str(row.get("shift_text") or "").strip():
+        return ""
+    txt = str(row["shift_text"]).strip()
+    if is_leave_text(txt):
+        return ""
+    total_day_h = shift_hours(txt, row.get("split_end") or "")
+    if total_day_h <= 0:
+        return ""
+    shop_h = _cell_hours_for_row(row, focus_shop, home_shop)
+    if focus_shop and home_shop and home_shop != focus_shop and shop_h > 0 and abs(shop_h - total_day_h) >= 0.05:
+        return f"本店 {_fmt_hours(shop_h)} / 共 {_fmt_hours(total_day_h)}"
+    return _fmt_hours(total_day_h)
+
+
+def _draw_shift_cell_content(draw, box, style, main_line, sub_line, day_h_tag, *, main_sz, sub_sz, multi_sz, min_sz=11):
+    """Draw one day cell's shift text + crisp daily total working hours without clipping."""
+    x0, y0, x1, y1 = box
+    max_w = max(40, (x1 - x0) - 10)
+    _c_bg, _c_bd, c_fg = style
+    sub_lines = [ln for ln in str(sub_line or "").split("\n") if ln]
+    all_lines = [main_line] + sub_lines
+    is_multi_leg = (
+        len(all_lines) >= 3
+        or style == _STYLE_SPLIT
+        or (style == _STYLE_LOAN_OUT and len(all_lines) == 2 and "-" in all_lines[0] and "-" in all_lines[1])
+    )
+
+    if not day_h_tag:
+        if len(all_lines) >= 2:
+            mid_y = (y0 + y1) / 2
+            f_top = _fit_font(draw, all_lines[0], max_w, main_sz, min_size=min_sz, bold=is_leave_text(all_lines[0]))
+            f_bot = _fit_font(draw, all_lines[1], max_w, sub_sz, min_size=min_sz)
+            _draw_centered(draw, (x0, y0, x1, mid_y + 1), all_lines[0], f_top, c_fg)
+            _draw_centered(draw, (x0, mid_y - 1, x1, y1), all_lines[1], f_bot, c_fg)
+        else:
+            mf = _fit_font(draw, main_line, max_w, main_sz, min_size=min_sz, bold=is_leave_text(main_line))
+            _draw_centered(draw, (x0, y0, x1, y1), main_line, mf, c_fg)
+        return
+
+    # Working shift with daily hours tag
+    if is_multi_leg:
+        total_lbl = day_h_tag if "共 " in day_h_tag else f"共 {day_h_tag}"
+        render_lines = all_lines + [total_lbl]
+        inner_top = y0 + 2
+        inner_h = max(20, (y1 - 2) - inner_top)
+        slot_h = inner_h / len(render_lines)
+        leg_sz = min(multi_sz, max(min_sz, int(slot_h * 0.78)))
+        for li, ltxt in enumerate(render_lines):
+            is_tot = li == len(render_lines) - 1
+            lf = _fit_font(draw, ltxt, max_w, leg_sz, min_size=max(10, min_sz - 1), bold=is_tot)
+            _draw_centered(draw, (x0, inner_top + li * slot_h, x1, inner_top + (li + 1) * slot_h), ltxt, lf, c_fg)
+        return
+
+    if len(all_lines) == 1:
+        # Clean 2-row layout: bold shift time on top, crisp daily hours underneath
+        split_y = y0 + (y1 - y0) * 0.57
+        f_top = _fit_font(draw, main_line, max_w, main_sz, min_size=min_sz)
+        f_hrs = _fit_font(draw, day_h_tag, max_w, sub_sz, min_size=min_sz, bold=True)
+        _draw_centered(draw, (x0, y0 + 2, x1, split_y + 1), main_line, f_top, c_fg)
+        _draw_centered(draw, (x0, split_y - 2, x1, y1 - 2), day_h_tag, f_hrs, c_fg)
+        return
+
+    # 2-line non-split cell (loan-out '去 荃灣' / '08:45 - 18:15', or shift + note/shop)
+    if main_line.startswith(("去 ", "調 ")):
+        top_txt = f"{main_line} ({day_h_tag})"
+        bot_txt = all_lines[1]
+    else:
+        top_txt = main_line
+        bot_txt = f"{all_lines[1]} · {day_h_tag}"
+    mid_y = (y0 + y1) / 2
+    f_top = _fit_font(draw, top_txt, max_w, main_sz - 1, min_size=min_sz, bold=main_line.startswith(("去 ", "調 ")))
+    f_bot = _fit_font(draw, bot_txt, max_w, sub_sz, min_size=min_sz)
+    _draw_centered(draw, (x0, y0 + 2, x1, mid_y + 1), top_txt, f_top, c_fg)
+    _draw_centered(draw, (x0, mid_y - 1, x1, y1 - 2), bot_txt, f_bot, c_fg)
 
 
 def _fmt_signed_h(val):
@@ -491,26 +569,19 @@ def _render_roster_week_image(
 
                 m = 5
                 draw.rounded_rectangle([cx0 + m, ry0 + m, cx1 - m, ry1 - m], radius=9, fill=c_bg, outline=c_bd, width=2)
-                all_lines = [main_line] + [ln for ln in str(sub_line or "").split("\n") if ln]
-                if len(all_lines) >= 3:
-                    inner_top = ry0 + m + 3
-                    inner_h = (ry1 - m - 3) - inner_top
-                    slot_h = inner_h / len(all_lines)
-                    for li, ltxt in enumerate(all_lines):
-                        lf = _fit_font(draw, ltxt, day_col_w - 14, 17, min_size=12)
-                        _draw_centered(draw, (cx0 + m, inner_top + li * slot_h, cx1 - m, inner_top + (li + 1) * slot_h), ltxt, lf, c_fg)
-                elif len(all_lines) == 2:
-                    is_multi_leg = style == _STYLE_SPLIT or (style == _STYLE_LOAN_OUT and "-" in all_lines[0] and "-" in all_lines[1])
-                    top_sz = 19 if is_multi_leg else 22
-                    bot_sz = 19 if is_multi_leg else 17
-                    f_top = _fit_font(draw, all_lines[0], day_col_w - 14, top_sz, min_size=13, bold=is_leave_text(all_lines[0]))
-                    f_bot = _fit_font(draw, all_lines[1], day_col_w - 14, bot_sz, min_size=12)
-                    mid_y = (ry0 + ry1) / 2
-                    _draw_centered(draw, (cx0 + m, ry0 + m + 2, cx1 - m, mid_y + 1), all_lines[0], f_top, c_fg)
-                    _draw_centered(draw, (cx0 + m, mid_y - 1, cx1 - m, ry1 - m - 2), all_lines[1], f_bot, c_fg)
-                else:
-                    main_font = _fit_font(draw, main_line, day_col_w - 16, 22, min_size=14, bold=is_leave_text(main_line))
-                    _draw_centered(draw, (cx0 + m, ry0 + m, cx1 - m, ry1 - m), main_line, main_font, c_fg)
+                day_h_tag = _daily_hours_tag(srow, focus_shop, home) if style != _STYLE_EMPTY else ""
+                _draw_shift_cell_content(
+                    draw,
+                    (cx0 + m, ry0 + m, cx1 - m, ry1 - m),
+                    style,
+                    main_line,
+                    sub_line,
+                    day_h_tag,
+                    main_sz=22,
+                    sub_sz=17,
+                    multi_sz=18,
+                    min_sz=12,
+                )
 
             total_table_hours += row_hours
             hrs_bg = "#FAF5EC" if r_idx % 2 == 0 else "#F4EDE0"
@@ -822,27 +893,19 @@ def _render_all_shops_overview_image(
                     c_bg, c_bd, c_fg = style
                     m = 4
                     draw.rounded_rectangle([cx0 + m, ry0 + m, cx1 - m, ry1 - m], radius=8, fill=c_bg, outline=c_bd, width=2)
-                    all_lines = [main_line] + [ln for ln in str(sub_line or "").split("\n") if ln]
-                    if len(all_lines) >= 3:
-                        inner_top = ry0 + m + 1
-                        inner_h = (ry1 - m - 1) - inner_top
-                        slot_h = inner_h / len(all_lines)
-                        leg_sz = min(sub_sz, max(12, int(slot_h * 0.78)))
-                        for li, ltxt in enumerate(all_lines):
-                            lf = _fit_font(draw, ltxt, day_col_w - 12, leg_sz, min_size=10)
-                            _draw_centered(draw, (cx0 + m, inner_top + li * slot_h, cx1 - m, inner_top + (li + 1) * slot_h), ltxt, lf, c_fg)
-                    elif len(all_lines) == 2:
-                        is_multi_leg = style == _STYLE_SPLIT or (style == _STYLE_LOAN_OUT and "-" in all_lines[0] and "-" in all_lines[1])
-                        top_sz = max(13, cell_sz - 2) if is_multi_leg else cell_sz
-                        bot_sz = max(13, cell_sz - 2) if is_multi_leg else sub_sz
-                        f_top = _fit_font(draw, all_lines[0], day_col_w - 12, top_sz, min_size=11, bold=is_leave_text(all_lines[0]))
-                        f_bot = _fit_font(draw, all_lines[1], day_col_w - 12, bot_sz, min_size=11)
-                        mid_y = (ry0 + ry1) / 2
-                        _draw_centered(draw, (cx0 + m, ry0 + m, cx1 - m, mid_y + 1), all_lines[0], f_top, c_fg)
-                        _draw_centered(draw, (cx0 + m, mid_y - 1, cx1 - m, ry1 - m), all_lines[1], f_bot, c_fg)
-                    else:
-                        main_font = _fit_font(draw, main_line, day_col_w - 14, cell_sz, min_size=13, bold=is_leave_text(main_line))
-                        _draw_centered(draw, (cx0 + m, ry0 + m, cx1 - m, ry1 - m), main_line, main_font, c_fg)
+                    day_h_tag = _daily_hours_tag(srow, sc, home) if style != _STYLE_EMPTY else ""
+                    _draw_shift_cell_content(
+                        draw,
+                        (cx0 + m, ry0 + m, cx1 - m, ry1 - m),
+                        style,
+                        main_line,
+                        sub_line,
+                        day_h_tag,
+                        main_sz=cell_sz,
+                        sub_sz=sub_sz,
+                        multi_sz=max(13, cell_sz - 2),
+                        min_sz=11,
+                    )
 
                 # Right 3 Separate Columns: 1. 本週時數 | 2. 累計補鐘 | 3. 剩餘休假
                 r_hrs = shop_row_hours.get(emp, 0.0)

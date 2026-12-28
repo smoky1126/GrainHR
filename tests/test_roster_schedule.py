@@ -309,6 +309,21 @@ class TestRosterUIAndRBAC(unittest.TestCase):
         # Visiting s1 gets both legs at s1 (3.25 + 3.25 = 6.5h); home s2 gets full 9.5h
         self.assertEqual(_cell_hours_for_row(e4d, s1, s2), 6.5)
         self.assertEqual(_cell_hours_for_row(e4d, s2, s2), 9.5)
+        # Verify daily working hours tag formatting & round-trip parsing (v1.19.0)
+        from payroll.roster.image import _daily_hours_tag, _fmt_hours
+
+        self.assertEqual(_fmt_hours(7.25), "7.25h")
+        self.assertEqual(_fmt_hours(12.75), "12.75h")
+        self.assertEqual(_daily_hours_tag({"shift_text": "09:45-17:00", "shop_code": s1, "split_shop": "", "split_end": ""}, s1, s1), "7.25h")
+        self.assertEqual(_daily_hours_tag(e4d, s1, s2), "本店 6.5h / 共 9.5h")
+        self.assertEqual(_daily_hours_tag(e4d, None, s2), "9.5h")
+        e1_hrs = _parse_cell_edit("08:15-17:45 (9.5h)", person, "retail", s1, shops)
+        self.assertEqual((e1_hrs["shop_code"], e1_hrs["shift_text"]), (s1, "08:15-17:45"))
+        e4d_hrs = _parse_cell_edit(
+            f"{short_shop_name(s1)} 11:15-14:30 → {short_shop_name(s2)} 14:30-17:30 → {short_shop_name(s1)} 17:30-20:45 (9.5h)",
+            person, "retail", None, shops,
+        )
+        self.assertEqual(e4d_hrs["split_end"], f"17:30|{s1}:20:45")
         e5 = _parse_cell_edit("", person, "retail", s1, shops)
         self.assertEqual(e5["shift_text"], "")
 

@@ -73,6 +73,14 @@ _POOLS = (
 _WEEKDAYS_ZH = ("一", "二", "三", "四", "五", "六", "日")
 _SIMPLE_LEAVES = ("休假", "年假", "病假", "勞工假", "生日假", "無薪假")
 _TIME_RANGE_RE = re.compile(r"(\d{1,2}:\d{2}\s*-\s*\d{1,2}:\d{2})")
+_HOURS_SUFFIX_RE = re.compile(r"\s*\(\d+(?:\.\d+)?h\)\s*$", re.I)
+
+
+def _fmt_hrs_tag(hours):
+    h = round(float(hours or 0.0), 2)
+    if h <= 0:
+        return ""
+    return f" ({int(h)}h)" if h == int(h) else f" ({h:g}h)"
 
 
 def _production_subgroups(all_prod_shops):
@@ -115,6 +123,7 @@ def _cell_display(row, focus_shop, home_shop, multi_shop):
         return txt
 
     shop = row.get("shop_code") or home_shop
+    hrs_tag = _fmt_hrs_tag(shift_hours(txt, row.get("split_end") or ""))
     legs = parse_shift_legs(row)
     if len(legs) >= 2:
         chain_full = " → ".join(
@@ -123,27 +132,27 @@ def _cell_display(row, focus_shop, home_shop, multi_shop):
         )
         if focus_shop:
             if any(ls == focus_shop for ls, _, _ in legs) or home_shop == focus_shop:
-                return chain_full
+                return f"{chain_full}{hrs_tag}"
             return ""
-        return chain_full
+        return f"{chain_full}{hrs_tag}"
 
     if focus_shop:
         if shop == focus_shop:
-            return txt
+            return f"{txt}{hrs_tag}"
         if home_shop == focus_shop:
-            return f"🔄 去{short_shop_name(shop)} {txt}"
+            return f"🔄 去{short_shop_name(shop)} {txt}{hrs_tag}"
         return ""
 
     # All-shops overview mode (single-leg shift)
     if multi_shop and shop:
         prefix = f"🔄 {short_shop_name(shop)} " if (home_shop and shop != home_shop) else f"{short_shop_name(shop)} "
-        return f"{prefix}{txt}"
-    return txt
+        return f"{prefix}{txt}{hrs_tag}"
+    return f"{txt}{hrs_tag}"
 
 
 def _parse_cell_edit(raw_value, person, pool, focus_shop, pool_shop_list):
     """Convert an edited cell string back into a shift entry dict for SQLite."""
-    val = str(raw_value or "").strip()
+    val = _HOURS_SUFFIX_RE.sub("", str(raw_value or "").strip()).strip()
     home = person["home_shop"]
     default_shop = focus_shop or home or (pool_shop_list[0][0] if pool_shop_list else "")
     base_entry = {
@@ -257,26 +266,27 @@ def _parse_cell_edit(raw_value, person, pool, focus_shop, pool_shop_list):
 
 
 def _build_dropdown_options(pool, focus_shop, pool_shop_list, existing_values):
-    """Build clean 1-click dropdown choices for the weekly chart."""
+    """Build clean 1-click dropdown choices for the weekly chart (with daily hours shown)."""
     presets = list(DEFAULT_SHIFT_PRESETS.get(pool, ()))
     opts = [""]
     if focus_shop or len(pool_shop_list) <= 1:
-        opts.extend(presets)
+        opts.extend(f"{p}{_fmt_hrs_tag(shift_hours(p))}" for p in presets)
         opts.extend(_SIMPLE_LEAVES)
         # Quick cross-shop transfer choices right inside the cell dropdown!
         if pool != "office" and len(pool_shop_list) > 1:
             std = presets[0] if presets else "08:45-18:15"
+            std_tag = _fmt_hrs_tag(shift_hours(std))
             for code, _lbl in pool_shop_list:
                 if code == focus_shop:
                     continue
-                opts.append(f"🔄 去{short_shop_name(code)} {std}")
+                opts.append(f"🔄 去{short_shop_name(code)} {std}{std_tag}")
     else:
         # All-shops overview: include leave codes + shop-prefixed presets
         opts.extend(_SIMPLE_LEAVES)
         for code, _lbl in pool_shop_list:
             sname = short_shop_name(code)
             for p in presets[:4]:
-                opts.append(f"{sname} {p}")
+                opts.append(f"{sname} {p}{_fmt_hrs_tag(shift_hours(p))}")
 
     # Always preserve every value currently displayed in the grid so nothing gets blanked!
     seen = set(opts)
