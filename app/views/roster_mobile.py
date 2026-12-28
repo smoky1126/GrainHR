@@ -62,22 +62,27 @@ _LEAVE_SHORT = {
     "無薪假": "無",
 }
 
-# Scoped mobile CSS: fits all 7 Mon-Sun calendar buttons edge-to-edge on 375px iPhone
-# with comfortable 46px Apple-HIG touch targets and zero sideways scrolling.
+# Scoped mobile CSS: fits all 7 Mon-Sun calendar cells edge-to-edge on any phone (320px+)
+# inside st.grid(7, min_column_width=32, gap=(4, 4)) with zero sideways scroll.
 _MOBILE_CAL_CSS = """
 <style>
 .st-key-mob-cal-wrap button {
-  padding: 4px 1px !important;
+  padding: 3px 1px !important;
   min-width: 0 !important;
-  min-height: 46px !important;
-  line-height: 1.2 !important;
+  min-height: 42px !important;
+  line-height: 1.15 !important;
   font-size: 13px !important;
-  border-radius: 10px !important;
+  border-radius: 9px !important;
 }
 .st-key-mob-cal-wrap button p {
   font-size: 13px !important;
-  line-height: 1.2 !important;
+  line-height: 1.15 !important;
   margin: 0 !important;
+}
+.st-key-mob-cal-wrap p {
+  text-align: center !important;
+  margin: 0 !important;
+  font-size: 12px !important;
 }
 </style>
 """
@@ -398,7 +403,7 @@ def _render_tap_schedule_tab(shop_code, pool, cal_y, cal_m, shop_people, raw_by_
     is_pt = bool(person.get("is_pt"))
     my_shift = _person_usual_shift(person, usual_map, pool)
 
-    # Compact 1-tap action brush
+    # Compact 1-tap action brush (short labels so all options stay compact on narrow phones)
     if is_pt:
         brush_opts = ["work", "休假", "custom"]
         brush_lbls = {"work": f"✅ 返工 ({my_shift})", "休假": "休假", "custom": "🕒 改時間"}
@@ -406,7 +411,7 @@ def _render_tap_schedule_tab(shop_code, pool, cal_y, cal_m, shop_people, raw_by_
         default_brush = "work"
     else:
         brush_opts = ["休假", "年假", "病假", "勞工假", "custom"]
-        brush_lbls = {"休假": "休假", "年假": "年假", "病假": "病假", "勞工假": "勞工假", "custom": "🕒 改時間"}
+        brush_lbls = {"休假": "休假", "年假": "年假", "病假": "病假", "勞工假": "勞工", "custom": "🕒 改時間"}
         brush_key = f"mob-brush-ft-{shop_code}"
         default_brush = "休假"
 
@@ -417,6 +422,7 @@ def _render_tap_schedule_tab(shop_code, pool, cal_y, cal_m, shop_people, raw_by_
         format_func=lambda k: brush_lbls[k],
         label_visibility="collapsed",
         width="stretch",
+        wrap=True,
         key=brush_key,
     ) or default_brush
 
@@ -447,28 +453,24 @@ def _render_tap_schedule_tab(shop_code, pool, cal_y, cal_m, shop_people, raw_by_
     else:
         st.caption(f"👆 **{_short_person_name(person)}** 預設全月返 `{my_shift}` — 直接點選放假日子即可")
 
-    # Edge-to-edge 7-column iPhone Mon-Sun Calendar (ZERO horizontal scrolling on 375px screen!)
+    # Edge-to-edge 7-column iPhone Mon-Sun Calendar via st.grid (min_column_width=32 -> fits 320px+ with ZERO horizontal scroll!)
     st.html(_MOBILE_CAL_CSS)
-    with st.container(key="mob-cal-wrap"):
-        hdr_cols = st.columns(7, gap=4, wrap=False)
+    weeks = month_weeks(cal_y, cal_m)
+    with st.grid(7, min_column_width=32, wrap=False, gap=(4, 4), key="mob-cal-wrap"):
         for i, wd in enumerate(_WEEKDAYS_ZH):
             lbl = f":red[**{wd}**]" if i == 6 else (f":orange[**{wd}**]" if i == 5 else f"**{wd}**")
-            with hdr_cols[i].container(horizontal_alignment="center"):
-                st.markdown(lbl)
+            st.markdown(lbl)
 
-        weeks = month_weeks(cal_y, cal_m)
         for week in weeks:
-            cols = st.columns(7, gap=4, wrap=False)
-            for d_idx, d in enumerate(week[:7]):
-                col = cols[d_idx]
+            for d in week[:7]:
                 if d is None:
-                    col.empty()
+                    st.empty()
                     continue
                 iso = d.isoformat()
                 ph = _ph_label(d)
                 day_str = f":red[{d.day}]" if (ph or d.weekday() == 6) else f"{d.day}"
                 if not _is_employed_on(person, d):
-                    col.button(f"{d.day}  \n離", disabled=True, width="stretch", key=f"mob-calbtn-{picked_emp}-{iso}")
+                    st.button(f"{d.day}  \n離", disabled=True, width="stretch", key=f"mob-calbtn-{picked_emp}-{iso}")
                     continue
 
                 srow = by_key.get((picked_emp, iso))
@@ -501,7 +503,7 @@ def _render_tap_schedule_tab(shop_code, pool, cal_y, cal_m, shop_people, raw_by_
                     + (f" {ph}" if ph else "")
                     + f" · {cur_txt or ('預設 ' + my_shift if not is_pt else '唔返')}"
                 )
-                if col.button(btn_lbl, type=btn_type, width="stretch", help=help_txt, key=f"mob-calbtn-{picked_emp}-{iso}"):
+                if st.button(btn_lbl, type=btn_type, width="stretch", help=help_txt, key=f"mob-calbtn-{picked_emp}-{iso}"):
                     # Persist any unmaterialized FT defaults alongside the manager's edit so payroll & DB stay 100% synced!
                     entries = _blank_ft_entries(
                         cal_y, cal_m, shop_code, pool, shop_people, raw_by_key, usual_map,
@@ -963,16 +965,15 @@ def render_scoped_manager_roster(mgr_shops, staff_df, info):
         st.session_state["mob-cal-ym"] = _default_schedule_ym()
     cal_y, cal_m = st.session_state["mob-cal-ym"]
 
-    # Ultra-compact single-row top header + Month Navigator (puts calendar right above the fold on iPhone!)
-    m_l, m_mid, m_r = st.columns([0.85, 2.5, 0.85], vertical_alignment="center", wrap=False)
-    if m_l.button("◀", width="stretch", key="mob-ym-prev", help="上一個月"):
-        st.session_state["mob-cal-ym"] = _month_shift_ym(cal_y, cal_m, -1)
-        st.rerun()
-    with m_mid.container(horizontal_alignment="center"):
+    # Ultra-compact single-row top header + Month Navigator (zero horizontal overflow on narrow phones!)
+    with st.container(horizontal=True, horizontal_alignment="distribute", vertical_alignment="center", wrap=False):
+        if st.button("◀", width="content", key="mob-ym-prev", help="上一個月"):
+            st.session_state["mob-cal-ym"] = _month_shift_ym(cal_y, cal_m, -1)
+            st.rerun()
         st.markdown(f"**🥖 {shop_name} · {cal_y}年{cal_m}月**")
-    if m_r.button("▶", width="stretch", key="mob-ym-next", help="下一個月"):
-        st.session_state["mob-cal-ym"] = _month_shift_ym(cal_y, cal_m, 1)
-        st.rerun()
+        if st.button("▶", width="content", key="mob-ym-next", help="下一個月"):
+            st.session_state["mob-cal-ym"] = _month_shift_ym(cal_y, cal_m, 1)
+            st.rerun()
 
     # Load full-month staff + shifts + fixed shifts once, with FT default-working synthesized cleanly
     raw_month_shifts = load_month_shifts(cal_y, cal_m, pool=pool)

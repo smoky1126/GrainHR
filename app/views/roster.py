@@ -449,14 +449,11 @@ def page_roster():
     if preview_shop:
         from app.views.roster_mobile import render_scoped_manager_roster
 
-        p_col1, p_col2 = st.columns([2.6, 1.2], vertical_alignment="center")
-        p_col1.info(
-            f"現正模擬 **{shop_label(preview_shop) or preview_shop}** 經理手機視角（所見與經理完全相同，改動會即時儲存）。",
-            title="📱 經理介面預覽模式",
-        )
-        if p_col2.button("⬅️ 結束預覽，返回管理員排班", type="primary", width="stretch", key="roster-mgr-preview-exit"):
-            st.session_state.pop("roster-mgr-preview-shop", None)
-            st.rerun()
+        with st.container(horizontal=True, horizontal_alignment="distribute", vertical_alignment="center"):
+            st.caption(f"📱 預覽 **{shop_label(preview_shop) or preview_shop}** 經理視角（改動即時儲存）")
+            if st.button("⬅️ 返回管理員", type="secondary", width="content", key="roster-mgr-preview-exit"):
+                st.session_state.pop("roster-mgr-preview-shop", None)
+                st.rerun()
         render_scoped_manager_roster([preview_shop], staff_df, info)
         return
 
