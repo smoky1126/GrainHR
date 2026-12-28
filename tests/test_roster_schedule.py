@@ -319,6 +319,10 @@ class TestRosterUIAndRBAC(unittest.TestCase):
         self.assertEqual(_daily_hours_tag(e4d, None, s2), "9.5h")
         e1_hrs = _parse_cell_edit("08:15-17:45 (9.5h)", person, "retail", s1, shops)
         self.assertEqual((e1_hrs["shop_code"], e1_hrs["shift_text"]), (s1, "08:15-17:45"))
+        e_free1 = _parse_cell_edit("9:15-13:45", person, "retail", s1, shops)
+        self.assertEqual((e_free1["shop_code"], e_free1["shift_text"]), (s1, "09:15-13:45"))
+        e_free2 = _parse_cell_edit("9:15 to 13:45", person, "retail", s1, shops)
+        self.assertEqual((e_free2["shop_code"], e_free2["shift_text"]), (s1, "09:15-13:45"))
         e4d_hrs = _parse_cell_edit(
             f"{short_shop_name(s1)} 11:15-14:30 → {short_shop_name(s2)} 14:30-17:30 → {short_shop_name(s1)} 17:30-20:45 (9.5h)",
             person, "retail", None, shops,

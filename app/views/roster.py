@@ -56,6 +56,7 @@ from payroll.roster.store import (
     load_office_schedule_config,
     load_shifts,
     load_shop_rules,
+    normalize_shift_text,
     parse_shift_legs,
     pool_for_shop,
     pool_shops,
@@ -153,6 +154,7 @@ def _cell_display(row, focus_shop, home_shop, multi_shop):
 def _parse_cell_edit(raw_value, person, pool, focus_shop, pool_shop_list):
     """Convert an edited cell string back into a shift entry dict for SQLite."""
     val = _HOURS_SUFFIX_RE.sub("", str(raw_value or "").strip()).strip()
+    val = re.sub(r"(\d{1,2}:\d{2})\s*(?:to|至|~|～|—|–)\s*(\d{1,2}:\d{2})", r"\1-\2", val, flags=re.I)
     home = person["home_shop"]
     default_shop = focus_shop or home or (pool_shop_list[0][0] if pool_shop_list else "")
     base_entry = {
@@ -253,7 +255,7 @@ def _parse_cell_edit(raw_value, person, pool, focus_shop, pool_shop_list):
     stxt, scode, ssplit, send = parse_shift_cell(remainder, target_shop, pool)
     if stxt:
         base_entry["shop_code"] = scode or target_shop
-        base_entry["shift_text"] = stxt
+        base_entry["shift_text"] = normalize_shift_text(stxt)
         base_entry["split_shop"] = ssplit
         base_entry["split_end"] = send
         return base_entry
@@ -261,7 +263,7 @@ def _parse_cell_edit(raw_value, person, pool, focus_shop, pool_shop_list):
     # Fallback: preserve typed text directly if it looks like a custom shift
     m = _TIME_RANGE_RE.search(remainder)
     base_entry["shop_code"] = target_shop
-    base_entry["shift_text"] = m.group(1).replace(" ", "") if m else remainder
+    base_entry["shift_text"] = normalize_shift_text(m.group(1).replace(" ", "")) if m else remainder
     return base_entry
 
 
@@ -421,7 +423,7 @@ def _special_shift_dialog(pool, week_dates, pool_people, pool_shop_list, focus_s
                 "pool": pool,
                 "home_shop": person["home_shop"] or target_shop,
                 "shop_code": target_shop,
-                "shift_text": shift_text.strip(),
+                "shift_text": normalize_shift_text(shift_text.strip()),
                 "split_shop": split_shop,
                 "split_end": split_end.strip(),
                 "note": "",
@@ -1037,7 +1039,7 @@ def page_roster():
                             wk_rest += 1
                     else:
                         if (not focus_shop) or (home == focus_shop) or srow.get("shop_code") == focus_shop:
-                            wk_hrs = round(wk_hrs + shift_hours(srow["shift_text"], srow.get("split_end") or ""), 1)
+                            wk_hrs = round(wk_hrs + shift_hours(srow["shift_text"], srow.get("split_end") or ""), 2)
                         if not person["is_pt"] and pool in {"retail", "production"}:
                             if d_iso in ledger_by_iso:
                                 day_ot = ledger_by_iso[d_iso]
@@ -1078,6 +1080,17 @@ def page_roster():
         grid_df = pd.DataFrame(records)
         dropdown_opts = _build_dropdown_options(pool, focus_shop, pool_shop_list, existing_vals)
 
+        with st.container(horizontal=True, horizontal_alignment="distribute", vertical_alignment="center"):
+            free_type = st.toggle(
+                "✏️ 自由輸入自訂時間",
+                value=False,
+                key=f"roster-free-type-{group_slug}",
+            )
+            if free_type:
+                st.caption("⌨️ 雙擊任何一格直接輸入時間（例如 `9:15-13:45`、`去佐敦 9:15-13:45`、`休假`），按 Enter 即自動儲存。")
+            else:
+                st.caption("💡 點擊表格選常用班次／放假／調店；要輸入特別時間請開左邊「✏️ 自由輸入自訂時間」。")
+
         col_cfg = {
             "同事": st.column_config.TextColumn("同事", pinned=True, width="medium"),
             "本週時數": st.column_config.TextColumn("本週時數", width="small"),
@@ -1088,14 +1101,17 @@ def page_roster():
             col_cfg["剩餘休假"] = st.column_config.TextColumn("剩餘休假", width="small")
             disabled_cols.extend(["累計補鐘", "剩餘休假"])
         for col_name in day_cols:
-            col_cfg[col_name] = st.column_config.SelectboxColumn(
-                col_name,
-                options=dropdown_opts,
-                width="medium",
-            )
+            if free_type:
+                col_cfg[col_name] = st.column_config.TextColumn(col_name, width="medium")
+            else:
+                col_cfg[col_name] = st.column_config.SelectboxColumn(
+                    col_name,
+                    options=dropdown_opts,
+                    width="medium",
+                )
 
-        st.caption("💡 **直接點擊下方表格任何一格即可選班次、放假或調店，選完即時自動儲存。**")
-        editor_key = f"roster-grid-{group_slug}-{focus_shop or 'all'}-{monday.isoformat()}"
+        mode_tag = "text" if free_type else "drop"
+        editor_key = f"roster-grid-{group_slug}-{focus_shop or 'all'}-{monday.isoformat()}-{mode_tag}"
         st.data_editor(
             grid_df,
             key=editor_key,
