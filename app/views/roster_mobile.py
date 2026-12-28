@@ -267,8 +267,8 @@ def _leave_short_tag(txt):
     return "假"
 
 
-def _render_fixed_shifts_expander(shop_code, pool, shop_people, usual_map, presets):
-    """Quiet bottom expander so fixed shift tweaks stay out of the manager's thumb area."""
+def _render_fixed_shifts_expander(shop_code, pool, cal_y, cal_m, shop_people, by_key, usual_map, presets):
+    """Quiet bottom expander so permanent fixed-shift changes stay out of the thumb area."""
     exp = st.expander("⚙️ 修改每人固定返工時間", on_change="rerun")
     if not exp.open:
         return
@@ -278,20 +278,53 @@ def _render_fixed_shifts_expander(shop_code, pool, shop_people, usual_map, prese
         for p in shop_people:
             emp = p["employee_no"]
             cur = _person_usual_shift(p, usual_map, pool)
-            opts = [cur] + [x for x in presets if x != cur]
+            opts = [cur] + [x for x in presets if x != cur] + ["__custom__"]
             kind = "PT" if p.get("is_pt") else "全職"
-            c_nm, c_sel = st.columns([1.15, 1.35], vertical_alignment="center", wrap=False)
+            c_nm, c_sel = st.columns([1.1, 1.4], vertical_alignment="center", wrap=False)
             c_nm.markdown(f"**{_short_person_name(p)}** · :gray[{kind}]")
-            new_map[emp] = c_sel.selectbox(
+            picked = c_sel.selectbox(
                 f"固定更 {emp}",
                 options=opts,
                 index=0,
+                format_func=lambda v: "🕒 自訂開始／結束" if v == "__custom__" else v,
                 label_visibility="collapsed",
                 key=f"mob-defshift-{shop_code}-{emp}",
             )
+            if picked == "__custom__":
+                def_s, def_e = (cur.split("-", 1) if "-" in cur else ("07:00", "16:30"))
+                idx_s = _TIME_SLOTS_15M.index(def_s) if def_s in _TIME_SLOTS_15M else _TIME_SLOTS_15M.index("07:00")
+                idx_e = _TIME_SLOTS_15M.index(def_e) if def_e in _TIME_SLOTS_15M else _TIME_SLOTS_15M.index("16:30")
+                tc1, tc2 = st.columns(2, wrap=False)
+                cs = tc1.selectbox(f"{_short_person_name(p)} 開始", _TIME_SLOTS_15M, index=idx_s, key=f"mob-defs-{shop_code}-{emp}")
+                ce = tc2.selectbox(f"{_short_person_name(p)} 結束", _TIME_SLOTS_15M, index=idx_e, key=f"mob-defe-{shop_code}-{emp}")
+                picked = f"{cs}-{ce}"
+            new_map[emp] = picked
+        also_update_month = st.checkbox(
+            f"同時更新 {cal_m}月已填的舊固定時間（不影響假期或特別更）",
+            value=True,
+            key=f"mob-defshift-apply-{shop_code}-{cal_y}-{cal_m}",
+        )
         if st.button("💾 儲存固定時間", type="primary", width="stretch", key=f"mob-save-defshifts-{shop_code}"):
             save_staff_default_shifts(shop_code, new_map)
-            st.toast("✅ 已儲存！以後每月自動套用。")
+            updated_cells = 0
+            if also_update_month:
+                last_day = calendar.monthrange(cal_y, cal_m)[1]
+                entries = []
+                for p in shop_people:
+                    emp = p["employee_no"]
+                    old_s = _person_usual_shift(p, usual_map, pool)
+                    new_s = new_map.get(emp) or old_s
+                    if new_s == old_s:
+                        continue
+                    for dn in range(1, last_day + 1):
+                        d = date(cal_y, cal_m, dn)
+                        r = by_key.get((emp, d.isoformat()))
+                        if r and normalize_shift_text(r.get("shift_text") or "") == old_s:
+                            entries.append(_make_shift_entry(p, d, shop_code, pool, new_s))
+                if entries:
+                    updated_cells = bulk_upsert_shifts(entries)
+            msg = f"✅ 已儲存固定時間（並同步更新本月 {updated_cells} 格）！" if updated_cells else "✅ 已儲存！以後每月自動套用。"
+            st.toast(msg)
             st.rerun()
 
 
@@ -375,12 +408,14 @@ def _render_tap_schedule_tab(shop_code, pool, cal_y, cal_m, shop_people, by_key,
     if brush == "custom":
         with st.container(border=True):
             c_opts = list(presets) + ["生日假", "無薪假", "__pick__"]
-            picked_c = st.selectbox(
-                "選好時間後直接點下面日期",
+            default_c = next((x for x in presets if x != my_shift), presets[0] if presets else "__pick__")
+            picked_c = st.pills(
+                "點選新時間（再點下面日期即可套用）",
                 options=c_opts,
+                default=default_c,
                 format_func=lambda v: "🕒 自訂開始／結束" if v == "__pick__" else v,
-                key=f"mob-custom-pick-{shop_code}-{picked_emp}",
-            )
+                key=f"mob-custom-pills-{shop_code}-{picked_emp}",
+            ) or default_c
             if picked_c == "__pick__":
                 t1, t2 = st.columns(2, wrap=False)
                 s_t = t1.selectbox("開始", _TIME_SLOTS_15M, index=_TIME_SLOTS_15M.index("07:00"), key=f"mob-ct-s-{picked_emp}")
@@ -389,7 +424,9 @@ def _render_tap_schedule_tab(shop_code, pool, cal_y, cal_m, shop_people, by_key,
             else:
                 custom_shift_val = picked_c
 
-    if is_pt:
+    if brush == "custom":
+        st.caption(f"🕒 點選下面日期即可將 **{_short_person_name(person)}** 改做 **`{custom_shift_val}`**（再點還原）")
+    elif is_pt:
         st.caption(f"👆 點選 **{_short_person_name(person)}** 報返工日子（亮色 = `{my_shift}`，再點取消）")
     else:
         st.caption(f"👆 **{_short_person_name(person)}** 預設全月返 `{my_shift}` — 直接點選放假日子即可")
@@ -477,6 +514,19 @@ def _render_tap_schedule_tab(shop_code, pool, cal_y, cal_m, shop_people, by_key,
                         st.toast(f"✅ {_short_person_name(person)} {d.month}/{d.day} → {new_val}")
                     st.rerun()
 
+    # Show any custom non-default shift times for this person cleanly right below the calendar
+    custom_day_notes = []
+    for dn in range(1, last_day + 1):
+        d = date(cal_y, cal_m, dn)
+        if not _is_employed_on(person, d):
+            continue
+        r = by_key.get((picked_emp, d.isoformat()))
+        t_val = normalize_shift_text((r or {}).get("shift_text") or "")
+        if t_val and not is_leave_text(t_val) and t_val != my_shift:
+            custom_day_notes.append(f"{d.month}/{d.day} ({t_val})")
+    if custom_day_notes:
+        st.caption(f"🕒 **{_short_person_name(person)} 特別時間：** {' · '.join(custom_day_notes)}")
+
     # Live FT multi-person holiday overlap heads-up right below the calendar!
     overlap_notes = []
     for dn in range(1, last_day + 1):
@@ -530,7 +580,7 @@ def _render_tap_schedule_tab(shop_code, pool, cal_y, cal_m, shop_people, by_key,
             st.toast(f"已重設 {_short_person_name(person)} 全月為 {my_shift}。")
             st.rerun()
 
-    _render_fixed_shifts_expander(shop_code, pool, shop_people, usual_map, presets)
+    _render_fixed_shifts_expander(shop_code, pool, cal_y, cal_m, shop_people, by_key, usual_map, presets)
 
 
 def _render_sheet_and_daily_tab(shop_code, pool, cal_y, cal_m, shop_people, by_key, usual_map, presets):
