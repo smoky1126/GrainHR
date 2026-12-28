@@ -10,7 +10,7 @@ from PIL import Image, ImageDraw, ImageFont
 from payroll.core.holidays import GENERAL, STATUTORY
 from payroll.core.settings import shop_label
 from payroll.documents.slip_model import FONT as BUNDLED_CJK_FONT
-from payroll.roster.store import is_leave_text, month_weeks, parse_shift_legs, shift_hours, shift_ot_delta
+from payroll.roster.store import effective_shift_hours, is_leave_text, month_weeks, parse_shift_legs, shift_hours, shift_ot_delta
 
 _WEEKDAYS_ZH = ("星期一", "星期二", "星期三", "星期四", "星期五", "星期六", "星期日")
 _INTERNAL_NOTES = {"ai", "pt-offer"}
@@ -156,11 +156,11 @@ def _draw_pill(draw, x, y, text, font, bg, border, fg, *, pad_x=12, pad_y=5, str
     return x1
 
 
-def _cell_hours_for_row(row, focus_shop, home_shop):
-    """Scheduled working hours displayed on this row's cell (matching `_classify_cell` 1-to-1).
+def _cell_hours_for_row(row, focus_shop, home_shop, *, rules_by_shop=None):
+    """Scheduled net working hours displayed on this row's cell (matching `_classify_cell` 1-to-1).
 
-    - Home staff rows (and all-shops overview rows) count the staff member's full shift hours
-      (including mid-day splits and loan-out shifts shown on their row).
+    - Home staff rows (and all-shops overview rows) count the staff member's net shift hours
+      (deducting any configured extra lunch break, e.g. 12:00-21:45 with +15m lunch -> 9.5h).
     - Visiting staff rows count only the hours worked at `focus_shop` (e.g. second leg of an arriving split).
     """
     if not row or not str(row.get("shift_text") or "").strip():
@@ -169,14 +169,15 @@ def _cell_hours_for_row(row, focus_shop, home_shop):
     if is_leave_text(txt):
         return 0.0
     shop = row.get("shop_code") or home_shop
-    split_shop = row.get("split_shop") or ""
     split_end = row.get("split_end") or ""
 
     if not focus_shop or home_shop == focus_shop:
-        return shift_hours(txt, split_end)
+        return effective_shift_hours(txt, shop_code=shop, split_end=split_end, rules_by_shop=rules_by_shop)
 
     # Visiting staff row at `focus_shop` — sum hours of all legs worked at `focus_shop`
     legs = parse_shift_legs(row)
+    if len(legs) == 1 and legs[0][0] == focus_shop:
+        return effective_shift_hours(txt, shop_code=shop, split_end="", rules_by_shop=rules_by_shop)
     if legs:
         tot = 0.0
         for l_shop, l_start, l_end in legs:
@@ -193,17 +194,18 @@ def _fmt_hours(hours):
     return f"{int(h)}h" if h == int(h) else f"{h:g}h"
 
 
-def _daily_hours_tag(row, focus_shop, home_shop):
-    """Crisp daily total-hours tag for a working cell (e.g. '9.5h', '12.75h', or '本店 3h / 共 9.5h')."""
+def _daily_hours_tag(row, focus_shop, home_shop, *, rules_by_shop=None):
+    """Crisp daily net total-hours tag for a working cell (e.g. '9.5h', '12.75h', or '本店 3h / 共 9.5h')."""
     if not row or not str(row.get("shift_text") or "").strip():
         return ""
     txt = str(row["shift_text"]).strip()
     if is_leave_text(txt):
         return ""
-    total_day_h = shift_hours(txt, row.get("split_end") or "")
+    shop = row.get("shop_code") or home_shop
+    total_day_h = effective_shift_hours(txt, shop_code=shop, split_end=row.get("split_end") or "", rules_by_shop=rules_by_shop)
     if total_day_h <= 0:
         return ""
-    shop_h = _cell_hours_for_row(row, focus_shop, home_shop)
+    shop_h = _cell_hours_for_row(row, focus_shop, home_shop, rules_by_shop=rules_by_shop)
     if focus_shop and home_shop and home_shop != focus_shop and shop_h > 0 and abs(shop_h - total_day_h) >= 0.05:
         return f"本店 {_fmt_hours(shop_h)} / 共 {_fmt_hours(total_day_h)}"
     return _fmt_hours(total_day_h)
@@ -564,12 +566,12 @@ def _render_roster_week_image(
                 style, main_line, sub_line, is_working = _classify_cell(srow, focus_shop, home)
                 if is_working:
                     day_counts[i] += 1
-                row_hours += _cell_hours_for_row(srow, focus_shop, home)
+                row_hours += _cell_hours_for_row(srow, focus_shop, home, rules_by_shop=rules_by_shop)
                 c_bg, c_bd, c_fg = style
 
                 m = 5
                 draw.rounded_rectangle([cx0 + m, ry0 + m, cx1 - m, ry1 - m], radius=9, fill=c_bg, outline=c_bd, width=2)
-                day_h_tag = _daily_hours_tag(srow, focus_shop, home) if style != _STYLE_EMPTY else ""
+                day_h_tag = _daily_hours_tag(srow, focus_shop, home, rules_by_shop=rules_by_shop) if style != _STYLE_EMPTY else ""
                 _draw_shift_cell_content(
                     draw,
                     (cx0 + m, ry0 + m, cx1 - m, ry1 - m),
@@ -637,7 +639,7 @@ def render_roster_week_jpeg(
         title_override=title_override,
         updated_text=updated_text,
         balances=None,
-        rules_by_shop=None,
+        rules_by_shop=rules_by_shop,
     )
     buf = BytesIO()
     img.save(buf, format="JPEG", quality=92, optimize=True)
@@ -837,7 +839,7 @@ def _render_all_shops_overview_image(
                 _, _, _, is_w = _classify_cell(srow, sc, p["home_shop"])
                 if is_w:
                     shop_counts[i] += 1
-                r_hrs += _cell_hours_for_row(srow, sc, p["home_shop"])
+                r_hrs += _cell_hours_for_row(srow, sc, p["home_shop"], rules_by_shop=rules_by_shop)
             shop_row_hours[p["employee_no"]] = r_hrs
             shop_total_hours += r_hrs
 
@@ -893,7 +895,7 @@ def _render_all_shops_overview_image(
                     c_bg, c_bd, c_fg = style
                     m = 4
                     draw.rounded_rectangle([cx0 + m, ry0 + m, cx1 - m, ry1 - m], radius=8, fill=c_bg, outline=c_bd, width=2)
-                    day_h_tag = _daily_hours_tag(srow, sc, home) if style != _STYLE_EMPTY else ""
+                    day_h_tag = _daily_hours_tag(srow, sc, home, rules_by_shop=rules_by_shop) if style != _STYLE_EMPTY else ""
                     _draw_shift_cell_content(
                         draw,
                         (cx0 + m, ry0 + m, cx1 - m, ry1 - m),

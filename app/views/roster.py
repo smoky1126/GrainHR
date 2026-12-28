@@ -51,6 +51,7 @@ from payroll.roster.store import (
     DEFAULT_SHIFT_PRESETS,
     bulk_upsert_shifts,
     copy_week,
+    effective_shift_hours,
     is_leave_text,
     load_month_shifts,
     load_office_schedule_config,
@@ -113,7 +114,7 @@ def _week_title(monday, today=None):
     return span
 
 
-def _cell_display(row, focus_shop, home_shop, multi_shop):
+def _cell_display(row, focus_shop, home_shop, multi_shop, *, rules_by_shop=None):
     """Format one stored shift row into a clean editable cell string for the weekly chart."""
     if not row or not str(row.get("shift_text") or "").strip():
         return ""
@@ -124,7 +125,9 @@ def _cell_display(row, focus_shop, home_shop, multi_shop):
         return txt
 
     shop = row.get("shop_code") or home_shop
-    hrs_tag = _fmt_hrs_tag(shift_hours(txt, row.get("split_end") or ""))
+    hrs_tag = _fmt_hrs_tag(
+        effective_shift_hours(txt, shop_code=shop, split_end=row.get("split_end") or "", rules_by_shop=rules_by_shop)
+    )
     legs = parse_shift_legs(row)
     if len(legs) >= 2:
         chain_full = " → ".join(
@@ -267,20 +270,24 @@ def _parse_cell_edit(raw_value, person, pool, focus_shop, pool_shop_list):
     return base_entry
 
 
-def _build_dropdown_options(pool, focus_shop, pool_shop_list, existing_values):
-    """Build clean 1-click dropdown choices for the weekly chart (with daily hours shown)."""
+def _build_dropdown_options(pool, focus_shop, pool_shop_list, existing_values, *, rules_by_shop=None):
+    """Build clean 1-click dropdown choices for the weekly chart (with net daily hours shown)."""
     presets = list(DEFAULT_SHIFT_PRESETS.get(pool, ()))
     opts = [""]
     if focus_shop or len(pool_shop_list) <= 1:
-        opts.extend(f"{p}{_fmt_hrs_tag(shift_hours(p))}" for p in presets)
+        sc_for_hrs = focus_shop or (pool_shop_list[0][0] if pool_shop_list else "")
+        opts.extend(
+            f"{p}{_fmt_hrs_tag(effective_shift_hours(p, shop_code=sc_for_hrs, rules_by_shop=rules_by_shop))}"
+            for p in presets
+        )
         opts.extend(_SIMPLE_LEAVES)
         # Quick cross-shop transfer choices right inside the cell dropdown!
         if pool != "office" and len(pool_shop_list) > 1:
             std = presets[0] if presets else "08:45-18:15"
-            std_tag = _fmt_hrs_tag(shift_hours(std))
             for code, _lbl in pool_shop_list:
                 if code == focus_shop:
                     continue
+                std_tag = _fmt_hrs_tag(effective_shift_hours(std, shop_code=code, rules_by_shop=rules_by_shop))
                 opts.append(f"🔄 去{short_shop_name(code)} {std}{std_tag}")
     else:
         # All-shops overview: include leave codes + shop-prefixed presets
@@ -288,7 +295,8 @@ def _build_dropdown_options(pool, focus_shop, pool_shop_list, existing_values):
         for code, _lbl in pool_shop_list:
             sname = short_shop_name(code)
             for p in presets[:4]:
-                opts.append(f"{sname} {p}{_fmt_hrs_tag(shift_hours(p))}")
+                h_tag = _fmt_hrs_tag(effective_shift_hours(p, shop_code=code, rules_by_shop=rules_by_shop))
+                opts.append(f"{sname} {p}{h_tag}")
 
     # Always preserve every value currently displayed in the grid so nothing gets blanked!
     seen = set(opts)
@@ -1029,7 +1037,7 @@ def page_roster():
                 if pool == "office" and (not srow or not str(srow.get("shift_text") or "").strip()):
                     auto_txt = office_default_shift_for_day(emp, d, office_cfg=office_cfg)
                     srow = {"shop_code": home, "shift_text": auto_txt, "split_shop": "", "split_end": ""}
-                cell = _cell_display(srow, focus_shop, home, multi_shop)
+                cell = _cell_display(srow, focus_shop, home, multi_shop, rules_by_shop=shop_rules_map)
                 row_dict[col_name] = cell
                 if cell:
                     existing_vals.append(cell)
@@ -1039,7 +1047,16 @@ def page_roster():
                             wk_rest += 1
                     else:
                         if (not focus_shop) or (home == focus_shop) or srow.get("shop_code") == focus_shop:
-                            wk_hrs = round(wk_hrs + shift_hours(srow["shift_text"], srow.get("split_end") or ""), 2)
+                            wk_hrs = round(
+                                wk_hrs
+                                + effective_shift_hours(
+                                    srow["shift_text"],
+                                    shop_code=srow.get("shop_code") or home,
+                                    split_end=srow.get("split_end") or "",
+                                    rules_by_shop=shop_rules_map,
+                                ),
+                                2,
+                            )
                         if not person["is_pt"] and pool in {"retail", "production"}:
                             if d_iso in ledger_by_iso:
                                 day_ot = ledger_by_iso[d_iso]
@@ -1078,7 +1095,7 @@ def page_roster():
             records.append(row_dict)
 
         grid_df = pd.DataFrame(records)
-        dropdown_opts = _build_dropdown_options(pool, focus_shop, pool_shop_list, existing_vals)
+        dropdown_opts = _build_dropdown_options(pool, focus_shop, pool_shop_list, existing_vals, rules_by_shop=shop_rules_map)
 
         with st.container(horizontal=True, horizontal_alignment="distribute", vertical_alignment="center"):
             free_type = st.toggle(

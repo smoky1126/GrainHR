@@ -323,6 +323,28 @@ class TestRosterUIAndRBAC(unittest.TestCase):
         self.assertEqual((e_free1["shop_code"], e_free1["shift_text"]), (s1, "09:15-13:45"))
         e_free2 = _parse_cell_edit("9:15 to 13:45", person, "retail", s1, shops)
         self.assertEqual((e_free2["shop_code"], e_free2["shift_text"]), (s1, "09:15-13:45"))
+
+        # Verify extra-lunch shift override (e.g. 12:00-21:45 = 9.75h span with +15m lunch -> 9.5h net & 75m/80m lunch limit)
+        from payroll.attendance.daka import extra_lunch_minutes, lunch_alerts_from_days
+        from payroll.roster.store import effective_shift_hours, shift_extra_lunch_minutes
+
+        ov_rules = {s1: {"ot_delta_overrides": {"12:00-21:45": 0.0}}}
+        self.assertEqual(shift_extra_lunch_minutes("12:00-21:45", shop_code=s1, rules_by_shop=ov_rules), 15)
+        self.assertEqual(effective_shift_hours("12:00-21:45", shop_code=s1, rules_by_shop=ov_rules), 9.5)
+        self.assertEqual(effective_shift_hours("12:00-21:45", shop_code=s2, rules_by_shop=ov_rules), 9.75)
+        self.assertEqual(_daily_hours_tag({"shift_text": "12:00-21:45", "shop_code": s1, "split_shop": "", "split_end": ""}, s1, s1, rules_by_shop=ov_rules), "9.5h")
+        self.assertEqual(extra_lunch_minutes(s1, "12:00-21:45", rules_by_shop=ov_rules), 15)
+        lunch_df = pd.DataFrame([
+            # 75-min authorized lunch on extra-lunch shift -> NOT alerted!
+            {"Date": "2026-12-28", "Name": "甲一", "Chosen shop": s1, "Roster cell": "12:00-21:45", "DAKA clocks": "上班 11:58、下班 15:00、上班 16:15、下班 21:45", "Rosters": s1},
+            # 83-min lunch on extra-lunch shift (>80m) -> alerted with +8m over 75m!
+            {"Date": "2026-12-29", "Name": "甲一", "Chosen shop": s1, "Roster cell": "12:00-21:45", "DAKA clocks": "上班 11:58、下班 15:00、上班 16:23、下班 21:45", "Rosters": s1},
+        ])
+        with patch("payroll.core.settings.roster_rules_config", return_value=ov_rules):
+            alerts = lunch_alerts_from_days(lunch_df, limit=65)
+        self.assertEqual(len(alerts), 1)
+        self.assertEqual(int(alerts.iloc[0]["午膳分鐘"]), 83)
+        self.assertEqual(int(alerts.iloc[0]["超時(+分)"]), 8)
         e4d_hrs = _parse_cell_edit(
             f"{short_shop_name(s1)} 11:15-14:30 → {short_shop_name(s2)} 14:30-17:30 → {short_shop_name(s1)} 17:30-20:45 (9.5h)",
             person, "retail", None, shops,

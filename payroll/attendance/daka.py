@@ -263,23 +263,80 @@ def is_office_shift(shop="", place="", department="", out_place=""):
     return any(tok in joined for tok in ("11F", "11/F", "OFFICE", "寫字樓"))
 
 
+_SHIFT_SPAN_RE = re.compile(r"(\d{1,2}):(\d{2})\s*-\s*(\d{1,2}):(\d{2})")
+
+
+def extra_lunch_minutes(shop_code, roster_text, *, rules_by_shop=None):
+    """Extra authorized lunch minutes for shifts whose raw span exceeds `HOUR_STANDARD`
+    with a configured `ot_delta_override` (e.g. 12:00-21:45 = 9.75h span with +15m lunch -> 15)."""
+    shop = str(shop_code or "").strip()
+    raw = str(roster_text or "").strip()
+    if not shop or not raw or "/" in raw:
+        return 0
+    m = _SHIFT_SPAN_RE.search(raw)
+    if not m:
+        return 0
+    canon = f"{int(m.group(1)):02d}:{int(m.group(2)):02d}-{int(m.group(3)):02d}:{int(m.group(4)):02d}"
+    s_mins = int(m.group(1)) * 60 + int(m.group(2))
+    e_mins = int(m.group(3)) * 60 + int(m.group(4))
+    if e_mins <= s_mins:
+        e_mins += 24 * 60
+    raw_h = (e_mins - s_mins) / 60.0
+    from payroll.core.config import HOUR_STANDARD
+    from payroll.core.settings import roster_rules_config
+
+    std_h = float(HOUR_STANDARD or 9.5)
+    if raw_h <= std_h:
+        return 0
+    rule_map = rules_by_shop if isinstance(rules_by_shop, dict) else roster_rules_config()
+    rule = (rule_map or {}).get(shop) or {}
+    override_delta = None
+    for key, val in (rule.get("ot_delta_overrides") or {}).items():
+        km = _SHIFT_SPAN_RE.search(str(key or ""))
+        if km and f"{int(km.group(1)):02d}:{int(km.group(2)):02d}-{int(km.group(3)):02d}:{int(km.group(4)):02d}" == canon:
+            try:
+                override_delta = float(val)
+            except (TypeError, ValueError):
+                pass
+            break
+    if override_delta is None:
+        for slot_key in ("weekday_slots", "sat_slots", "sun_slots", "ph_slots", "comp_shifts"):
+            for slot in rule.get(slot_key) or []:
+                if isinstance(slot, dict) and slot.get("ot_delta_override") is not None:
+                    sm = _SHIFT_SPAN_RE.search(str(slot.get("time") or ""))
+                    if sm and f"{int(sm.group(1)):02d}:{int(sm.group(2)):02d}-{int(sm.group(3)):02d}:{int(sm.group(4)):02d}" == canon:
+                        try:
+                            override_delta = float(slot["ot_delta_override"])
+                        except (TypeError, ValueError):
+                            pass
+                        break
+            if override_delta is not None:
+                break
+    if override_delta is None:
+        return 0
+    net_h = std_h + override_delta
+    return int(round((raw_h - net_h) * 60)) if raw_h > net_h else 0
+
+
 def lunch_records_from_days(days_frame, limit=LUNCH_ALERT_MINUTES, only_over=False):
     """Return Production & Retail (FT & PT, strictly excluding Office) lunch records.
 
-    When `only_over=True`, keeps only rows exceeding `limit` minutes.
+    When `only_over=True`, keeps only rows exceeding `limit + extra_lunch_minutes` minutes.
     Prefers chronological `lunch_span(DAKA clocks)` whenever punch logs exist.
     """
     columns = ["日期", "姓名", "地點", "午膳開始", "午膳結束", "午膳分鐘", "超時(+分)", "打卡紀錄"]
     if days_frame is None or len(days_frame) == 0:
         return pd.DataFrame(columns=columns)
-    from payroll.core.settings import shop_label
+    from payroll.core.settings import roster_rules_config, shop_label
 
+    rules_map = roster_rules_config()
     rows = []
     for _, row in days_frame.iterrows():
         shop = str(row.get("Chosen shop") or "").strip()
         place = str(row.get("DAKA in place") or row.get("DAKA place") or "").strip()
         out_place = str(row.get("DAKA out place") or "").strip()
         rosters = str(row.get("Rosters") or "").strip()
+        roster_cell = str(row.get("Roster cell") or "").strip()
         if is_office_shift(shop, place, rosters, out_place):
             continue
         clocks_raw = row.get("DAKA clocks")
@@ -301,7 +358,10 @@ def lunch_records_from_days(days_frame, limit=LUNCH_ALERT_MINUTES, only_over=Fal
                 l_out, l_in, mins = "", "", 0
         if mins <= 0:
             continue
-        if only_over and mins <= limit:
+        extra_m = extra_lunch_minutes(shop, roster_cell, rules_by_shop=rules_map)
+        row_limit = int(limit) + extra_m
+        base_lunch = 60 + extra_m
+        if only_over and mins <= row_limit:
             continue
         label = shop_label(shop) if shop else (place or "—")
         rows.append({
@@ -311,7 +371,7 @@ def lunch_records_from_days(days_frame, limit=LUNCH_ALERT_MINUTES, only_over=Fal
             "午膳開始": l_out,
             "午膳結束": l_in,
             "午膳分鐘": int(mins),
-            "超時(+分)": max(0, int(mins) - 60),
+            "超時(+分)": max(0, int(mins) - base_lunch),
             "打卡紀錄": clocks_text,
         })
     if not rows:

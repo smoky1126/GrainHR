@@ -1,8 +1,8 @@
 import pandas as pd
 
-from payroll.attendance.daka import is_office_shift, lunch_span
+from payroll.attendance.daka import extra_lunch_minutes, is_office_shift, lunch_span
 from payroll.core.money import LATE_GRACE_MINUTES
-from payroll.core.settings import lunch_alert_minutes, shop_label
+from payroll.core.settings import lunch_alert_minutes, roster_rules_config, shop_label
 
 
 def _lunch_cell(row):
@@ -48,12 +48,15 @@ def style_days(days):
     elif "工時" in days.columns:
         shown["工時"] = list(days["工時"])
     lunch_mins_list = []
+    lunch_extra_list = []
+    rules_map = roster_rules_config()
     if "DAKA clocks" in days.columns or "Lunch" in days.columns:
         lunch_labels = []
         for _, row in days.iterrows():
             lbl, mins = _lunch_cell(row)
             lunch_labels.append(lbl)
             lunch_mins_list.append(mins)
+            lunch_extra_list.append(extra_lunch_minutes(row.get("Chosen shop"), row.get("Roster cell"), rules_by_shop=rules_map))
         after = "工時" if "工時" in shown.columns else "下班"
         at = shown.columns.get_loc(after) + 1 if after in shown.columns else len(shown.columns)
         shown.insert(at, "午膳", lunch_labels)
@@ -69,6 +72,7 @@ def style_days(days):
 
     lunch_limit = lunch_alert_minutes()
     lunch_by_idx = dict(zip(shown.index, lunch_mins_list)) if lunch_mins_list else {}
+    lunch_extra_by_idx = dict(zip(shown.index, lunch_extra_list)) if lunch_extra_list else {}
 
     def _number(value):
         try:
@@ -91,7 +95,7 @@ def style_days(days):
             styles[index["下班"]] = red
         elif "下班" in index and _number(row.get("加班")) > 0:
             styles[index["下班"]] = blue
-        if "午膳" in index and lunch_by_idx.get(row.name, 0) > lunch_limit:
+        if "午膳" in index and lunch_by_idx.get(row.name, 0) > (lunch_limit + lunch_extra_by_idx.get(row.name, 0)):
             styles[index["午膳"]] = red
         return styles
 

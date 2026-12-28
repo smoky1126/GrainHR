@@ -26,6 +26,7 @@ from payroll.core.names import _office_names, chinese, match_roster_name
 from payroll.core.settings import code_for_shop, frozen_status, locations, name_aliases, shop_label
 from payroll.roster.store import (
     bulk_upsert_shifts,
+    effective_shift_hours,
     is_leave_text,
     load_month_shifts,
     load_office_schedule_config,
@@ -1259,7 +1260,10 @@ def format_whatsapp_shop_week(shop_code, week_dates, shifts, *, balances=None, r
         name = row.get("roster_name") or emp
         name_by_emp[emp] = name
         legs = parse_shift_legs(row)
-        day_h_tot = round(shift_hours(txt, row.get("split_end") or ""), 2)
+        day_h_tot = round(
+            effective_shift_hours(txt, shop_code=shop or shop_code, split_end=row.get("split_end") or "", rules_by_shop=rules_by_shop),
+            2,
+        )
         day_h_str = f" ({int(day_h_tot)}h)" if day_h_tot == int(day_h_tot) else f" ({day_h_tot:g}h)"
         if len(legs) >= 2:
             if any(ls == shop_code for ls, _, _ in legs):

@@ -127,7 +127,7 @@ def _minutes(value):
 
 
 def _lunch_info(row, limit=None):
-    from payroll.attendance.daka import is_office_shift, lunch_span
+    from payroll.attendance.daka import extra_lunch_minutes, is_office_shift, lunch_span
 
     if limit is None:
         limit = lunch_alert_minutes()
@@ -149,7 +149,8 @@ def _lunch_info(row, limit=None):
             l_out, l_in = [part.strip() for part in lunch_text.split("–", 1)]
         else:
             l_out, l_in, mins = "", "", 0
-    return l_out, l_in, mins, mins > limit
+    extra_m = extra_lunch_minutes(row.get("Chosen shop"), row.get("Roster cell"))
+    return l_out, l_in, mins, mins > (limit + extra_m)
 
 
 def _analyze_frame(frame, day):

@@ -448,6 +448,64 @@ def shift_ot_delta(shift_text, *, shop_code="", split_end="", rules_by_shop=None
     return round(hrs - float(standard_hours or HOUR_STANDARD), 2)
 
 
+def shift_extra_lunch_minutes(shift_text, *, shop_code="", split_end="", rules_by_shop=None, standard_hours=HOUR_STANDARD):
+    """Extra authorized lunch minutes when a shift's raw span exceeds `HOUR_STANDARD + ot_delta_override`
+    (e.g. a 9.75h shift with `ot_delta_override = 0.0` includes +15 mins extra lunch -> 9.5h net work)."""
+    text = str(shift_text or "").strip()
+    if not text or is_leave_text(text) or split_end:
+        return 0
+    canon = normalize_shift_text(text)
+    raw_h = shift_hours(canon)
+    std_h = float(standard_hours or HOUR_STANDARD)
+    if raw_h <= std_h:
+        return 0
+    rule_map = rules_by_shop if isinstance(rules_by_shop, dict) else roster_rules_config()
+    rule = (rule_map or {}).get(str(shop_code or "").strip()) or {}
+    override_delta = None
+    overrides = rule.get("ot_delta_overrides") or {}
+    if isinstance(overrides, dict):
+        for key, val in overrides.items():
+            if normalize_shift_text(key) == canon:
+                try:
+                    override_delta = float(val)
+                except (TypeError, ValueError):
+                    pass
+                break
+    if override_delta is None:
+        for slot_key in ("weekday_slots", "sat_slots", "sun_slots", "ph_slots", "comp_shifts"):
+            for slot in rule.get(slot_key) or []:
+                if isinstance(slot, dict) and slot.get("ot_delta_override") is not None:
+                    if normalize_shift_text(slot.get("time") or "") == canon:
+                        try:
+                            override_delta = float(slot["ot_delta_override"])
+                        except (TypeError, ValueError):
+                            pass
+                        break
+            if override_delta is not None:
+                break
+    if override_delta is None:
+        return 0
+    net_h = std_h + override_delta
+    if raw_h > net_h:
+        return int(round((raw_h - net_h) * 60))
+    return 0
+
+
+def effective_shift_hours(shift_text, *, shop_code="", split_end="", rules_by_shop=None, standard_hours=HOUR_STANDARD):
+    """Net scheduled working hours after deducting any configured extra lunch break (e.g. 9.75h span - 15m extra lunch = 9.5h)."""
+    raw_h = shift_hours(shift_text, split_end)
+    if raw_h <= 0:
+        return 0.0
+    extra_mins = shift_extra_lunch_minutes(
+        shift_text,
+        shop_code=shop_code,
+        split_end=split_end,
+        rules_by_shop=rules_by_shop,
+        standard_hours=standard_hours,
+    )
+    return round(max(0.0, raw_h - extra_mins / 60.0), 2)
+
+
 def month_weeks(year, month):
     """Return list of Monday-aligned 7-day weeks covering the month: [[date|None, ...], ...]."""
     first = date(int(year), int(month), 1)
