@@ -23,6 +23,22 @@ def _month_label(key):
     state = "已出糧" if is_issued(key) else "進行中"
     return f"{year}年{int(month)}月 · {state}"
 
+def ensure_month_state():
+    """Silently initialize `payroll-month` in session state without rendering sidebar controls."""
+    if DEMO:
+        st.session_state["payroll-month"] = "2026-10"
+        return "2026-10"
+    from app.state import month_choices
+    options, suggested = month_choices()
+    if not options:
+        return suggested
+    ordered = list(reversed(options))
+    current = st.session_state.get("payroll-month")
+    if current not in ordered:
+        st.session_state["payroll-month"] = suggested if suggested in ordered else ordered[0]
+    return st.session_state["payroll-month"]
+
+
 def choose_month():
     """One month box: always opens on the current active month (newest-first list),
     keeping manual picks within the current browser session."""
@@ -372,21 +388,23 @@ def cached_step_status(info, draft=None, staff=None, table=None, slips_ready=Non
 
 def _context(steps=False, edit=False, payroll=True, build=True):
     inject()
-    show_logo()
-    if DEMO:
-        st.info("示範模式：資料為十月副本，改動不影響真實資料。", icon=":material/science:")
-    info = parse_month(_month_key(steps))
     from app.auth import active_user
     from payroll.core.history import is_issued
     from payroll.core.settings import role_for
     who = active_user()
     role = role_for(who)
+    is_scoped_mgr = role == "roster_manager"
+    if not is_scoped_mgr:
+        show_logo()
+    if DEMO:
+        st.info("示範模式：資料為十月副本，改動不影響真實資料。", icon=":material/science:")
+    info = parse_month(_month_key(steps))
     issued = is_issued(info["key"])
     readonly = issued
-    if issued:
+    if issued and not is_scoped_mgr:
         st.info("這個月已出糧，只供查看及下載，不會重新計算。", icon=":material/lock:")
     from payroll.core.timing import step
-    if not DEMO:
+    if not DEMO and not is_scoped_mgr:
         import time as _time
         now_t = _time.monotonic()
         last_ensured = st.session_state.get("_ensured_month")
@@ -408,7 +426,7 @@ def _context(steps=False, edit=False, payroll=True, build=True):
     if steps:
         slips_ready = bool(st.session_state.get("slips_ready"))
         cached_step_status(info, draft, staff, table, slips_ready=slips_ready)
-    if not DEMO:
+    if not DEMO and not is_scoped_mgr:
         from app.drive_health import notice
         from app.freshness import offer
         from payroll.core.timing import step as timed
@@ -417,15 +435,16 @@ def _context(steps=False, edit=False, payroll=True, build=True):
             st.warning(text, icon=":material/cloud_off:")
         with timed("freshness"):
             offer(info["key"])
-    from html import escape
-    from payroll.core.settings import app_version, display_name
-    roles = {"admin": "管理員", "hr": "HR"}
-    st.sidebar.markdown(
-        f'<div class="gh-footer">GrainHR v{escape(str(app_version()))} · '
-        f'{escape(str(display_name(who)))}（{escape(roles.get(role, "HR"))}）</div>',
-        unsafe_allow_html=True,
-    )
-    if edit and DEMO:
+    if not is_scoped_mgr:
+        from html import escape
+        from payroll.core.settings import app_version, display_name
+        roles = {"admin": "管理員", "hr": "HR"}
+        st.sidebar.markdown(
+            f'<div class="gh-footer">GrainHR v{escape(str(app_version()))} · '
+            f'{escape(str(display_name(who)))}（{escape(roles.get(role, "HR"))}）</div>',
+            unsafe_allow_html=True,
+        )
+    if edit and DEMO and not is_scoped_mgr:
         with st.sidebar:
             if st.button("重設示範", width="stretch"):
                 from payroll.setup.demo import build_demo

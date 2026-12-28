@@ -28,6 +28,10 @@ from payroll.roster.history import compute_retail_balances
 from payroll.roster.image import (
     render_all_shops_overview_jpeg,
     render_all_shops_overview_pdf,
+    render_monthly_leave_calendar_jpeg,
+    render_monthly_leave_calendar_pdf,
+    render_monthly_roster_jpeg,
+    render_monthly_roster_pdf,
     render_roster_week_jpeg,
 )
 from payroll.roster.io import (
@@ -435,6 +439,12 @@ def page_roster():
 
     info, _readonly, _draft, staff_df, _table = _context(payroll=False)
 
+    if is_scoped_mgr:
+        from app.views.roster_mobile import render_scoped_manager_roster
+
+        render_scoped_manager_roster(mgr_shops, staff_df, info)
+        return
+
     # Default to NEXT WEEK (Mon..Sun)
     if "roster-monday" not in st.session_state:
         st.session_state["roster-monday"] = next_week_monday().isoformat()
@@ -764,8 +774,62 @@ def page_roster():
                     on_click="ignore",
                     key=f"mom-dl-pdf-{group_slug}-{monday.isoformat()}",
                 )
-            # 1-Click Monthly Google-Sheet-Ready Excel Template Generator (especially for 3/F factory shops)
+            # Full-Month Roster & HR Rest-Day Calendar Exports + Blank Monthly Template (for any focused shop!)
             if not is_scoped_mgr and pool in {"production", "retail"} and focus_shop:
+                with st.container(border=True):
+                    f_shop_name = shop_label(focus_shop) or focus_shop
+                    m_y, m_m = primary_info["year"], primary_info["month"]
+                    st.caption(f"🗓️ **{f_shop_name} · {m_y}年{m_m}月 全月更表 & HR 休假月曆**")
+                    m_inc_pt = st.toggle(
+                        "休假月曆包含兼職 (PT)",
+                        value=False,
+                        key=f"hr-cal-pt-{group_slug}-{focus_shop}",
+                    )
+                    m_ppl = active_staff_roster(
+                        staff_df, ref_year=m_y, ref_month=m_m, lookback_months=3, week_start=date(m_y, m_m, 1)
+                    )
+                    m_ppl_shop = [p for p in m_ppl if p["pool"] == pool]
+                    mc1, mc2, mc3, mc4 = st.columns(4)
+                    mc1.download_button(
+                        "📄 全月更表 (PDF)",
+                        data=lambda: render_monthly_roster_pdf(m_y, m_m, focus_shop, m_ppl_shop, month_shifts),
+                        file_name=f"{f_shop_name}_{m_y}年{m_m:02d}月_全月更表.pdf",
+                        mime="application/pdf",
+                        width="stretch",
+                        on_click="ignore",
+                        key=f"hr-mpdf-{focus_shop}-{m_y}-{m_m}",
+                    )
+                    mc2.download_button(
+                        "🖼️ 全月更表 (JPEG)",
+                        data=lambda: render_monthly_roster_jpeg(m_y, m_m, focus_shop, m_ppl_shop, month_shifts),
+                        file_name=f"{f_shop_name}_{m_y}年{m_m:02d}月_全月更表.jpg",
+                        mime="image/jpeg",
+                        width="stretch",
+                        on_click="ignore",
+                        key=f"hr-mjpg-{focus_shop}-{m_y}-{m_m}",
+                    )
+                    mc3.download_button(
+                        "🏖️ 休假月曆 (PDF)",
+                        data=lambda: render_monthly_leave_calendar_pdf(
+                            m_y, m_m, focus_shop, m_ppl_shop, month_shifts, include_pt=m_inc_pt
+                        ),
+                        file_name=f"{f_shop_name}_{m_y}年{m_m:02d}月_休假月曆.pdf",
+                        mime="application/pdf",
+                        width="stretch",
+                        on_click="ignore",
+                        key=f"hr-hpdf-{focus_shop}-{m_y}-{m_m}-{m_inc_pt}",
+                    )
+                    mc4.download_button(
+                        "🖼️ 休假月曆 (JPEG)",
+                        data=lambda: render_monthly_leave_calendar_jpeg(
+                            m_y, m_m, focus_shop, m_ppl_shop, month_shifts, include_pt=m_inc_pt
+                        ),
+                        file_name=f"{f_shop_name}_{m_y}年{m_m:02d}月_休假月曆.jpg",
+                        mime="image/jpeg",
+                        width="stretch",
+                        on_click="ignore",
+                        key=f"hr-hjpg-{focus_shop}-{m_y}-{m_m}-{m_inc_pt}",
+                    )
                 with st.container(border=True):
                     st.caption(f"📅 **產生月度空白更表範本（Google Sheets 格式）** — 自動更新日期、標示香港公眾假期，並只載入最新在職全職及兼職同事：")
                     t_c1, t_c2, t_c3 = st.columns([1, 1, 2], vertical_alignment="bottom")

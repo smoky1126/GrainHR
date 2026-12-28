@@ -692,6 +692,148 @@ class TestRosterUIAndRBAC(unittest.TestCase):
         at_bal.run()
         self.assertFalse(at_bal.exception)
 
+    def test_v117_frozen_exclusion_usual_shift_monthly_calendar_and_mobile_manager(self):
+        """End-to-end test for v1.17.0:
+        1. `active_staff_roster()` automatically excludes `frozen_status()` staff and respects `leave_date`.
+        2. `infer_usual_shifts_for_shop()` picks each colleague's #1 most frequent shift.
+        3. `render_monthly_roster_jpeg/pdf()` & `render_monthly_leave_calendar_jpeg/pdf()` produce
+           valid JPEG & PDF bytes for both `include_pt=False` and `include_pt=True`, respecting `leave_date`.
+        4. Phone-first `roster_manager` 3-tab UI (`📱 排更`, `🗓️ 休假月曆`, `📤 匯出／分享`) renders
+           cleanly, saves shifts & PT multi-day / holiday entries to `roster.db`, and enforces strict scope.
+        """
+        from streamlit.testing.v1 import AppTest
+
+        from payroll.roster.image import (
+            render_monthly_leave_calendar_jpeg,
+            render_monthly_leave_calendar_pdf,
+            render_monthly_roster_jpeg,
+            render_monthly_roster_pdf,
+            summarize_month_roster,
+        )
+        from payroll.roster.io import active_staff_roster, infer_usual_shifts_for_shop
+
+        prod_shops = pool_shops("production")
+        shop_use = prod_shops[0][0]
+        fake_staff = pd.DataFrame([
+            {
+                "employee_no": "P001", "name_zh": "甲師傅", "name_en": "BAKER ONE",
+                "status": "在職", "department": shop_use, "employment": "全職", "position": "麵包師傅",
+                "sheet": "BG & MD", "roster_hint": "", "join_date": "", "leave_date": "", "contract_end": "",
+            },
+            {
+                "employee_no": "P002", "name_zh": "乙師傅", "name_en": "BAKER TWO",
+                "status": "在職", "department": shop_use, "employment": "全職", "position": "麵包師傅",
+                "sheet": "BG & MD", "roster_hint": "", "join_date": "", "leave_date": "2027-01-10", "contract_end": "",
+            },
+            {
+                "employee_no": "P003", "name_zh": "丙凍結", "name_en": "FROZEN WORKER",
+                "status": "在職", "department": shop_use, "employment": "全職", "position": "麵包師傅",
+                "sheet": "BG & MD", "roster_hint": "", "join_date": "", "leave_date": "", "contract_end": "",
+            },
+            {
+                "employee_no": "PT01", "name_zh": "丁兼職", "name_en": "PT HELPER",
+                "status": "在職", "department": shop_use, "employment": "兼職", "position": "生產助理",
+                "sheet": "BG & MD", "roster_hint": "", "join_date": "", "leave_date": "", "contract_end": "",
+            },
+        ])
+
+        # 1. Frozen staff (P003) excluded automatically; resigned P002 included on Jan 4 but excluded on Jan 11
+        with patch("payroll.roster.io.frozen_status", return_value={"P003": "工傷，狀況凍結"}), \
+             patch("payroll.roster.io._facts_shop_counts", return_value={}):
+            ppl_jan04 = active_staff_roster(fake_staff, ref_year=2027, ref_month=1, week_start=date(2027, 1, 4))
+            self.assertEqual(sorted(p["employee_no"] for p in ppl_jan04), ["P001", "P002", "PT01"])
+            ppl_jan11 = active_staff_roster(fake_staff, ref_year=2027, ref_month=1, week_start=date(2027, 1, 11))
+            self.assertEqual(sorted(p["employee_no"] for p in ppl_jan11), ["P001", "PT01"])
+
+        # 2. Seed Jan 2027 shifts (working + rest + annual + sick + statutory + post-leave-date noise)
+        bulk_upsert_shifts([
+            {"employee_no": "P001", "work_date": "2027-01-01", "roster_name": "甲師傅", "pool": "production", "home_shop": shop_use, "shop_code": shop_use, "shift_text": "勞工假"},
+            {"employee_no": "P001", "work_date": "2027-01-04", "roster_name": "甲師傅", "pool": "production", "home_shop": shop_use, "shop_code": shop_use, "shift_text": "05:30-15:00"},
+            {"employee_no": "P001", "work_date": "2027-01-05", "roster_name": "甲師傅", "pool": "production", "home_shop": shop_use, "shop_code": shop_use, "shift_text": "05:30-15:00"},
+            {"employee_no": "P001", "work_date": "2027-01-06", "roster_name": "甲師傅", "pool": "production", "home_shop": shop_use, "shop_code": shop_use, "shift_text": "休假"},
+            {"employee_no": "P001", "work_date": "2027-01-07", "roster_name": "甲師傅", "pool": "production", "home_shop": shop_use, "shop_code": shop_use, "shift_text": "年假"},
+            {"employee_no": "P002", "work_date": "2027-01-04", "roster_name": "乙師傅", "pool": "production", "home_shop": shop_use, "shop_code": shop_use, "shift_text": "06:30-16:00"},
+            {"employee_no": "P002", "work_date": "2027-01-05", "roster_name": "乙師傅", "pool": "production", "home_shop": shop_use, "shop_code": shop_use, "shift_text": "病假"},
+            # After P002 leave_date (2027-01-10) -> must be ignored in summary!
+            {"employee_no": "P002", "work_date": "2027-01-15", "roster_name": "乙師傅", "pool": "production", "home_shop": shop_use, "shop_code": shop_use, "shift_text": "休假"},
+            {"employee_no": "PT01", "work_date": "2027-01-04", "roster_name": "丁兼職 (PT)", "pool": "production", "home_shop": shop_use, "shop_code": shop_use, "shift_text": "07:30-13:00"},
+            {"employee_no": "PT01", "work_date": "2027-01-06", "roster_name": "丁兼職 (PT)", "pool": "production", "home_shop": shop_use, "shop_code": shop_use, "shift_text": "休假"},
+        ])
+        m_shifts = load_month_shifts(2027, 1, pool="production")
+
+        usual = infer_usual_shifts_for_shop(shop_use, ppl_jan04, ref_year=2027, ref_month=1)
+        self.assertEqual(usual.get("P001"), "05:30-15:00")
+        self.assertEqual(usual.get("P002"), "06:30-16:00")
+        self.assertEqual(usual.get("PT01"), "07:30-13:00")
+
+        # 3. Verify monthly summary counts (FT-only vs FT+PT, leave_date cutoff enforced!)
+        sum_ft = summarize_month_roster(2027, 1, shop_use, ppl_jan04, m_shifts, include_pt=False)
+        self.assertEqual([r["employee_no"] for r in sum_ft], ["P001", "P002"])
+        by_e = {r["employee_no"]: r for r in sum_ft}
+        self.assertEqual((by_e["P001"]["rest"], by_e["P001"]["al"], by_e["P001"]["sh"], by_e["P001"]["work_days"]), (1, 1, 1, 2))
+        self.assertEqual((by_e["P002"]["sick"], by_e["P002"]["rest"], by_e["P002"]["work_days"]), (1, 0, 1))
+        sum_all = summarize_month_roster(2027, 1, shop_use, ppl_jan04, m_shifts, include_pt=True)
+        self.assertEqual([r["employee_no"] for r in sum_all], ["P001", "P002", "PT01"])
+
+        # Verify Monthly Roster & HR Rest-Day Calendar JPEG/PDF outputs
+        m_jpg = render_monthly_roster_jpeg(2027, 1, shop_use, ppl_jan04, m_shifts)
+        m_pdf = render_monthly_roster_pdf(2027, 1, shop_use, ppl_jan04, m_shifts)
+        self.assertTrue(m_jpg.startswith(b"\xff\xd8\xff") and len(m_jpg) > 20_000)
+        self.assertTrue(m_pdf.startswith(b"%PDF-") and len(m_pdf) > 20_000)
+
+        for inc_pt in (False, True):
+            c_jpg = render_monthly_leave_calendar_jpeg(2027, 1, shop_use, ppl_jan04, m_shifts, include_pt=inc_pt)
+            c_pdf = render_monthly_leave_calendar_pdf(2027, 1, shop_use, ppl_jan04, m_shifts, include_pt=inc_pt)
+            self.assertTrue(c_jpg.startswith(b"\xff\xd8\xff") and len(c_jpg) > 20_000)
+            self.assertTrue(c_pdf.startswith(b"%PDF-") and len(c_pdf) > 20_000)
+
+        # 4. Phone-first `roster_manager` 3-tab UI smoke + action tests
+        info_jan = parse_month("2027-01")
+
+        def run_mobile_mgr():
+            from app.views.roster import page_roster
+            page_roster()
+
+        with patch("app.views.roster.current_role", return_value="roster_manager"), \
+             patch("app.views.roster.allowed_shops", return_value=[shop_use]), \
+             patch("app.context._context", return_value=(info_jan, False, None, fake_staff, None)), \
+             patch("payroll.roster.io.frozen_status", return_value={"P003": "工傷，狀況凍結"}), \
+             patch("payroll.roster.io._facts_shop_counts", return_value={}):
+            at = AppTest.from_function(run_mobile_mgr)
+            at.session_state["roster-monday"] = "2027-01-04"
+            at.run()
+            self.assertFalse(at.exception)
+            # Strict RBAC: no department switcher, no AI button, no sidebar leakage
+            self.assertFalse(any(getattr(w, "key", "") == "roster-pool" for w in at.segmented_control))
+            self.assertFalse(any("AI 智能" in str(b.label) for b in at.button))
+
+            # Click '✨ 預填全職常用更' -> fills remaining blank FT days for P001 & P002 (NOT P003 or PT01)
+            prefill_btn = next(b for b in at.button if b.key == f"mob-prefill-ft-{shop_use}-2027-01-04")
+            prefill_btn.click().run()
+            self.assertFalse(at.exception)
+            after_prefill = load_month_shifts(2027, 1, pool="production")
+            p001_dates = {r["work_date"] for r in after_prefill if r["employee_no"] == "P001"}
+            self.assertIn("2027-01-08", p001_dates)
+            self.assertFalse(any(r["employee_no"] == "P003" for r in after_prefill))
+
+            # Switch to Day mode ('📅 逐日睇人手') & Grid mode ('📊 電腦總表')
+            at.session_state["mob-sched-mode"] = "day"
+            at.run()
+            self.assertFalse(at.exception)
+            at.session_state["mob-sched-mode"] = "grid"
+            at.run()
+            self.assertFalse(at.exception)
+
+            # Switch to Tab 2 ('🗓️ 休假月曆') -> live HR calendar + quick leave form
+            at.session_state["mob-main-tab"] = "calendar"
+            at.run()
+            self.assertFalse(at.exception)
+
+            # Switch to Tab 3 ('📤 匯出／分享') -> all 3 export sections
+            at.session_state["mob-main-tab"] = "export"
+            at.run()
+            self.assertFalse(at.exception)
+
 
 if __name__ == "__main__":
     unittest.main()

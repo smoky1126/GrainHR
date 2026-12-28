@@ -23,7 +23,7 @@ from payroll.core.config import home as payroll_home
 from payroll.core.config import roster_sources
 from payroll.core.holidays import holiday_days
 from payroll.core.names import _office_names, chinese, match_roster_name
-from payroll.core.settings import code_for_shop, locations, name_aliases, shop_label
+from payroll.core.settings import code_for_shop, frozen_status, locations, name_aliases, shop_label
 from payroll.roster.store import (
     bulk_upsert_shifts,
     is_leave_text,
@@ -31,6 +31,7 @@ from payroll.roster.store import (
     load_office_schedule_config,
     load_shifts,
     month_weeks,
+    normalize_shift_text,
     parse_shift_legs,
     pool_for_shop,
     pool_for_staff,
@@ -179,15 +180,17 @@ def _facts_shop_counts(year, month, lookback=3):
 
 def active_staff_roster(staff_df=None, *, ref_year=None, ref_month=None, lookback_months=3, week_start=None):
     """Return active staff list for the target week (staff with a future `leave_date >= week_start`
-    are KEPT until their last working day; staff who already left before `week_start` are excluded)."""
+    are KEPT until their last working day; staff who already left before `week_start` or who are in
+    `company.toml [people].frozen_status` are excluded)."""
     if staff_df is None:
         staff_df = load_staff()
     as_of = week_start if isinstance(week_start, date) else date.today()
+    frozen_emps = set(frozen_status().keys())
     people = []
     seen = set()
     for _, rec in staff_df.iterrows():
         emp = _text(rec.get("employee_no"))
-        if not emp or emp in seen:
+        if not emp or emp in seen or emp in frozen_emps:
             continue
         status = _text(rec.get("status"))
         leave_dt = _as_date(rec.get("leave_date"))
@@ -314,6 +317,174 @@ def active_staff_roster(staff_df=None, *, ref_year=None, ref_month=None, lookbac
 
     people.sort(key=lambda p: (p["pool"], p["home_shop"], p["is_pt"], p["employee_no"]))
     return people
+
+
+_USUAL_SHIFT_CACHE = {}
+
+
+def _facts_shift_counts(shop_code, year, month, lookback=3):
+    """Weighted {raw_name: Counter({'HH:MM-HH:MM': weight})} for `shop_code` from recent daily_facts.xlsx."""
+    base = payroll_home() / "months"
+    months = _recent_months(year, month, lookback)
+    stamps = []
+    paths = []
+    for idx, (y, m) in enumerate(months):
+        p = base / f"{y:04d}_{m:02d}" / "_system" / "daily_facts.xlsx"
+        weight = max(1, lookback - idx)
+        try:
+            st_info = p.stat()
+            stamps.append((str(p), st_info.st_mtime_ns, st_info.st_size))
+            paths.append((p, weight))
+        except OSError:
+            stamps.append((str(p), 0, 0))
+    cache_key = ("facts", str(base), shop_code, year, month, lookback)
+    cached = _USUAL_SHIFT_CACHE.get(cache_key)
+    if cached and cached["stamps"] == stamps:
+        return cached["counts"]
+
+    counts = {}
+    for p, weight in paths:
+        try:
+            df = pd.read_excel(p, engine="openpyxl")
+        except Exception:
+            continue
+        if not {"name", "shop", "roster"} <= set(df.columns):
+            continue
+        for name_v, shop_v, roster_v in zip(df["name"], df["shop"], df["roster"]):
+            if str(shop_v or "").strip() != shop_code:
+                continue
+            name = str(name_v or "").strip()
+            roster = str(roster_v or "").strip()
+            if not name or not roster or roster.lower() == "nan" or is_leave_text(roster) or "/" in roster:
+                continue
+            sm = _SHIFT_RE.search(roster)
+            if not sm:
+                continue
+            canon = normalize_shift_text(sm.group(1))
+            counts.setdefault(name, Counter())[canon] += weight
+
+    _USUAL_SHIFT_CACHE[cache_key] = {"stamps": stamps, "counts": counts}
+    return counts
+
+
+def _inbox_shift_counts(shop_code, year, month, lookback=2):
+    """Fallback {raw_name: Counter({'HH:MM-HH:MM': weight})} from recent roster_inbox Excel files for `shop_code`."""
+    from payroll.core.config import parse_month
+
+    roots = roster_copy_dirs()
+    pattern = next((pat for _f, pat, sc in roster_sources() if sc == shop_code), "")
+    if not roots or not pattern:
+        return {}
+    months = _recent_months(year, month, lookback)
+    files = []
+    stamps = []
+    for idx, (y, m) in enumerate(months):
+        info = parse_month(f"{y:04d}-{m:02d}")
+        fname = pattern.format(year=y, mon=info["month_token"])
+        chosen = locate_roster(shop_code, fname, roots)
+        if chosen is not None and chosen.exists():
+            try:
+                st_info = chosen.stat()
+                stamps.append((str(chosen), st_info.st_mtime_ns, st_info.st_size))
+                files.append((chosen, info["sheet"], max(1, lookback - idx)))
+            except OSError:
+                continue
+    cache_key = ("inbox", shop_code, year, month, lookback)
+    cached = _USUAL_SHIFT_CACHE.get(cache_key)
+    if cached and cached["stamps"] == stamps:
+        return cached["counts"]
+
+    counts = {}
+    for path, sheet_name, weight in files:
+        try:
+            rows = _read_google_cells_reliable(path, sheet_name, shop_code, retries=2, delay_s=0.2)
+        except Exception:
+            continue
+        for r in rows or []:
+            nm = str(r.get("name") or "").strip()
+            rtxt = str(r.get("roster") or "").strip()
+            if not nm or not rtxt or is_leave_text(rtxt) or "/" in rtxt:
+                continue
+            sm = _SHIFT_RE.search(rtxt)
+            if not sm:
+                continue
+            canon = normalize_shift_text(sm.group(1))
+            counts.setdefault(nm, Counter())[canon] += weight
+
+    _USUAL_SHIFT_CACHE[cache_key] = {"stamps": stamps, "counts": counts}
+    return counts
+
+
+def infer_usual_shifts_for_shop(shop_code, people, *, ref_year=None, ref_month=None, lookback_months=2):
+    """Return `{employee_no: 'HH:MM-HH:MM'}` for each person's most frequent working shift at `shop_code`.
+
+    Checks recent `roster.db` shifts first, then fills missing staff from recent `daily_facts.xlsx`
+    and `roster_inbox` Excel files so phone quick-fill buttons work even on Month 1 after migration.
+    """
+    if not shop_code or not people:
+        return {}
+    today = date.today()
+    y = int(ref_year or today.year)
+    m = int(ref_month or today.month)
+    ref_dt = date(y, m, 1)
+    emp_set = {p["employee_no"] for p in people if p.get("employee_no")}
+    usual = {}
+
+    # 1. Recent roster.db shifts (last ~90 days + current month)
+    try:
+        db_rows = load_shifts(
+            (ref_dt - timedelta(days=90)).isoformat(),
+            (ref_dt + timedelta(days=45)).isoformat(),
+            shop_code=shop_code,
+        )
+    except Exception:
+        db_rows = []
+    db_counts = {}
+    for r in db_rows:
+        emp = str(r.get("employee_no") or "").strip()
+        txt = str(r.get("shift_text") or "").strip()
+        if emp not in emp_set or not txt or is_leave_text(txt) or r.get("split_shop"):
+            continue
+        sm = _SHIFT_RE.search(txt)
+        if sm:
+            db_counts.setdefault(emp, Counter())[normalize_shift_text(sm.group(1))] += 1
+    for emp, cnt in db_counts.items():
+        if cnt:
+            usual[emp] = cnt.most_common(1)[0][0]
+
+    missing = [p for p in people if p.get("employee_no") and p["employee_no"] not in usual]
+    if not missing:
+        return usual
+
+    aliases = name_aliases()
+
+    # 2. Fallback to recent daily_facts.xlsx
+    facts_raw = _facts_shift_counts(shop_code, y, m, lookback=max(2, int(lookback_months)))
+    if facts_raw:
+        facts_emp = {}
+        for raw_nm, cnt in facts_raw.items():
+            matched = _match_person(raw_nm, missing, aliases)
+            if matched is not None:
+                facts_emp.setdefault(matched["employee_no"], Counter()).update(cnt)
+        for emp, cnt in facts_emp.items():
+            if emp not in usual and cnt:
+                usual[emp] = cnt.most_common(1)[0][0]
+
+    # 3. Fallback to recent roster_inbox workbook (captures PTs / fresh months before payroll run)
+    missing = [p for p in people if p.get("employee_no") and p["employee_no"] not in usual]
+    if missing:
+        inbox_raw = _inbox_shift_counts(shop_code, y, m, lookback=max(2, int(lookback_months)))
+        if inbox_raw:
+            inbox_emp = {}
+            for raw_nm, cnt in inbox_raw.items():
+                matched = _match_person(raw_nm, missing, aliases)
+                if matched is not None:
+                    inbox_emp.setdefault(matched["employee_no"], Counter()).update(cnt)
+            for emp, cnt in inbox_emp.items():
+                if emp not in usual and cnt:
+                    usual[emp] = cnt.most_common(1)[0][0]
+
+    return usual
 
 
 def full_week_dates(monday):

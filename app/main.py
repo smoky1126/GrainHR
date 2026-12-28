@@ -108,18 +108,29 @@ def main():
     started = time.perf_counter()
     try:
         st.set_page_config(page_title="GrainHR", page_icon=":material/bakery_dining:", layout="wide")
+        from app.access import current_role
         from app.auth import allow_sign_in
         if not allow_sign_in():
             return
-        page = st.navigation(_pages(), expanded=True)
+        is_scoped_mgr = current_role() == "roster_manager"
+        page = (
+            st.navigation(_pages(), position="hidden")
+            if is_scoped_mgr
+            else st.navigation(_pages(), expanded=True)
+        )
         st.session_state["grainhr-page"] = getattr(page, "title", "") or ""
         restart_notice()
         from payroll.core.timing import step
-        from app.context import choose_month
-        with step("month"):
-            choose_month()
-        with step("presence"):
-            _who_is_here()
+        if is_scoped_mgr:
+            from app.context import ensure_month_state
+            with step("month"):
+                ensure_month_state()
+        else:
+            from app.context import choose_month
+            with step("month"):
+                choose_month()
+            with step("presence"):
+                _who_is_here()
         try:
             _run_page(page)
         except SystemExit as error:
