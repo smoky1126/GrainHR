@@ -834,6 +834,21 @@ class TestRosterUIAndRBAC(unittest.TestCase):
             at.run()
             self.assertFalse(at.exception)
 
+        # Admin/HR 1-click Manager View Preview renders exact mobile UI & exits cleanly
+        with patch("app.views.roster.current_role", return_value="admin"), \
+             patch("app.context._context", return_value=(info_jan, False, None, fake_staff, None)), \
+             patch("payroll.roster.io.frozen_status", return_value={"P003": "工傷，狀況凍結"}), \
+             patch("payroll.roster.io._facts_shop_counts", return_value={}):
+            at_adm = AppTest.from_function(run_mobile_mgr)
+            at_adm.session_state["roster-mgr-preview-shop"] = shop_use
+            at_adm.session_state["roster-monday"] = "2027-01-04"
+            at_adm.run()
+            self.assertFalse(at_adm.exception)
+            exit_btn = next(b for b in at_adm.button if b.key == "roster-mgr-preview-exit")
+            exit_btn.click().run()
+            self.assertFalse(at_adm.exception)
+            self.assertIsNone(at_adm.session_state["roster-mgr-preview-shop"] if "roster-mgr-preview-shop" in at_adm.session_state else None)
+
 
 if __name__ == "__main__":
     unittest.main()

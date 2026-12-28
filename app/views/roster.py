@@ -445,6 +445,21 @@ def page_roster():
         render_scoped_manager_roster(mgr_shops, staff_df, info)
         return
 
+    preview_shop = st.session_state.get("roster-mgr-preview-shop")
+    if preview_shop:
+        from app.views.roster_mobile import render_scoped_manager_roster
+
+        p_col1, p_col2 = st.columns([2.6, 1.2], vertical_alignment="center")
+        p_col1.info(
+            f"現正模擬 **{shop_label(preview_shop) or preview_shop}** 經理手機視角（所見與經理完全相同，改動會即時儲存）。",
+            title="📱 經理介面預覽模式",
+        )
+        if p_col2.button("⬅️ 結束預覽，返回管理員排班", type="primary", width="stretch", key="roster-mgr-preview-exit"):
+            st.session_state.pop("roster-mgr-preview-shop", None)
+            st.rerun()
+        render_scoped_manager_roster([preview_shop], staff_df, info)
+        return
+
     # Default to NEXT WEEK (Mon..Sun)
     if "roster-monday" not in st.session_state:
         st.session_state["roster-monday"] = next_week_monday().isoformat()
@@ -625,6 +640,12 @@ def page_roster():
             st.session_state[ai_panel_key] = not st.session_state.get(ai_panel_key, False)
             st.rerun()
         copy_type = "secondary"
+    elif pool == "production" and focus_shop:
+        b_mob, b1, b2, b3, b4 = st.columns([1.3, 1.15, 1.2, 1.15, 0.95])
+        if b_mob.button("📱 預覽經理手機介面", type="primary", width="stretch", key=f"mom-mgr-preview-{focus_shop}"):
+            st.session_state["roster-mgr-preview-shop"] = focus_shop
+            st.rerun()
+        copy_type = "secondary"
     else:
         b1, b2, b3, b4 = st.columns([1.2, 1.35, 1.25, 1.0])
         copy_type = "primary"
@@ -785,6 +806,13 @@ def page_roster():
                         value=False,
                         key=f"hr-cal-pt-{group_slug}-{focus_shop}",
                     )
+                    if st.button(
+                        f"📱 預覽 {f_shop_name} 經理手機介面",
+                        width="stretch",
+                        key=f"hr-mgr-prev-{focus_shop}",
+                    ):
+                        st.session_state["roster-mgr-preview-shop"] = focus_shop
+                        st.rerun()
                     m_ppl = active_staff_roster(
                         staff_df, ref_year=m_y, ref_month=m_m, lookback_months=3, week_start=date(m_y, m_m, 1)
                     )
