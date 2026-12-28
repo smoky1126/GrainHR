@@ -793,6 +793,7 @@ def compute_retail_balances(
                 "rest_breakdown": "兼職不計月休",
                 "had_sick_prev": False,
                 "ot_opening": 0.0,
+                "ot_close_opening": 0.0,
                 "ot_month_delta": 0.0,
                 "ot_paid_out": 0.0,
                 "ot_manual_offset": 0.0,
@@ -822,11 +823,14 @@ def compute_retail_balances(
         use_baseline = bool(bl and bl.get("as_of_date") and bl["as_of_date"] < week_start_iso)
         baseline_date = bl["as_of_date"] if use_baseline else ""
         baseline_note = bl.get("note", "") if use_baseline else ""
-        ot_opening = float(bl["balance_hours"]) if use_baseline else float(c_row.get("opening_ot_hours", 0.0))
-        ot_start_after = baseline_date if use_baseline else (
+        raw_close_ot = float(c_row.get("opening_ot_hours", 0.0))
+        ot_opening = float(bl["balance_hours"]) if use_baseline else raw_close_ot
+        history_start_after = (
             f"{close_ym[0]:04d}-{close_ym[1]:02d}-{calendar.monthrange(close_ym[0], close_ym[1])[1]:02d}"
             if close_ym else f"{primary_ym[0]:04d}-{primary_ym[1]:02d}-00"
         )
+        ot_start_after = baseline_date if use_baseline else history_start_after
+        ledger_start_after = min(ot_start_after, history_start_after)
 
         last_opening = running_rest
         last_entitlement = 0.0
@@ -877,7 +881,9 @@ def compute_retail_balances(
             running_rest = unused_rest(running_rest, ent, stat, taken_rest)
             prev_had_sick = had_sick_this_month
 
-        # 2. Build day-by-day DAKA-verified OT ledger strictly after `ot_start_after` through `week_end`
+        # 2. Build day-by-day DAKA-verified OT ledger from `ledger_start_after` through `week_end`
+        #    (includes pre-baseline days as read-only audit history so users can always see how
+        #    every staff member's +/- balance accumulated, while only counting post-baseline days!)
         ot_delta_total = 0.0
         unreviewed_count = 0
         ledger_days = []
@@ -885,23 +891,24 @@ def compute_retail_balances(
         # Union of dates present in historical shifts, current week shifts, overrides, or DAKA punches
         cand_dates = set()
         for (e_k, iso) in hist_by_emp_iso:
-            if e_k == emp and ot_start_after < iso <= cutoff_iso:
+            if e_k == emp and ledger_start_after < iso <= cutoff_iso:
                 cand_dates.add(iso)
         for (e_k, iso) in wk_db_shifts:
-            if e_k == emp and ot_start_after < iso <= week_end_iso:
+            if e_k == emp and ledger_start_after < iso <= week_end_iso:
                 cand_dates.add(iso)
         for (e_k, iso) in day_overrides:
-            if e_k == emp and ot_start_after < iso <= week_end_iso:
+            if e_k == emp and ledger_start_after < iso <= week_end_iso:
                 cand_dates.add(iso)
         if daka_index:
             zh_k = chinese(person.get("name_zh") or "")
             for iso in (daka_index.get("by_zh") or {}).get(zh_k, {}):
-                if ot_start_after < iso <= week_end_iso:
+                if ledger_start_after < iso <= week_end_iso:
                     cand_dates.add(iso)
 
         loaded_daka_months = (daka_index or {}).get("loaded_months") or set()
         for iso in sorted(cand_dates):
             in_week = iso >= week_start_iso
+            pre_bl = bool(use_baseline and iso <= baseline_date)
             s_row = wk_db_shifts.get((emp, iso)) if in_week else hist_by_emp_iso.get((emp, iso))
             st_txt = str((s_row or {}).get("shift_text") or "").strip()
             sc_txt = str((s_row or {}).get("shop_code") or person.get("home_shop") or "").strip()
@@ -929,6 +936,7 @@ def compute_retail_balances(
                 entry = {
                     "date": iso,
                     "in_current_week": in_week,
+                    "pre_baseline": pre_bl,
                     "shop_code": sc_txt,
                     "roster_text": roster_disp,
                     "daka_text": f"{din}-{dout}" if (din or dout) else "",
@@ -945,6 +953,7 @@ def compute_retail_balances(
                 entry = {
                     "date": iso,
                     "in_current_week": in_week,
+                    "pre_baseline": pre_bl,
                     "shop_code": sc_txt,
                     "roster_text": roster_disp,
                     "daka_text": ev["daka_text"],
@@ -953,13 +962,14 @@ def compute_retail_balances(
                     "daka_delta": ev["daka_delta"],
                     "effective_delta": ev["effective_delta"],
                     "status": ev["status"],
-                    "needs_review": ev["needs_review"],
+                    "needs_review": False if pre_bl else ev["needs_review"],
                     "flag_reason": ev["flag_reason"],
                 }
             else:
                 entry = {
                     "date": iso,
                     "in_current_week": in_week,
+                    "pre_baseline": pre_bl,
                     "shop_code": sc_txt,
                     "roster_text": roster_disp,
                     "daka_text": "",
@@ -973,12 +983,13 @@ def compute_retail_balances(
                 }
 
             ledger_days.append(entry)
-            if not in_week:
-                ot_delta_total += float(entry["effective_delta"] or 0.0)
-                if entry["needs_review"]:
+            if not pre_bl:
+                if not in_week:
+                    ot_delta_total += float(entry["effective_delta"] or 0.0)
+                    if entry["needs_review"]:
+                        unreviewed_count += 1
+                elif entry["needs_review"]:
                     unreviewed_count += 1
-            elif entry["needs_review"]:
-                unreviewed_count += 1
 
         # If target week crosses into the next month (e.g. Dec 28 - Jan 3), also project next month's new pool
         next_pool = None
@@ -1026,6 +1037,7 @@ def compute_retail_balances(
             "rest_breakdown": rest_breakdown,
             "had_sick_prev": bool(last_sick_flag),
             "ot_opening": _round_quarter(ot_opening),
+            "ot_close_opening": _round_quarter(raw_close_ot),
             "ot_month_delta": ot_month_delta,
             "ot_paid_out": _round_quarter(ot_paid_total),
             "ot_manual_offset": _round_quarter(manual_offset),

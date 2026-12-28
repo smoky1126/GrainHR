@@ -1196,6 +1196,8 @@ def open_balances_dialog(week_dates, pool_people, staff_df, *, pool="retail"):
             emp_order.append(emp)
             unrev = int(b.get("ot_unreviewed_count") or 0)
             bl_dt = str(b.get("ot_baseline_date") or "")
+            bl_note = str(b.get("ot_baseline_note") or "")
+            ot_detail = f"{bl_note}｜{b.get('ot_breakdown', '')}" if bl_note else str(b.get("ot_breakdown") or "")
             rows.append(
                 {
                     "同事": f"{p['display_name']} ({emp})",
@@ -1207,6 +1209,7 @@ def open_balances_dialog(week_dates, pool_people, staff_df, *, pool="retail"):
                     "手動微調(h)": float(b.get("ot_manual_offset") or 0.0),
                     "調整備註": str(b.get("ot_manual_note") or ""),
                     "最新待補鐘(h)": float(b.get("ot_balance") or 0.0),
+                    "補鐘來源說明": ot_detail,
                     "剩餘休假(日)": float(b.get("rest_remaining") or 0.0),
                     "休假計算明細": str(b.get("rest_breakdown") or ""),
                 }
@@ -1219,7 +1222,7 @@ def open_balances_dialog(week_dates, pool_people, staff_df, *, pool="retail"):
             num_rows="fixed",
             disabled=[
                 "同事", "常駐店", "基準日", "基準結餘(h)", "基準後累計(h)",
-                "待核對", "最新待補鐘(h)", "剩餘休假(日)", "休假計算明細",
+                "待核對", "最新待補鐘(h)", "補鐘來源說明", "剩餘休假(日)", "休假計算明細",
             ],
             column_config={
                 "基準結餘(h)": st.column_config.NumberColumn("基準結餘(h)", format="%+.2f"),
@@ -1327,24 +1330,105 @@ def open_balances_dialog(week_dates, pool_people, staff_df, *, pool="retail"):
 
     sel_emp = label_to_emp[picked_lbl]
     sel_b = balances.get(sel_emp) or {}
-    st.caption(f"計算明細：**{sel_b.get('ot_breakdown', '')}**")
+    bl_date_sel = str(sel_b.get("ot_baseline_date") or "")
+    bl_hrs_sel = sel_b.get("ot_baseline_hours")
+    bl_note_sel = str(sel_b.get("ot_baseline_note") or "")
+    close_open = float(sel_b.get("ot_close_opening") or 0.0)
+    close_lbl = str(sel_b.get("close_month") or "")
+    st.caption(
+        f"計算明細：**{sel_b.get('ot_breakdown', '')}**"
+        + (f"｜鎖定說明：{bl_note_sel}" if bl_note_sel else "")
+    )
 
     all_days = list(sel_b.get("ot_ledger_days") or [])
-    shown_days = [
-        d for d in all_days
-        if (not only_interesting)
-        or d.get("needs_review")
-        or d.get("status") == "confirmed"
-        or abs(float(d.get("roster_delta") or 0)) >= 0.05
-        or abs(float(d.get("effective_delta") or 0)) >= 0.05
-    ]
+    pre_days = [d for d in all_days if d.get("pre_baseline")]
+    post_days = [d for d in all_days if not d.get("pre_baseline")]
 
-    if not shown_days:
-        st.success("此同事基準後沒有任何異常或超時／補鐘紀錄。")
-        return
+    def _is_interesting(d):
+        return (
+            d.get("needs_review")
+            or d.get("status") == "confirmed"
+            or abs(float(d.get("roster_delta") or 0)) >= 0.05
+            or abs(float(d.get("daka_delta") or 0)) >= 0.05
+            or abs(float(d.get("effective_delta") or 0)) >= 0.05
+            or bool(d.get("flag_reason"))
+        )
 
     table_rows = []
-    for d in shown_days:
+    # 1. Opening carry-over from previous month close (always show if non-zero so users see where +10.5h / +2.5h came from!)
+    running = round(close_open * 4) / 4.0
+    if abs(close_open) >= 0.05:
+        table_rows.append(
+            {
+                "日期": f"{close_lbl} 結轉",
+                "分店": "—",
+                "更表班次": "上月結轉結餘",
+                "實際打卡": "—",
+                "打卡地點": "—",
+                "更表加減": 0.0,
+                "打卡建議": 0.0,
+                "採用加減": close_open,
+                "累計結餘": running,
+                "狀態": "📌 上月結轉",
+                "說明": f"來自 {close_lbl} 出糧結轉檔",
+            }
+        )
+
+    # 2. Pre-baseline historical days (full +/- audit trail leading up to the locked baseline!)
+    for d in pre_days:
+        eff_v = float(d.get("effective_delta") or 0.0)
+        running = round((running + eff_v) * 4) / 4.0
+        if only_interesting and not _is_interesting(d):
+            continue
+        raw_st = _STATUS_LABELS.get(d.get("status"), str(d.get("status") or ""))
+        table_rows.append(
+            {
+                "日期": d["date"],
+                "分店": short_shop_name(d.get("shop_code") or ""),
+                "更表班次": d.get("roster_text") or "—",
+                "實際打卡": d.get("daka_text") or "—",
+                "打卡地點": d.get("daka_places") or "—",
+                "更表加減": float(d.get("roster_delta") or 0.0),
+                "打卡建議": float(d.get("daka_delta") or 0.0),
+                "採用加減": eff_v,
+                "累計結餘": running,
+                "狀態": f"歷史・{raw_st.replace('⚠️ ', '').replace('✅ ', '')}",
+                "說明": d.get("flag_reason") or "",
+            }
+        )
+
+    # 3. Locked baseline checkpoint row (shows exact hand-off into the live locked balance!)
+    if bl_date_sel and bl_hrs_sel is not None:
+        bl_val = round(float(bl_hrs_sel) * 4) / 4.0
+        diff_vs_hist = round((bl_val - running) * 4) / 4.0
+        running = bl_val
+        note_bits = [bl_note_sel] if bl_note_sel else ["已鎖定核對基準"]
+        if abs(diff_vs_hist) >= 0.05:
+            note_bits.append(f"對數調整 {diff_vs_hist:+g}h")
+        table_rows.append(
+            {
+                "日期": f"{bl_date_sel} 🔒",
+                "分店": "—",
+                "更表班次": "🔒 核對基準鎖定",
+                "實際打卡": "—",
+                "打卡地點": "—",
+                "更表加減": 0.0,
+                "打卡建議": 0.0,
+                "採用加減": diff_vs_hist,
+                "累計結餘": running,
+                "狀態": "🔒 基準鎖定線",
+                "說明": "｜".join(note_bits),
+            }
+        )
+
+    # 4. Post-baseline live days (actually counted toward current balance & current week!)
+    shown_post = []
+    for d in post_days:
+        eff_v = float(d.get("effective_delta") or 0.0)
+        running = round((running + eff_v) * 4) / 4.0
+        if only_interesting and not _is_interesting(d):
+            continue
+        shown_post.append(d)
         st_lbl = _STATUS_LABELS.get(d.get("status"), str(d.get("status") or ""))
         if d.get("in_current_week"):
             st_lbl = f"本週・{st_lbl}"
@@ -1357,37 +1441,48 @@ def open_balances_dialog(week_dates, pool_people, staff_df, *, pool="retail"):
                 "打卡地點": d.get("daka_places") or "—",
                 "更表加減": float(d.get("roster_delta") or 0.0),
                 "打卡建議": float(d.get("daka_delta") or 0.0),
-                "採用加減": float(d.get("effective_delta") or 0.0),
+                "採用加減": eff_v,
+                "累計結餘": running,
                 "狀態": st_lbl,
                 "說明": d.get("flag_reason") or "",
             }
         )
 
+    if not table_rows:
+        st.success("此同事目前沒有任何超時／補鐘加減或打卡異常紀錄（可關閉右上角「只看有異常／加減」查看全部日子）。")
+        return
+
     st.dataframe(
         pd.DataFrame(table_rows),
         hide_index=True,
         width="stretch",
-        height=min(360, 44 + len(table_rows) * 35),
+        height=min(400, 44 + len(table_rows) * 35),
         column_config={
             "更表加減": st.column_config.NumberColumn("更表(h)", format="%+.2f"),
             "打卡建議": st.column_config.NumberColumn("打卡(h)", format="%+.2f"),
             "採用加減": st.column_config.NumberColumn("採用(h)", format="%+.2f"),
+            "累計結餘": st.column_config.NumberColumn("累計結餘(h)", format="%+.2f"),
         },
         alt="逐日更表與實際打卡補鐘對照表",
     )
 
-    # 1-click day confirmation / override bar
+    editable_days = shown_post or post_days
+    if not editable_days:
+        st.caption("目前沒有基準日之後的排班紀錄可供單日覆寫；如需修改基準日結餘，請切回「📊 全員補鐘總覽 & 基準鎖定」。")
+        return
+
+    # 1-click day confirmation / override bar (for live post-baseline days)
     with st.container(border=True):
-        st.markdown("**✏️ 單日確認／修正（儲存後永久鎖定該日補鐘，不再浮動）**")
+        st.markdown("**✏️ 單日確認／修正（僅針對基準日之後的日期，儲存後永久鎖定該日補鐘）**")
         day_opts = [
             f"{d['date']}｜更表 {float(d.get('roster_delta') or 0):+g}h｜打卡 {float(d.get('daka_delta') or 0):+g}h"
             + (f"｜{d.get('flag_reason')}" if d.get("flag_reason") else "")
-            for d in shown_days
+            for d in editable_days
         ]
         # Default to first needs_review day if present
-        def_idx = next((i for i, d in enumerate(shown_days) if d.get("needs_review")), 0)
+        def_idx = next((i for i, d in enumerate(editable_days) if d.get("needs_review")), 0)
         picked_day_lbl = st.selectbox("選擇日期", options=day_opts, index=def_idx, key=f"ledger-day-{sel_emp}-{wk_key}")
-        day_obj = shown_days[day_opts.index(picked_day_lbl)]
+        day_obj = editable_days[day_opts.index(picked_day_lbl)]
         d_iso = day_obj["date"]
 
         b1, b2, b3, b4 = st.columns([1.2, 1.2, 1.4, 1.2], vertical_alignment="bottom")

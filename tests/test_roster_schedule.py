@@ -623,12 +623,15 @@ class TestRosterUIAndRBAC(unittest.TestCase):
         self.assertEqual(res2["R99"]["ot_balance"], 2.25)
         self.assertEqual(res2["R99"]["ot_unreviewed_count"], 4)
 
-        # Lock verified baseline as of 2026-12-27 = +3.25h -> older Dec shifts ignored, unreviewed = 0!
+        # Lock verified baseline as of 2026-12-27 = +3.25h -> older Dec shifts stay visible as pre_baseline history,
+        # while live balance stays locked at 3.25h and unreviewed = 0!
         bulk_save_ot_baselines([{"employee_no": "R99", "as_of_date": "2026-12-27", "balance_hours": 3.25, "note": "核對基準"}])
         res3 = compute_ot_ledger([person], wk_dec28, historical_shifts=hist, daka_index=daka_idx, today_date=date(2026, 12, 28))
         self.assertEqual(res3["R99"]["ot_balance"], 3.25)
         self.assertEqual(res3["R99"]["ot_baseline_date"], "2026-12-27")
         self.assertEqual(res3["R99"]["ot_unreviewed_count"], 0)
+        pre_rows = [d for d in res3["R99"]["ot_ledger_days"] if d.get("pre_baseline")]
+        self.assertTrue(len(pre_rows) >= 6)
 
         # Crisp PDF/JPEG arrow format preserves quarter-hours without ambiguous dash
         txt_ot, _col_ot = _format_ot_cell((1.25, -2.75))
