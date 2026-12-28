@@ -534,6 +534,161 @@ class TestRosterUIAndRBAC(unittest.TestCase):
             self.assertFalse(any(getattr(w, "key", "") == "roster-pool" for w in at.segmented_control))
             self.assertFalse(any("AI 智能" in str(b.label) for b in at.button))
 
+    def test_v116_daka_wrong_button_ot_ledger_baselines_fuse_guard_and_office_dec(self):
+        """End-to-end test for v1.16.0:
+        1. Wrong-button DAKA recovery (`上班.2` late clock-out & `下班` morning quick re-tap) without breaking missed-in detection.
+        2. DAKA-verified `compute_ot_ledger()` with early shift swap, early-off, cross-shop cover, same-shop OT floor,
+           broken-shift guard, `ot_day_overrides` 1-click lock, and `ot_baselines` cutoff lock.
+        3. Hybrid sync FUSE guard (corrupt/transient zip raises instead of wiping Dec 1-27) + Dec 2026 Office passthrough
+           + Jan 2027 Office director exclusion & `join_date` filter.
+        4. Upgraded `open_balances_dialog()` UI smoke test & crisp `->` arrow in PDF/JPEG formatting.
+        """
+        from datetime import timedelta
+        from payroll.attendance.attendance import xiaban
+        from payroll.attendance.daka import _pair_punches
+        from payroll.roster.history import compute_ot_ledger
+        from payroll.roster.image import _format_ot_cell
+        from payroll.roster.io import build_hybrid_shop_workbook, build_shop_workbook_bytes
+        from payroll.roster.store import bulk_save_ot_baselines, upsert_ot_day_override
+
+        # 1. Wrong-button DAKA recovery in _pair_punches & xiaban
+        cols = ["姓名", "日期", "上班", "上班位置", "下班", "下班位置", "上班.1", "上班位置.1", "下班.1", "下班位置.1", "上班.2", "上班位置.2", "下班.2", "下班位置.2"]
+        # Case A: tapped 上班.2 at 21:15 at second shop after 下班.1 = 18:02
+        vals_late = ["甲一", "2026/12/21", "8:18", "ShopA", "13:02", "ShopA", "13:59", "ShopA", "18:02", "ShopA", "21:15", "ShopB", "", ""]
+        ci, ip, co, op = _pair_punches(cols, vals_late)
+        self.assertEqual((ci, co, op), ("8:18", "21:15", "ShopB"))
+        self.assertEqual(xiaban(pd.DataFrame([dict(zip(cols, vals_late))])), ["21:15"])
+
+        # Case B: morning wrong-button tap (下班 8:53 then 上班.1 8:56)
+        vals_morn = ["甲一", "2026/12/20", "", "", "8:53", "ShopA", "8:56", "ShopA", "13:16", "ShopA", "14:14", "ShopA", "17:20", "ShopA"]
+        ci2, _ip2, co2, _op2 = _pair_punches(cols, vals_morn)
+        self.assertEqual((ci2, co2), ("8:53", "17:20"))
+
+        # Case C: genuine forgotten morning clock-in (lunch out 13:06 -> back 14:01 -> leave 16:17) stays empty in!
+        vals_miss = ["甲一", "2026/12/19", "", "", "13:06", "ShopA", "14:01", "ShopA", "16:17", "ShopA", "", "", "", ""]
+        ci3, _ip3, co3, _op3 = _pair_punches(cols, vals_miss)
+        self.assertEqual((ci3, co3), ("", "16:17"))
+
+        # Case D: 3-punch forgot evening out (07:30 in, 12:00 out, 13:00 in) must NOT promote 13:00 to clock-out!
+        vals_3p = ["甲一", "2026/12/09", "7:30", "ShopA", "12:00", "ShopA", "13:00", "ShopA", "", "", "", "", "", ""]
+        ci4, _ip4, co4, _op4 = _pair_punches(cols, vals_3p)
+        self.assertEqual((ci4, co4), ("7:30", "12:00"))
+
+        # 2. DAKA-verified compute_ot_ledger + overrides + locked baselines
+        shops = pool_shops("retail")
+        s1, s2 = shops[0][0], shops[1][0]
+        person = {
+            "employee_no": "R99", "name_zh": "甲一", "name_en": "ALPHA",
+            "roster_hint": "", "roster_name": "甲一", "display_name": "甲一",
+            "pool": "retail", "home_shop": s1, "is_pt": False, "leave_date": "",
+        }
+        hist = {
+            # Early shift swap: roster 13:45-21:15 (-2h) vs DAKA 11:39-21:15 -> 0h
+            ("R99", "2026-12-18"): {"employee_no": "R99", "work_date": "2026-12-18", "shop_code": s1, "shift_text": "13:45-21:15", "split_shop": "", "split_end": ""},
+            # Early-off comp: roster 07:45-17:15 (0h) vs DAKA 07:43-15:18 -> -2h
+            ("R99", "2026-12-19"): {"employee_no": "R99", "work_date": "2026-12-19", "shop_code": s1, "shift_text": "07:45-17:15", "split_shop": "", "split_end": ""},
+            # Cross-shop late cover: roster 08:30-18:00 (0h) vs DAKA 08:18 s1 -> 21:15 s2 -> +3.25h
+            ("R99", "2026-12-21"): {"employee_no": "R99", "work_date": "2026-12-21", "shop_code": s1, "shift_text": "08:30-18:00", "split_shop": "", "split_end": ""},
+            # Same-shop late +54m -> +0.5h (30m floor)
+            ("R99", "2026-12-22"): {"employee_no": "R99", "work_date": "2026-12-22", "shop_code": s1, "shift_text": "07:45-17:15", "split_shop": "", "split_end": ""},
+            # Normal +28m cleanup (<30m threshold) -> 0h matched!
+            ("R99", "2026-12-23"): {"employee_no": "R99", "work_date": "2026-12-23", "shop_code": s1, "shift_text": "11:45-21:15", "split_shop": "", "split_end": ""},
+            # Broken shift (>120m gap) -> kept at roster 0h, flagged for review!
+            ("R99", "2026-12-25"): {"employee_no": "R99", "work_date": "2026-12-25", "shop_code": s1, "shift_text": "16:30-21:45", "split_shop": "", "split_end": ""},
+        }
+        daka_idx = {
+            "loaded_months": {(2026, 12)},
+            "by_exact": {},
+            "by_zh": {
+                "甲一": {
+                    "2026-12-18": {"in": "11:39", "out": "21:15", "in_place": s1, "out_place": s1, "in_code": s1, "out_code": s1, "clocks": [("上班", "11:39"), ("下班", "14:10"), ("上班", "15:00"), ("下班", "21:15")]},
+                    "2026-12-19": {"in": "7:43", "out": "15:18", "in_place": s1, "out_place": s1, "in_code": s1, "out_code": s1, "clocks": [("上班", "7:43"), ("下班", "12:44"), ("上班", "13:39"), ("下班", "15:18")]},
+                    "2026-12-21": {"in": "8:18", "out": "21:15", "in_place": s1, "out_place": s2, "in_code": s1, "out_code": s2, "clocks": [("上班", "8:18"), ("下班", "13:02"), ("上班", "13:59"), ("下班", "18:02"), ("上班", "21:15")]},
+                    "2026-12-22": {"in": "7:24", "out": "18:09", "in_place": s1, "out_place": s1, "in_code": s1, "out_code": s1, "clocks": [("上班", "7:24"), ("下班", "12:13"), ("上班", "13:05"), ("下班", "18:09")]},
+                    "2026-12-23": {"in": "11:27", "out": "21:43", "in_place": s1, "out_place": s1, "in_code": s1, "out_code": s1, "clocks": [("上班", "11:27"), ("下班", "14:20"), ("上班", "15:15"), ("下班", "21:43")]},
+                    "2026-12-25": {"in": "8:25", "out": "21:45", "in_place": s1, "out_place": s1, "in_code": s1, "out_code": s1, "clocks": [("上班", "8:25"), ("下班", "10:16"), ("上班", "14:58"), ("下班", "21:45")]},
+                }
+            },
+        }
+        wk_dec28 = [date(2026, 12, 28) + timedelta(days=i) for i in range(7)]
+        res = compute_ot_ledger([person], wk_dec28, historical_shifts=hist, daka_index=daka_idx, today_date=date(2026, 12, 28))
+        b = res["R99"]
+        # 0 (12/18) - 2.0 (12/19) + 3.25 (12/21) + 0.5 (12/22) + 0 (12/23) + 0 (12/25 broken) = +1.75h
+        self.assertEqual(b["ot_balance"], 1.75)
+        self.assertEqual(b["ot_unreviewed_count"], 5)  # 12/18, 12/19, 12/21, 12/22, 12/25 (NOT 12/23!)
+
+        # Confirm 12/22 override to +1.0h -> balance becomes +2.25h, unreviewed drops to 4
+        upsert_ot_day_override("R99", "2026-12-22", delta_hours=1.0, source_choice="manual", reason="核對")
+        res2 = compute_ot_ledger([person], wk_dec28, historical_shifts=hist, daka_index=daka_idx, today_date=date(2026, 12, 28))
+        self.assertEqual(res2["R99"]["ot_balance"], 2.25)
+        self.assertEqual(res2["R99"]["ot_unreviewed_count"], 4)
+
+        # Lock verified baseline as of 2026-12-27 = +3.25h -> older Dec shifts ignored, unreviewed = 0!
+        bulk_save_ot_baselines([{"employee_no": "R99", "as_of_date": "2026-12-27", "balance_hours": 3.25, "note": "核對基準"}])
+        res3 = compute_ot_ledger([person], wk_dec28, historical_shifts=hist, daka_index=daka_idx, today_date=date(2026, 12, 28))
+        self.assertEqual(res3["R99"]["ot_balance"], 3.25)
+        self.assertEqual(res3["R99"]["ot_baseline_date"], "2026-12-27")
+        self.assertEqual(res3["R99"]["ot_unreviewed_count"], 0)
+
+        # Crisp PDF/JPEG arrow format preserves quarter-hours without ambiguous dash
+        txt_ot, _col_ot = _format_ot_cell((1.25, -2.75))
+        self.assertEqual(txt_ot, "+1.25 -> -2.75h")
+
+        # 3. Hybrid sync FUSE guard + Office Dec passthrough + Jan director exclusion & join_date
+        info_dec = parse_month("2026-12")
+        bad_zip = Path(self.tmp.name) / "corrupt_gs.xlsx"
+        bad_zip.write_bytes(b"not a zip file")
+        with self.assertRaises(Exception):
+            build_hybrid_shop_workbook(
+                info_dec, s1, google_path=bad_zip, staff_list=[person],
+                month_shifts=[{"employee_no": "R99", "roster_name": "甲一", "pool": "retail", "home_shop": s1, "work_date": "2026-12-31", "shop_code": s1, "shift_text": "08:15-17:45", "split_shop": "", "split_end": ""}],
+            )
+
+        off_staff = [
+            {"employee_no": "A001", "name_zh": "董事甲", "name_en": "DIR", "roster_hint": "Dir", "roster_name": "董事甲", "display_name": "董事甲", "pool": "office", "home_shop": "11F", "is_pt": False, "status": "", "employment": "", "join_date": "", "leave_date": ""},
+            {"employee_no": "A002", "name_zh": "辦公室甲", "name_en": "OFFICE ALPHA", "roster_hint": "Office Alpha", "roster_name": "辦公室甲", "display_name": "辦公室甲", "pool": "office", "home_shop": "11F", "is_pt": False, "status": "在職", "employment": "全職", "join_date": "2027-01-10", "leave_date": ""},
+        ]
+        # Dec 2026 11F with existing Google Sheet and 0 roster.db rows -> untouched passthrough (used_ov=False)!
+        gs_off = Path(self.tmp.name) / "gs_off_dec.xlsx"
+        gs_off.write_bytes(build_shop_workbook_bytes(
+            info_dec, "11F",
+            [{"employee_no": "A002", "roster_name": "Office Alpha", "home_shop": "11F", "work_date": "2026-12-10", "shop_code": "11F", "shift_text": "09:00-18:00", "split_shop": "", "split_end": ""}],
+            staff_list=off_staff,
+        ))
+        _ox0, _oc0, ov_dec_off = build_hybrid_shop_workbook(info_dec, "11F", google_path=gs_off, staff_list=off_staff, month_shifts=[])
+        self.assertFalse(ov_dec_off)
+
+        # Jan 2027 11F with NO Google Sheet -> Auto-Office skips blank-status/employment director A001 & respects join_date=2027-01-10!
+        info_jan = parse_month("2027-01")
+        _ox1, oc1, ov_jan_off = build_hybrid_shop_workbook(info_jan, "11F", google_path=None, staff_list=off_staff, month_shifts=[])
+        self.assertTrue(ov_jan_off)
+        names_jan = {c["name"] for c in oc1}
+        self.assertNotIn("Dir", names_jan)
+        self.assertNotIn("董事甲", names_jan)
+        dates_a002 = sorted(c["date"] for c in oc1 if "Alpha" in c["name"] or "辦公室甲" in c["name"])
+        self.assertTrue(dates_a002 and dates_a002[0] == "2027-01-10")
+
+        # 4. Smoke-test upgraded open_balances_dialog (both tabs render without exceptions)
+        from streamlit.testing.v1 import AppTest
+
+        def run_bal_dialog():
+            from datetime import date, timedelta
+            import pandas as pd
+            from app.views.roster_ai_ui import open_balances_dialog
+            from payroll.roster.store import pool_shops
+            sc_use = pool_shops("retail")[0][0]
+            wk = [date(2026, 12, 28) + timedelta(days=i) for i in range(7)]
+            p_list = [{
+                "employee_no": "R99", "name_zh": "甲一", "name_en": "ALPHA",
+                "roster_hint": "", "roster_name": "甲一", "display_name": "甲一",
+                "pool": "retail", "home_shop": sc_use, "is_pt": False, "leave_date": "",
+            }]
+            open_balances_dialog(wk, p_list, pd.DataFrame(), pool="retail")
+
+        at_bal = AppTest.from_function(run_bal_dialog)
+        at_bal.run()
+        self.assertFalse(at_bal.exception)
+
 
 if __name__ == "__main__":
     unittest.main()

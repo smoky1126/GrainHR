@@ -869,6 +869,20 @@ def page_roster():
             elif other_crit > 0:
                 st.caption(f"ℹ️ 其他分店尚有 **{other_crit}** 項硬性規則未滿足，點上方「全部店一覽」可一次過查看。")
 
+    # Inline OT vs DAKA unreviewed discrepancy banner (Admin/HR only)
+    if not is_scoped_mgr and pool in {"retail", "production"} and retail_balances:
+        unrev_tot = sum(int((b or {}).get("ot_unreviewed_count") or 0) for b in retail_balances.values())
+        if unrev_tot > 0:
+            c_msg, c_btn = st.columns([3.5, 1.3], vertical_alignment="center")
+            with c_msg:
+                st.info(
+                    f"有 **{unrev_tot}** 筆「更表 vs 實際 DAKA 打卡」補鐘差異待核對（已自動按打卡計算並標示）。",
+                    title="⏱️ 補鐘核對提醒",
+                )
+            with c_btn:
+                if st.button("🔎 逐日核對補鐘", width="stretch", key=f"roster-ot-audit-{pool}-{week_dates[0].isoformat()}"):
+                    open_balances_dialog(week_dates, pool_people, staff_df, pool=pool)
+
     # Render direct inline st.data_editor
 
     if not shown_people:
@@ -902,9 +916,15 @@ def page_roster():
             wk_hrs = 0.0
             wk_rest = 0
             wk_ot_delta = 0.0
+            ledger_by_iso = {}
+            if not is_scoped_mgr and emp in retail_balances:
+                for ld_row in (retail_balances[emp].get("ot_ledger_days") or []):
+                    if ld_row.get("in_current_week") and ld_row.get("status") in {"confirmed", "daka_adjusted"}:
+                        ledger_by_iso[ld_row["date"]] = float(ld_row.get("effective_delta") or 0.0)
             row_dict = {"同事": name_cell}
             for col_name, d in zip(day_cols, week_dates):
-                srow = by_key.get((emp, d.isoformat()))
+                d_iso = d.isoformat()
+                srow = by_key.get((emp, d_iso))
                 if pool == "office" and (not srow or not str(srow.get("shift_text") or "").strip()):
                     auto_txt = office_default_shift_for_day(emp, d, office_cfg=office_cfg)
                     srow = {"shop_code": home, "shift_text": auto_txt, "split_shop": "", "split_end": ""}
@@ -920,16 +940,16 @@ def page_roster():
                         if (not focus_shop) or (home == focus_shop) or srow.get("shop_code") == focus_shop:
                             wk_hrs = round(wk_hrs + shift_hours(srow["shift_text"], srow.get("split_end") or ""), 1)
                         if not person["is_pt"] and pool in {"retail", "production"}:
-                            wk_ot_delta = round(
-                                wk_ot_delta
-                                + shift_ot_delta(
+                            if d_iso in ledger_by_iso:
+                                day_ot = ledger_by_iso[d_iso]
+                            else:
+                                day_ot = shift_ot_delta(
                                     srow["shift_text"],
                                     shop_code=srow.get("shop_code") or "",
                                     split_end=srow.get("split_end") or "",
                                     rules_by_shop=shop_rules_map,
-                                ),
-                                2,
-                            )
+                                )
+                            wk_ot_delta = round(wk_ot_delta + day_ot, 2)
 
             # 3 separate summary columns for Admin/HR; scoped managers see 本週時數 only (no private HR balances)
             row_dict["本週時數"] = f"{int(wk_hrs)}h" if wk_hrs == int(wk_hrs) else f"{wk_hrs:g}h"
@@ -940,10 +960,10 @@ def page_roster():
                 elif pool in {"retail", "production"} and emp in retail_balances and retail_balances[emp].get("rest_remaining") is not None:
                     b = retail_balances[emp]
                     rem = round(float(b["rest_remaining"]) - wk_rest, 1)
-                    ot_b = round(float(b.get("ot_balance") or 0.0), 1)
-                    ot_a = round(ot_b + wk_ot_delta, 1)
+                    ot_b = round(float(b.get("ot_balance") or 0.0) * 4) / 4.0
+                    ot_a = round((ot_b + wk_ot_delta) * 4) / 4.0
                     if abs(ot_a - ot_b) >= 0.05:
-                        row_dict["累計補鐘"] = f"{ot_b:+g}→{ot_a:+g}h"
+                        row_dict["累計補鐘"] = f"{ot_b:+g} -> {ot_a:+g}h"
                     elif abs(ot_a) >= 0.05:
                         row_dict["累計補鐘"] = f"{ot_a:+g}h"
                     else:

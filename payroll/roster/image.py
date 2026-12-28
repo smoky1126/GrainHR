@@ -193,7 +193,7 @@ def _fmt_hours(hours):
 
 
 def _fmt_signed_h(val):
-    v = round(float(val or 0.0), 1)
+    v = round(float(val or 0.0) * 4) / 4.0
     if abs(v) < 0.05:
         return "0h"
     s = f"{int(abs(v))}" if abs(v) == int(abs(v)) else f"{abs(v):g}"
@@ -207,10 +207,19 @@ def _compute_ot_before_after(emp, shifts, valid_iso_set, balances, rules_by_shop
     b = balances.get(emp) or {}
     if b.get("ot_balance") is None:
         return None
-    ot_before = round(float(b.get("ot_balance") or 0.0), 2)
+    ot_before = round(float(b.get("ot_balance") or 0.0) * 4) / 4.0
+    ledger_wk = {
+        ld["date"]: float(ld.get("effective_delta") or 0.0)
+        for ld in (b.get("ot_ledger_days") or [])
+        if ld.get("in_current_week") and ld.get("status") in {"confirmed", "daka_adjusted"}
+    }
     wk_delta = 0.0
     for row in shifts or []:
-        if row.get("employee_no") != emp or row.get("work_date") not in valid_iso_set:
+        wdate = row.get("work_date")
+        if row.get("employee_no") != emp or wdate not in valid_iso_set:
+            continue
+        if wdate in ledger_wk:
+            wk_delta += ledger_wk[wdate]
             continue
         txt = str(row.get("shift_text") or "").strip()
         if not txt or is_leave_text(txt):
@@ -221,8 +230,8 @@ def _compute_ot_before_after(emp, shifts, valid_iso_set, balances, rules_by_shop
             split_end=row.get("split_end") or "",
             rules_by_shop=rules_by_shop,
         )
-    ot_after = round(ot_before + wk_delta, 1)
-    return round(ot_before, 1), ot_after
+    ot_after = round((ot_before + wk_delta) * 4) / 4.0
+    return ot_before, ot_after
 
 
 def _compute_rest_after(emp, shifts, valid_iso_set, balances):
@@ -247,7 +256,7 @@ def _format_ot_cell(ot_pair):
     before, after = ot_pair
     b_s = _fmt_signed_h(before).rstrip("h")
     a_s = _fmt_signed_h(after)
-    txt = f"{b_s}→{a_s}" if abs(before - after) >= 0.05 else a_s
+    txt = f"{b_s} -> {a_s}" if abs(before - after) >= 0.05 else a_s
     if after > 0.05:
         col = "#18593B" if after < before - 0.05 else "#9A5610"
     elif after < -0.05:

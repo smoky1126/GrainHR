@@ -23,14 +23,18 @@ import pandas as pd
 from payroll.core.config import SKIPROWS, home as payroll_home, parse_month
 from payroll.core.holidays import GENERAL, STATUTORY, holiday_count, statutory_holidays_for
 from payroll.core.money import rest_days_given, unused_rest
+from payroll.core.names import chinese
 from payroll.core.settings import name_aliases, roster_travel_config
 from payroll.roster.io import _match_person, parse_shift_cell
 from payroll.roster.store import (
     is_leave_text,
     load_ot_adjustments,
+    load_ot_baselines,
+    load_ot_day_overrides,
     load_shifts,
     load_shop_rules,
     normalize_shift_text,
+    parse_shift_legs,
     pool_for_shop,
     pool_shops,
     shift_hours,
@@ -364,22 +368,324 @@ def _paid_out_ot_in_month(year, month):
     return out
 
 
-def compute_retail_balances(people, week_dates, *, pool="retail", staff_df=None, historical_shifts=None, rules_by_shop=None):
-    """Compute exact GrainHR rest-day remaining & live rolling OT bank for each active retail staff.
+def _hhmm_to_mins(text):
+    s = str(text or "").strip()
+    if not s or ":" not in s:
+        return None
+    parts = s.split(":", 1)
+    try:
+        return int(parts[0]) * 60 + int(parts[1][:2])
+    except (TypeError, ValueError):
+        return None
 
-    Follows GrainHR's exact payroll formulas (`payroll/core/money.py` + `payroll/pay/pricing.py`):
+
+def _mins_to_hhmm(mins):
+    return f"{int(mins) // 60:02d}:{int(mins) % 60:02d}"
+
+
+def _load_daka_for_months(ym_list):
+    """Load DAKA punches for a set of (year, month) tuples indexed by chinese(name) and lower(name)."""
+    from payroll.attendance.daka import load_daka
+
+    by_zh = defaultdict(dict)
+    by_exact = defaultdict(dict)
+    loaded_months = set()
+    for y, m in sorted(set(ym_list)):
+        daka_path = payroll_home() / "months" / f"{int(y):04d}_{int(m):02d}" / "daka.csv"
+        if not daka_path.is_file():
+            continue
+        try:
+            raw = load_daka(daka_path)
+        except Exception:
+            continue
+        loaded_months.add((int(y), int(m)))
+        for key, rec in (raw or {}).items():
+            if not isinstance(key, tuple) or len(key) != 2 or not isinstance(rec, dict):
+                continue
+            nm, iso = str(key[0] or "").strip(), str(key[1] or "").strip()[:10]
+            if not nm or not iso:
+                continue
+            by_exact[nm.lower()][iso] = rec
+            zh = chinese(nm)
+            if zh:
+                by_zh[zh][iso] = rec
+    return {"by_zh": by_zh, "by_exact": by_exact, "loaded_months": loaded_months}
+
+
+def _daka_punch_for_person(daka_index, person, iso, aliases):
+    if not daka_index:
+        return None
+    by_zh = daka_index.get("by_zh") or {}
+    by_exact = daka_index.get("by_exact") or {}
+    zh = chinese(person.get("name_zh") or "")
+    if zh and iso in by_zh.get(zh, {}):
+        return by_zh[zh][iso]
+    for cand in (
+        person.get("roster_name"),
+        person.get("name_zh"),
+        person.get("roster_hint"),
+        person.get("name_en"),
+    ):
+        c = str(cand or "").strip().lower()
+        if c and iso in by_exact.get(c, {}):
+            return by_exact[c][iso]
+    emp = person.get("employee_no") or ""
+    for alias_k, alias_v in (aliases or {}).items():
+        if alias_v in {emp, person.get("name_zh")} and str(alias_k).strip().lower() in by_exact:
+            hit = by_exact[str(alias_k).strip().lower()].get(iso)
+            if hit is not None:
+                return hit
+    return None
+
+
+def _chronological_clock_mins(punch_rec):
+    """Sorted unique punch minutes (deduplicating <= 5 min double-taps) from punch_rec['clocks']."""
+    pts = []
+    for item in (punch_rec or {}).get("clocks") or []:
+        if isinstance(item, (list, tuple)) and len(item) >= 2:
+            m = _hhmm_to_mins(item[1])
+            if m is not None:
+                pts.append(m)
+    for field in ("in", "out"):
+        m = _hhmm_to_mins((punch_rec or {}).get(field))
+        if m is not None:
+            pts.append(m)
+    pts.sort()
+    clean = []
+    for m in pts:
+        if clean and (m - clean[-1]) <= 5:
+            continue
+        clean.append(m)
+    return clean
+
+
+def _evaluate_daka_day(shift_row, punch_rec, *, rules_by_shop, has_month_daka=True):
+    """Reconcile one past completed day's scheduled shift against actual DAKA punches.
+
+    Returns dict with:
+      roster_delta, daka_delta, effective_delta, status, needs_review, flag_reason, daka_text, daka_places
+    """
+    st = str((shift_row or {}).get("shift_text") or "").strip()
+    sc = str((shift_row or {}).get("shop_code") or "").strip()
+    se = str((shift_row or {}).get("split_end") or "").strip()
+    is_lv = (not st) or is_leave_text(st)
+    roster_delta = 0.0 if is_lv else shift_ot_delta(st, shop_code=sc, split_end=se, rules_by_shop=rules_by_shop)
+
+    din = str((punch_rec or {}).get("in") or "").strip()
+    dout = str((punch_rec or {}).get("out") or "").strip()
+    in_pl = str((punch_rec or {}).get("in_place") or (punch_rec or {}).get("place") or "").strip()
+    out_pl = str((punch_rec or {}).get("out_place") or "").strip()
+    in_code = str((punch_rec or {}).get("in_code") or (punch_rec or {}).get("code") or "").strip()
+    out_code = str((punch_rec or {}).get("out_code") or "").strip()
+    daka_text = f"{din}-{dout}" if (din or dout) else ""
+    daka_places = f"{in_pl} -> {out_pl}" if (in_pl and out_pl and in_pl != out_pl) else (in_pl or out_pl)
+
+    d1, d2 = _hhmm_to_mins(din), _hhmm_to_mins(dout)
+    clock_pts = _chronological_clock_mins(punch_rec) if punch_rec else []
+
+    if is_lv:
+        if d1 is not None and d2 is not None and (d2 - d1) >= 180:
+            raw_h = _round_quarter((d2 - d1) / 60.0)
+            return {
+                "roster_delta": 0.0,
+                "daka_delta": raw_h,
+                "effective_delta": 0.0,
+                "status": "review",
+                "needs_review": True,
+                "flag_reason": f"更表寫「{st or '空白'}」但有打卡 {din}-{dout}（{raw_h:g}h），請核對",
+                "daka_text": daka_text,
+                "daka_places": daka_places,
+            }
+        return {
+            "roster_delta": 0.0,
+            "daka_delta": 0.0,
+            "effective_delta": 0.0,
+            "status": "leave",
+            "needs_review": False,
+            "flag_reason": "",
+            "daka_text": daka_text,
+            "daka_places": daka_places,
+        }
+
+    # No DAKA file loaded for this month yet -> trust roster cleanly without noisy flags
+    if not has_month_daka:
+        return {
+            "roster_delta": roster_delta,
+            "daka_delta": roster_delta,
+            "effective_delta": roster_delta,
+            "status": "roster_only",
+            "needs_review": False,
+            "flag_reason": "",
+            "daka_text": daka_text,
+            "daka_places": daka_places,
+        }
+
+    # Parse scheduled start/end minutes across 1-, 2-, or 3-leg shifts
+    legs = parse_shift_legs(shift_row or {})
+    if legs:
+        s1 = _hhmm_to_mins(legs[0][1])
+        s2 = _hhmm_to_mins(legs[-1][2])
+    else:
+        times = re.findall(r"\d{1,2}:\d{2}", st + (" " + se if se else ""))
+        s1 = _hhmm_to_mins(times[0]) if len(times) >= 2 else None
+        s2 = _hhmm_to_mins(times[-1]) if len(times) >= 2 else None
+
+    if s1 is None or s2 is None or s2 <= s1:
+        return {
+            "roster_delta": roster_delta,
+            "daka_delta": roster_delta,
+            "effective_delta": roster_delta,
+            "status": "matched",
+            "needs_review": False,
+            "flag_reason": "",
+            "daka_text": daka_text,
+            "daka_places": daka_places,
+        }
+
+    # Incomplete / missing punch on a workday -> keep roster safely and flag
+    if d1 is None or d2 is None or (d2 - d1) < 180:
+        if not din and not dout:
+            return {
+                "roster_delta": roster_delta,
+                "daka_delta": roster_delta,
+                "effective_delta": roster_delta,
+                "status": "incomplete",
+                "needs_review": True,
+                "flag_reason": "無打卡紀錄，暫沿用更表",
+                "daka_text": "",
+                "daka_places": "",
+            }
+        return {
+            "roster_delta": roster_delta,
+            "daka_delta": roster_delta,
+            "effective_delta": roster_delta,
+            "status": "incomplete",
+            "needs_review": True,
+            "flag_reason": f"打卡不全（{din or '缺上班'}/{dout or '缺下班'}），暫沿用更表",
+            "daka_text": daka_text,
+            "daka_places": daka_places,
+        }
+
+    # Detect broken/split shift with a >120 min midday break between punch #2 and punch #3
+    # (e.g. 08:25-10:16 + 14:58-21:45 has break = 282m; normal 4/5-punch days have lunch ~50-65m)
+    if len(clock_pts) >= 4:
+        mid_break = clock_pts[2] - clock_pts[1]
+        if mid_break > 120 and (clock_pts[1] - clock_pts[0]) >= 60:
+            return {
+                "roster_delta": roster_delta,
+                "daka_delta": roster_delta,
+                "effective_delta": roster_delta,
+                "status": "review",
+                "needs_review": True,
+                "flag_reason": f"疑為分段更（中間空檔 {mid_break} 分鐘），暫沿用更表請核對",
+                "daka_text": daka_text,
+                "daka_places": daka_places,
+            }
+
+    early_in = s1 - d1
+    late_in = d1 - s1
+    late_out = d2 - s2
+    early_out = s2 - d2
+
+    # Normal tolerance window: early clock-in <= 35m, late in <= 20m, late out < 30m, early out < 25m
+    if early_in <= 35 and late_in <= 20 and late_out < 30 and early_out < 25:
+        return {
+            "roster_delta": roster_delta,
+            "daka_delta": roster_delta,
+            "effective_delta": roster_delta,
+            "status": "matched",
+            "needs_review": False,
+            "flag_reason": "",
+            "daka_text": daka_text,
+            "daka_places": daka_places,
+        }
+
+    # Detect likely forgotten morning clock-in (first punch >= 2h late followed by lunch return ~40-75m later)
+    if late_in >= 120:
+        lunch_like = len(clock_pts) >= 3 and (40 <= (clock_pts[1] - clock_pts[0]) <= 75)
+        if lunch_like or late_in >= 180:
+            return {
+                "roster_delta": roster_delta,
+                "daka_delta": roster_delta,
+                "effective_delta": roster_delta,
+                "status": "review",
+                "needs_review": True,
+                "flag_reason": f"疑忘記打上班卡（首卡 {din} vs 更表 {_mins_to_hhmm(s1)}），暫沿用更表",
+                "daka_text": daka_text,
+                "daka_places": daka_places,
+            }
+
+    # High-confidence DAKA adjustment relative to roster_delta (preserves per-shop ot_delta_overrides!)
+    eff1, eff2 = s1, s2
+    reasons = []
+    if early_in >= 40:
+        # Staff swapped to an earlier shift start (snap up to 15m since people arrive 5-15m early)
+        eff1 = ((d1 + 14) // 15) * 15
+        reasons.append(f"提早開工 {din}（更表 {_mins_to_hhmm(s1)}）")
+    elif late_in >= 30:
+        eff1 = (d1 // 15) * 15
+        reasons.append(f"較遲開工 {din}（更表 {_mins_to_hhmm(s1)}）")
+
+    if late_out >= 30:
+        cross_shop = bool(in_code and out_code and in_code != out_code)
+        if cross_shop or late_out >= 90:
+            # Cross-shop evening cover or major OT: snap to nearest 15 min (e.g. 21:15 -> +3.25h)
+            eff2 = int(round(d2 / 15.0)) * 15
+        else:
+            # Same-shop late finish: payroll 30-min floor (e.g. +54m -> +0.5h)
+            eff2 = s2 + (late_out // 30) * 30
+        reasons.append(f"超時收工 {dout}（更表 {_mins_to_hhmm(s2)}）")
+    elif early_out >= 25:
+        eff2 = int(round(d2 / 15.0)) * 15
+        reasons.append(f"早收 {dout}（更表 {_mins_to_hhmm(s2)}）")
+
+    delta_shift_mins = (s1 - eff1) + (eff2 - s2)
+    daka_delta = _round_quarter(roster_delta + delta_shift_mins / 60.0)
+    return {
+        "roster_delta": roster_delta,
+        "daka_delta": daka_delta,
+        "effective_delta": daka_delta,
+        "status": "daka_adjusted",
+        "needs_review": True,
+        "flag_reason": "、".join(reasons) or "打卡與更表有差異",
+        "daka_text": daka_text,
+        "daka_places": daka_places,
+    }
+
+
+def compute_retail_balances(
+    people,
+    week_dates,
+    *,
+    pool="retail",
+    staff_df=None,
+    historical_shifts=None,
+    rules_by_shop=None,
+    daka_index=None,
+    today_date=None,
+):
+    """Compute exact GrainHR rest-day remaining & DAKA-verified rolling OT ledger for each active FT staff.
+
     - Rest days: opening_rest (from latest YYYY_MM_close.xlsx) + entitlement (6 local / 4 mainland,
       -1 if local & had_sick last month, new-joiner floor(days/5) cap) + holiday_count(info, 'bg')
       - rest days taken so far before week_start.
-    - Cross-month weeks (e.g. Dec 28 - Jan 3) compute BOTH the ending month's remaining rest days
-      and the new month's projected rest pool (including its statutory PH).
-    - OT bank: opening_ot_hours (from latest YYYY_MM_close.xlsx) + sum of shift_ot_delta() across
-      worked FT shifts from close_month+1 through (week_start - 1 day) - paid-out OT + manual offset.
+    - OT ledger (single source of truth):
+      1. If an employee has a locked checkpoint in `ot_baselines` (`as_of_date < week_start`), starts from
+         that verified balance and accumulates ONLY days strictly after `as_of_date` (zero old-sheet drift).
+      2. Otherwise falls back to `opening_ot_hours` from latest `YYYY_MM_close.xlsx`.
+      3. For each past completed day (`work_date < today_date`): honors `ot_day_overrides` first, then
+         cross-checks scheduled shift vs actual `daka.csv` punches (wrong-button safe), auto-applying
+         high-confidence DAKA changes and flagging discrepancies for 1-click HR confirmation.
+      4. Subtracts any cash-paid OT (`adjustments.xlsx`) and adds optional `ot_bank_adjustments`.
     """
     if not week_dates:
         return {}
     week_start = week_dates[0]
     week_end = week_dates[-1]
+    week_start_iso = week_start.isoformat()
+    week_end_iso = week_end.isoformat()
+    today_d = today_date if isinstance(today_date, date) else date.today()
+    today_iso = today_d.isoformat()
     primary_ym = (week_start.year, week_start.month)
     end_ym = (week_end.year, week_end.month)
     cross_month = primary_ym != end_ym
@@ -434,13 +740,26 @@ def compute_retail_balances(people, week_dates, *, pool="retail", staff_df=None,
         historical_shifts = load_historical_shifts(people, pool=pool, up_to_date=week_start - timedelta(days=1))
 
     manual_ot = load_ot_adjustments()
+    ot_baselines = load_ot_baselines()
+    day_overrides = load_ot_day_overrides()
+    aliases = name_aliases()
 
-    # Index historical shifts strictly before week_start by (emp, year, month)
+    # Also load current target week's shifts from roster.db for full audit ledger view
+    wk_db_shifts = {}
+    for row in load_shifts(week_start_iso, week_end_iso, pool=pool):
+        e_k = str(row.get("employee_no") or "").strip()
+        d_k = str(row.get("work_date") or "").strip()[:10]
+        if e_k and d_k:
+            wk_db_shifts[(e_k, d_k)] = row
+
+    # Index historical shifts strictly before week_start by (emp, year, month) and (emp, iso)
     shifts_by_emp_ym = defaultdict(list)
+    hist_by_emp_iso = {}
     cutoff_iso = (week_start - timedelta(days=1)).isoformat()
     for (emp, iso), row in historical_shifts.items():
         if iso > cutoff_iso:
             continue
+        hist_by_emp_iso[(emp, iso)] = row
         try:
             y = int(iso[:4])
             m = int(iso[5:7])
@@ -448,9 +767,12 @@ def compute_retail_balances(people, week_dates, *, pool="retail", staff_df=None,
             continue
         shifts_by_emp_ym[(emp, y, m)].append(row)
 
-    # Months to roll forward from close_ym+1 through primary_ym
+    # Months to roll forward from close_ym+1 through primary_ym (and end_ym for DAKA)
     roll_start = _next_ym(*close_ym) if close_ym else primary_ym
     months_to_roll = list(_iter_months(roll_start, primary_ym))
+    daka_months = set(months_to_roll) | {primary_ym, end_ym}
+    if daka_index is None:
+        daka_index = _load_daka_for_months(daka_months)
     paid_ot_by_ym = {ym: _paid_out_ot_in_month(*ym) for ym in months_to_roll}
 
     close_label = f"{close_ym[0]}-{close_ym[1]:02d}" if close_ym else "無結轉檔"
@@ -474,6 +796,12 @@ def compute_retail_balances(people, week_dates, *, pool="retail", staff_df=None,
                 "ot_month_delta": 0.0,
                 "ot_paid_out": 0.0,
                 "ot_manual_offset": 0.0,
+                "ot_manual_note": "",
+                "ot_baseline_date": "",
+                "ot_baseline_hours": None,
+                "ot_baseline_note": "",
+                "ot_unreviewed_count": 0,
+                "ot_ledger_days": [],
                 "ot_balance": 0.0,
                 "ot_breakdown": "兼職不設補鐘",
             }
@@ -488,7 +816,17 @@ def compute_retail_balances(people, week_dates, *, pool="retail", staff_df=None,
         c_row = close_rows.get(emp, {})
         running_rest = float(c_row.get("opening_rest", 0.0))
         prev_had_sick = bool(c_row.get("had_sick", 0))
-        ot_opening = float(c_row.get("opening_ot_hours", 0.0))
+
+        # Check whether this employee has a locked OT baseline strictly before week_start
+        bl = ot_baselines.get(emp)
+        use_baseline = bool(bl and bl.get("as_of_date") and bl["as_of_date"] < week_start_iso)
+        baseline_date = bl["as_of_date"] if use_baseline else ""
+        baseline_note = bl.get("note", "") if use_baseline else ""
+        ot_opening = float(bl["balance_hours"]) if use_baseline else float(c_row.get("opening_ot_hours", 0.0))
+        ot_start_after = baseline_date if use_baseline else (
+            f"{close_ym[0]:04d}-{close_ym[1]:02d}-{calendar.monthrange(close_ym[0], close_ym[1])[1]:02d}"
+            if close_ym else f"{primary_ym[0]:04d}-{primary_ym[1]:02d}-00"
+        )
 
         last_opening = running_rest
         last_entitlement = 0.0
@@ -496,9 +834,10 @@ def compute_retail_balances(people, week_dates, *, pool="retail", staff_df=None,
         last_in_probation = False
         last_taken = 0
         last_sick_flag = prev_had_sick
-        ot_delta_total = 0.0
         ot_paid_total = 0.0
 
+        # 1. Roll rest days across months (unchanged exact GrainHR formula) + collect paid-out OT
+        bl_ym = (int(baseline_date[:4]), int(baseline_date[5:7])) if use_baseline else None
         for ym in months_to_roll:
             y, m = ym
             m_info = parse_month(f"{y:04d}-{m:02d}")
@@ -526,14 +865,8 @@ def compute_retail_balances(people, week_dates, *, pool="retail", staff_df=None,
                         taken_rest += 1
                     if "病假" in txt:
                         had_sick_this_month = True
-                else:
-                    ot_delta_total += shift_ot_delta(
-                        txt,
-                        shop_code=s.get("shop_code") or "",
-                        split_end=s.get("split_end") or "",
-                        rules_by_shop=rules_by_shop,
-                    )
-            ot_paid_total += paid_ot_by_ym.get(ym, {}).get(emp, 0.0)
+            if bl_ym is None or ym >= bl_ym:
+                ot_paid_total += paid_ot_by_ym.get(ym, {}).get(emp, 0.0)
 
             last_opening = running_rest
             last_entitlement = ent
@@ -543,6 +876,109 @@ def compute_retail_balances(people, week_dates, *, pool="retail", staff_df=None,
             last_sick_flag = prev_had_sick
             running_rest = unused_rest(running_rest, ent, stat, taken_rest)
             prev_had_sick = had_sick_this_month
+
+        # 2. Build day-by-day DAKA-verified OT ledger strictly after `ot_start_after` through `week_end`
+        ot_delta_total = 0.0
+        unreviewed_count = 0
+        ledger_days = []
+
+        # Union of dates present in historical shifts, current week shifts, overrides, or DAKA punches
+        cand_dates = set()
+        for (e_k, iso) in hist_by_emp_iso:
+            if e_k == emp and ot_start_after < iso <= cutoff_iso:
+                cand_dates.add(iso)
+        for (e_k, iso) in wk_db_shifts:
+            if e_k == emp and ot_start_after < iso <= week_end_iso:
+                cand_dates.add(iso)
+        for (e_k, iso) in day_overrides:
+            if e_k == emp and ot_start_after < iso <= week_end_iso:
+                cand_dates.add(iso)
+        if daka_index:
+            zh_k = chinese(person.get("name_zh") or "")
+            for iso in (daka_index.get("by_zh") or {}).get(zh_k, {}):
+                if ot_start_after < iso <= week_end_iso:
+                    cand_dates.add(iso)
+
+        loaded_daka_months = (daka_index or {}).get("loaded_months") or set()
+        for iso in sorted(cand_dates):
+            in_week = iso >= week_start_iso
+            s_row = wk_db_shifts.get((emp, iso)) if in_week else hist_by_emp_iso.get((emp, iso))
+            st_txt = str((s_row or {}).get("shift_text") or "").strip()
+            sc_txt = str((s_row or {}).get("shop_code") or person.get("home_shop") or "").strip()
+            se_txt = str((s_row or {}).get("split_end") or "").strip()
+            sp_txt = str((s_row or {}).get("split_shop") or "").strip()
+            roster_disp = f"{st_txt} -> {sp_txt} {se_txt}".strip() if (sp_txt and se_txt) else st_txt
+            roster_dl = (
+                0.0 if (not st_txt or is_leave_text(st_txt))
+                else shift_ot_delta(st_txt, shop_code=sc_txt, split_end=se_txt, rules_by_shop=rules_by_shop)
+            )
+            punch_rec = _daka_punch_for_person(daka_index, person, iso, aliases)
+            ov = day_overrides.get((emp, iso))
+
+            try:
+                day_ym = (int(iso[:4]), int(iso[5:7]))
+            except ValueError:
+                day_ym = primary_ym
+            has_m_daka = day_ym in loaded_daka_months
+
+            if ov is not None:
+                din = str((punch_rec or {}).get("in") or "").strip()
+                dout = str((punch_rec or {}).get("out") or "").strip()
+                in_pl = str((punch_rec or {}).get("in_place") or (punch_rec or {}).get("place") or "").strip()
+                out_pl = str((punch_rec or {}).get("out_place") or "").strip()
+                entry = {
+                    "date": iso,
+                    "in_current_week": in_week,
+                    "shop_code": sc_txt,
+                    "roster_text": roster_disp,
+                    "daka_text": f"{din}-{dout}" if (din or dout) else "",
+                    "daka_places": f"{in_pl} -> {out_pl}" if (in_pl and out_pl and in_pl != out_pl) else (in_pl or out_pl),
+                    "roster_delta": roster_dl,
+                    "daka_delta": float(ov["delta_hours"]),
+                    "effective_delta": float(ov["delta_hours"]),
+                    "status": "confirmed",
+                    "needs_review": False,
+                    "flag_reason": ov.get("reason") or f"已確認（{ov.get('source_choice') or 'manual'}）",
+                }
+            elif iso < today_iso:
+                ev = _evaluate_daka_day(s_row, punch_rec, rules_by_shop=rules_by_shop, has_month_daka=has_m_daka)
+                entry = {
+                    "date": iso,
+                    "in_current_week": in_week,
+                    "shop_code": sc_txt,
+                    "roster_text": roster_disp,
+                    "daka_text": ev["daka_text"],
+                    "daka_places": ev["daka_places"],
+                    "roster_delta": ev["roster_delta"],
+                    "daka_delta": ev["daka_delta"],
+                    "effective_delta": ev["effective_delta"],
+                    "status": ev["status"],
+                    "needs_review": ev["needs_review"],
+                    "flag_reason": ev["flag_reason"],
+                }
+            else:
+                entry = {
+                    "date": iso,
+                    "in_current_week": in_week,
+                    "shop_code": sc_txt,
+                    "roster_text": roster_disp,
+                    "daka_text": "",
+                    "daka_places": "",
+                    "roster_delta": roster_dl,
+                    "daka_delta": roster_dl,
+                    "effective_delta": roster_dl,
+                    "status": "leave" if (not st_txt or is_leave_text(st_txt)) else "scheduled",
+                    "needs_review": False,
+                    "flag_reason": "",
+                }
+
+            ledger_days.append(entry)
+            if not in_week:
+                ot_delta_total += float(entry["effective_delta"] or 0.0)
+                if entry["needs_review"]:
+                    unreviewed_count += 1
+            elif entry["needs_review"]:
+                unreviewed_count += 1
 
         # If target week crosses into the next month (e.g. Dec 28 - Jan 3), also project next month's new pool
         next_pool = None
@@ -569,7 +1005,8 @@ def compute_retail_balances(people, week_dates, *, pool="retail", staff_df=None,
         rest_breakdown = (
             f"承上{last_opening:+g} + 月休{last_entitlement:g}{sick_txt} + 勞工假{last_statutory}{prob_txt} - 已放{last_taken} = 剩{running_rest:g}日"
         )
-        ot_parts = [f"承上{ot_opening:+g}h", f"本月累計{ot_month_delta:+g}h"]
+        open_lbl = f"基準({baseline_date[5:]})" if use_baseline else "承上"
+        ot_parts = [f"{open_lbl}{ot_opening:+g}h", f"累計{ot_month_delta:+g}h"]
         if ot_paid_total:
             ot_parts.append(f"已出錢-{ot_paid_total:g}h")
         if manual_offset:
@@ -593,11 +1030,19 @@ def compute_retail_balances(people, week_dates, *, pool="retail", staff_df=None,
             "ot_paid_out": _round_quarter(ot_paid_total),
             "ot_manual_offset": _round_quarter(manual_offset),
             "ot_manual_note": str((manual_ot.get(emp) or {}).get("note", "")),
+            "ot_baseline_date": baseline_date,
+            "ot_baseline_hours": _round_quarter(ot_opening) if use_baseline else None,
+            "ot_baseline_note": baseline_note,
+            "ot_unreviewed_count": int(unreviewed_count),
+            "ot_ledger_days": ledger_days,
             "ot_balance": ot_balance,
             "ot_breakdown": ot_breakdown,
         }
 
     return out
+
+
+compute_ot_ledger = compute_retail_balances
 
 
 def _is_senior_baker_position(pos_text):

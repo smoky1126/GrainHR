@@ -739,6 +739,7 @@ def _import_rosters(info, force):
             cached_staff_list = None
             cached_month_shifts = None
 
+    hybrid_failed = False
     for shop in shops_to_check:
         g_entry = found_by_shop.get(shop)
         g_path = g_entry[0] if g_entry else None
@@ -751,7 +752,8 @@ def _import_rosters(info, force):
             try:
                 from payroll.attendance.rosters import locate_roster, roster_copy_dirs
                 from payroll.roster.io import build_hybrid_shop_workbook
-                raw_google = locate_roster(shop, file_name, roster_copy_dirs()) or g_path
+                # Always resolve raw Google Sheet strictly from roster_copy_dirs (never re-read our own mirrored output!)
+                raw_google = locate_roster(shop, file_name, roster_copy_dirs())
                 xlsx_bytes, merged_cells, used_overlay = build_hybrid_shop_workbook(
                     info,
                     shop,
@@ -776,7 +778,12 @@ def _import_rosters(info, force):
                     failed = [m for m in failed if str(m) != file_name]
                     continue
             except Exception:
-                used_overlay = False
+                # Transient rclone/FUSE read failure on an existing Google Sheet:
+                # NEVER overwrite target_path or advance roster_db_stamp — retry cleanly next tick!
+                hybrid_failed = True
+                if file_name not in failed:
+                    failed.append(file_name)
+                continue
 
         if g_path is None:
             continue
@@ -789,7 +796,7 @@ def _import_rosters(info, force):
         store.mark_file(g_path, "roster")
         _mirror_roster(info, shop, g_path)
 
-    if db_stamp:
+    if db_stamp and not hybrid_failed:
         store.meta_set(f"roster_db_stamp:{info['key']}", db_stamp)
 
     if not read_shops:

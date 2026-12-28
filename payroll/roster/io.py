@@ -10,6 +10,8 @@ from datetime import date, datetime, timedelta
 from io import BytesIO
 from pathlib import Path
 import re
+import tempfile
+import time
 
 from openpyxl import Workbook, load_workbook
 from openpyxl.styles import Alignment, Font, PatternFill
@@ -209,6 +211,7 @@ def active_staff_roster(staff_df=None, *, ref_year=None, ref_month=None, lookbac
         pool = pool_for_staff(dept, grp, position=pos, employee_no=emp)
         home_shop = infer_home_shop(dept, grp, position=pos, employee_no=emp)
         is_pt = "兼職" in _text(rec.get("employment")) or grp in {"bg_pt", "md_pt"}
+        join_dt = _as_date(rec.get("join_date"))
         display = name_zh or name_en or emp
         if is_pt and "(PT)" not in display:
             roster_name = f"{display} (PT)" if name_zh else display
@@ -227,7 +230,10 @@ def active_staff_roster(staff_df=None, *, ref_year=None, ref_month=None, lookbac
                 "home_shop": home_shop,
                 "usual_shops": [home_shop] if home_shop else [],
                 "is_pt": is_pt,
+                "join_date": join_dt.isoformat() if join_dt else "",
                 "leave_date": leave_dt.isoformat() if leave_dt else "",
+                "status": status,
+                "employment": _text(rec.get("employment")),
                 "department": dept,
                 "position": pos,
             }
@@ -599,9 +605,9 @@ def build_shop_workbook_bytes(info, shop_code, shifts, staff_list=None):
     weeks = month_weeks(year, month)
     row_cursor = 4
     for w_idx, week in enumerate(weeks):
-        # Week shop header row (triggers datapro() week split!)
+        # Week shop header row (triggers datapro() week split & cells_from_book() block break!)
         ws.cell(row_cursor, 1, label).font = bold
-        ws.cell(row_cursor, 2, f"第 {w_idx + 1} 週")
+        ws.cell(row_cursor, 2, f"營業時間（第 {w_idx + 1} 週）")
         for c in range(1, 17):
             ws.cell(row_cursor, c).fill = header_fill
         row_cursor += 1
@@ -822,18 +828,63 @@ def build_blank_month_template_bytes(year, month, shop_code, *, staff_list=None)
     )
 
 
+def _read_google_cells_reliable(google_path, sheet_name, shop_code, *, retries=3, delay_s=0.4):
+    """Read a Google-Sheet Excel copy via local temp file with retry so rclone FUSE glitches
+    never return silent empty baselines. Raises on persistent read failure."""
+    from payroll.attendance.today import cells_from_book
+
+    src = Path(google_path)
+    last_exc = None
+    for attempt in range(max(1, int(retries))):
+        tmp_path = None
+        try:
+            payload = src.read_bytes()
+            if not payload:
+                raise OSError(f"Empty roster workbook: {src}")
+            with tempfile.NamedTemporaryFile(suffix=src.suffix or ".xlsx", delete=False) as tf:
+                tf.write(payload)
+                tmp_path = Path(tf.name)
+            return cells_from_book(tmp_path, sheet_name, shop_code)
+        except ValueError as exc:
+            msg = str(exc)
+            if "Worksheet" in msg or "not found" in msg or "does not exist" in msg:
+                return []
+            last_exc = exc
+        except Exception as exc:
+            last_exc = exc
+        finally:
+            if tmp_path is not None:
+                try:
+                    tmp_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+        if attempt + 1 < retries:
+            time.sleep(delay_s)
+    raise last_exc if last_exc is not None else OSError(f"Failed to read {src}")
+
+
+def _is_attendance_office_staff(person):
+    """True for active Office staff who participate in attendance (excludes blank-status/employment directors)."""
+    if person.get("pool") != "office":
+        return False
+    # If neither 'employment' nor 'status' keys exist (synthetic test fixture), include by default
+    if "employment" not in person and "status" not in person:
+        return True
+    return bool(str(person.get("employment") or "").strip() or str(person.get("status") or "").strip())
+
+
 def build_hybrid_shop_workbook(info, shop_code, *, google_path=None, staff_list=None, month_shifts=None):
     """Merge Google Sheet roster cells with GrainHR `roster.db` cells cell-by-cell (`roster.db` wins).
 
-    - For Office (`11F`): auto-synthesizes Mon-Fri default hours (with per-staff overrides) + Sat/Sun
-      & HK Bank Holidays off, overlaid by any Google Sheet leave exceptions and then `roster.db` overrides.
-    - For Shops / Bakeries: starts from `google_path` (preserving e.g. Dec 1-27 & mid-month leavers),
-      then overlays every shift stored in `roster.db` for `(year, month)` on top.
+    - For Office (`11F`): if a Google Sheet already exists for the month AND `roster.db` has zero `11F`
+      overrides (e.g. Dec 2026 transition month), leaves the Google Sheet 100% untouched. Otherwise
+      (Jan 2027+ or once overrides exist), auto-synthesizes Mon-Fri default hours + per-staff overrides
+      + Sat/Sun & HK Bank Holidays off (skipping non-attendance directors and respecting join/leave dates).
+    - For Shops / Bakeries: starts from `google_path` (preserving e.g. Dec 1-27 & mid-month leavers;
+      never silently swallows FUSE read failures), then overlays every shift stored in `roster.db` on top.
     - Returns `(xlsx_bytes, merged_today_cells, has_system_overlay)` where `has_system_overlay` is True
       when `roster.db` (or auto-office) contributed shifts for this shop in this month.
     """
-    from payroll.attendance.today import cells_from_book
-
     year, month = int(info["year"]), int(info["month"])
     last_day = calendar.monthrange(year, month)[1]
     first_day = date(year, month, 1)
@@ -871,9 +922,20 @@ def build_hybrid_shop_workbook(info, shop_code, *, google_path=None, staff_list=
         elif row.get("roster_name"):
             db_names[emp] = str(row["roster_name"])
 
-    has_office_staff = is_office_shop and any(p.get("pool") == "office" for p in all_people)
+    office_people = [p for p in all_people if _is_attendance_office_staff(p)] if is_office_shop else []
+    has_office_staff = is_office_shop and bool(office_people)
     has_system_overlay = bool(db_cells) or has_office_staff
     if not has_system_overlay:
+        return None, None, False
+
+    # Read Google Sheet reliably up front (raises on transient FUSE/BadZipFile so caller NEVER overwrites!)
+    gs_rows = []
+    if google_path is not None and Path(google_path).is_file():
+        gs_rows = _read_google_cells_reliable(Path(google_path), info["sheet"], shop_code)
+
+    # Transition-month protection for Office (11F): when a Google Sheet already covers this month
+    # and roster.db has zero Office entries, stay 100% on the Google Sheet untouched (e.g. Dec 2026).
+    if is_office_shop and gs_rows and not db_cells:
         return None, None, False
 
     # 2. Seed baseline cells: Office -> auto Mon-Fri + HK Bank Holidays; Other shops -> Google Sheet
@@ -888,26 +950,24 @@ def build_hybrid_shop_workbook(info, shop_code, *, google_path=None, staff_list=
 
     if is_office_shop:
         office_cfg = load_office_schedule_config()
-        office_people = [p for p in all_people if p.get("pool") == "office"]
         for p in office_people:
             emp = p["employee_no"]
             disp = _office_roster_label(p)
             _ensure_key(emp, disp)
+            join_dt = _as_date(p.get("join_date"))
             leave_dt = _as_date(p.get("leave_date"))
             for day_num in range(1, last_day + 1):
                 d = date(year, month, day_num)
+                if join_dt is not None and d < join_dt:
+                    continue
                 if leave_dt is not None and d > leave_dt:
                     continue
                 stxt = office_default_shift_for_day(emp, d, office_cfg=office_cfg)
                 merged_map[(emp, d.isoformat())] = (stxt, 0.0 if is_leave_text(stxt) else shift_hours(stxt))
 
     # Overlay Google Sheet cells (for Shops: baseline for unscheduled days like Dec 1-27;
-    # for Office: preserves historical leave/half-day exceptions from Google Sheet before roster.db!)
-    if google_path is not None and Path(google_path).is_file():
-        try:
-            gs_rows = cells_from_book(Path(google_path), info["sheet"], shop_code)
-        except Exception:
-            gs_rows = []
+    # for Office: preserves historical leave/half-day exceptions when overrides exist)
+    if gs_rows:
         shop_lbl = shop_label(shop_code) or shop_code
         for gr in gs_rows:
             raw_nm = str(gr.get("name") or "").strip()
@@ -927,8 +987,6 @@ def build_hybrid_shop_workbook(info, shop_code, *, google_path=None, staff_list=
                 key = f"__raw__:{raw_nm}"
                 _ensure_key(key, raw_nm)
             if is_office_shop:
-                # Only let Google Sheet override auto-office if it's an exception (leave or non-standard shift)
-                # or for an unmapped historical person!
                 if key.startswith("__raw__:") or is_leave_text(rtxt) or rtxt != merged_map.get((key, iso), ("", 0.0))[0]:
                     hrs = 0.0 if is_leave_text(rtxt) else shift_hours(rtxt)
                     merged_map[(key, iso)] = (rtxt, hrs)
@@ -939,6 +997,8 @@ def build_hybrid_shop_workbook(info, shop_code, *, google_path=None, staff_list=
     # 3. Ensure all active home staff for `shop_code` are present, then overlay `roster.db` cells on top!
     for p in all_people:
         if p.get("home_shop") == shop_code:
+            if is_office_shop and not _is_attendance_office_staff(p):
+                continue
             emp = p["employee_no"]
             disp = _office_roster_label(p) if is_office_shop else p["roster_name"]
             _ensure_key(emp, disp)

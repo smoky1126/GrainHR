@@ -1227,7 +1227,7 @@ class TestRetailAIRoster(unittest.TestCase):
         ot_pair = _compute_ot_before_after("H1", shifts, valid_isos, fake_balances, fake_rules)
         self.assertEqual(ot_pair, (4.5, 4.5))
         self.assertEqual(_format_ot_cell(ot_pair)[0], "+4.5h")
-        self.assertEqual(_format_ot_cell((13.0, 10.0))[0], "+13→+10h")
+        self.assertEqual(_format_ot_cell((13.0, 10.0))[0], "+13 -> +10h")
         self.assertEqual(_format_ot_cell((-3.5, -3.5))[0], "-3.5h")
         rest_after = _compute_rest_after("H1", shifts, valid_isos, fake_balances)
         self.assertEqual(rest_after, 2.0)  # 3.0 - 1 rest day on week[2]

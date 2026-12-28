@@ -92,6 +92,26 @@ CREATE TABLE IF NOT EXISTS ot_bank_adjustments (
     updated_by TEXT NOT NULL DEFAULT ''
 );
 
+CREATE TABLE IF NOT EXISTS ot_baselines (
+    employee_no TEXT PRIMARY KEY,
+    as_of_date TEXT NOT NULL,
+    balance_hours REAL NOT NULL DEFAULT 0.0,
+    note TEXT NOT NULL DEFAULT '',
+    updated_at TEXT NOT NULL DEFAULT '',
+    updated_by TEXT NOT NULL DEFAULT ''
+);
+
+CREATE TABLE IF NOT EXISTS ot_day_overrides (
+    employee_no TEXT NOT NULL,
+    work_date TEXT NOT NULL,
+    delta_hours REAL NOT NULL DEFAULT 0.0,
+    source_choice TEXT NOT NULL DEFAULT 'manual',
+    reason TEXT NOT NULL DEFAULT '',
+    updated_at TEXT NOT NULL DEFAULT '',
+    updated_by TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (employee_no, work_date)
+);
+
 CREATE TABLE IF NOT EXISTS roster_week_notes (
     week_start TEXT PRIMARY KEY,
     notes TEXT NOT NULL DEFAULT '',
@@ -124,7 +144,7 @@ def _roster_watermark(path):
             return ("", 0, 0)
         max_ts = ""
         cnt = int(conn.execute("SELECT COUNT(*) FROM shifts").fetchone()[0] or 0)
-        for tbl in ("shifts", "roster_rules", "ot_bank_adjustments", "roster_week_notes"):
+        for tbl in ("shifts", "roster_rules", "ot_bank_adjustments", "ot_baselines", "ot_day_overrides", "roster_week_notes"):
             if tbl in tables:
                 ts = conn.execute(f"SELECT COALESCE(MAX(updated_at), '') FROM {tbl}").fetchone()[0]
                 if str(ts or "") > max_ts:
@@ -1098,6 +1118,130 @@ def save_office_schedule_config(*, default_shift="09:00-18:00", staff_overrides=
         db.close()
     snapshot_if_due()
     return payload
+
+
+def load_ot_baselines():
+    """Return {employee_no: {as_of_date, balance_hours, note, updated_at, updated_by}}."""
+    db = _connect()
+    try:
+        rows = db.execute("SELECT * FROM ot_baselines").fetchall()
+    finally:
+        db.close()
+    return {
+        str(r["employee_no"]): {
+            "as_of_date": str(r["as_of_date"] or "")[:10],
+            "balance_hours": float(r["balance_hours"] or 0.0),
+            "note": str(r["note"] or ""),
+            "updated_at": str(r["updated_at"] or ""),
+            "updated_by": str(r["updated_by"] or ""),
+        }
+        for r in rows
+    }
+
+
+def bulk_save_ot_baselines(items, *, who=""):
+    """Upsert locked OT baseline checkpoints (pass empty as_of_date to remove a baseline)."""
+    now = _now()
+    user = who or actor() or "user"
+    db = _connect()
+    try:
+        for item in items or []:
+            emp = str(item.get("employee_no") or "").strip()
+            if not emp:
+                continue
+            as_of = str(item.get("as_of_date") or "").strip()[:10]
+            bal = round(float(item.get("balance_hours") or 0.0), 2)
+            note = str(item.get("note") or "").strip()
+            if not as_of:
+                db.execute("DELETE FROM ot_baselines WHERE employee_no = ?", (emp,))
+            else:
+                db.execute(
+                    """
+                    INSERT INTO ot_baselines(employee_no, as_of_date, balance_hours, note, updated_at, updated_by)
+                    VALUES(?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(employee_no) DO UPDATE SET
+                        as_of_date = excluded.as_of_date,
+                        balance_hours = excluded.balance_hours,
+                        note = excluded.note,
+                        updated_at = excluded.updated_at,
+                        updated_by = excluded.updated_by
+                    """,
+                    (emp, as_of, bal, note, now, user),
+                )
+        db.commit()
+    finally:
+        db.close()
+    snapshot_if_due()
+
+
+def load_ot_day_overrides(start_iso=None, end_iso=None):
+    """Return {(employee_no, work_date): {delta_hours, source_choice, reason, updated_at, updated_by}}."""
+    db = _connect()
+    try:
+        clauses, params = [], []
+        if start_iso:
+            clauses.append("work_date >= ?")
+            params.append(str(start_iso)[:10])
+        if end_iso:
+            clauses.append("work_date <= ?")
+            params.append(str(end_iso)[:10])
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        rows = db.execute(f"SELECT * FROM ot_day_overrides {where}", params).fetchall()
+    finally:
+        db.close()
+    return {
+        (str(r["employee_no"]), str(r["work_date"])[:10]): {
+            "delta_hours": float(r["delta_hours"] or 0.0),
+            "source_choice": str(r["source_choice"] or "manual"),
+            "reason": str(r["reason"] or ""),
+            "updated_at": str(r["updated_at"] or ""),
+            "updated_by": str(r["updated_by"] or ""),
+        }
+        for r in rows
+    }
+
+
+def upsert_ot_day_override(employee_no, work_date, *, delta_hours, source_choice="manual", reason="", who=""):
+    """Lock a confirmed OT delta (hours) for one employee on one specific date."""
+    emp = str(employee_no or "").strip()
+    iso = str(work_date or "").strip()[:10]
+    if not emp or not iso:
+        return
+    now = _now()
+    user = who or actor() or "user"
+    db = _connect()
+    try:
+        db.execute(
+            """
+            INSERT INTO ot_day_overrides(employee_no, work_date, delta_hours, source_choice, reason, updated_at, updated_by)
+            VALUES(?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(employee_no, work_date) DO UPDATE SET
+                delta_hours = excluded.delta_hours,
+                source_choice = excluded.source_choice,
+                reason = excluded.reason,
+                updated_at = excluded.updated_at,
+                updated_by = excluded.updated_by
+            """,
+            (emp, iso, round(float(delta_hours or 0.0), 2), str(source_choice or "manual"), str(reason or "").strip(), now, user),
+        )
+        db.commit()
+    finally:
+        db.close()
+    snapshot_if_due()
+
+
+def delete_ot_day_override(employee_no, work_date):
+    emp = str(employee_no or "").strip()
+    iso = str(work_date or "").strip()[:10]
+    if not emp or not iso:
+        return
+    db = _connect()
+    try:
+        db.execute("DELETE FROM ot_day_overrides WHERE employee_no = ? AND work_date = ?", (emp, iso))
+        db.commit()
+    finally:
+        db.close()
+    snapshot_if_due()
 
 
 def roster_month_stamp(year, month):

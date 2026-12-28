@@ -1,6 +1,6 @@
 """Mom-friendly dialogs for Retail AI Smart Roster Scheduling, Shop Base Rules, and Live OT/Rest Balances."""
 
-from datetime import timedelta
+from datetime import date, timedelta
 import time
 
 import pandas as pd
@@ -22,8 +22,10 @@ from payroll.roster.image import render_all_shops_overview_jpeg, render_all_shop
 from payroll.roster.store import (
     append_week_feedback_history,
     bulk_save_ot_adjustments,
+    bulk_save_ot_baselines,
     clear_week_feedback_history,
     clear_week_shifts,
+    delete_ot_day_override,
     is_leave_text,
     load_avoid_pairs,
     load_shifts,
@@ -35,6 +37,7 @@ from payroll.roster.store import (
     save_shop_rule,
     save_week_note,
     shift_polarity,
+    upsert_ot_day_override,
 )
 
 _WEEKDAYS_ZH = ("一", "二", "三", "四", "五", "六", "日")
@@ -1135,7 +1138,19 @@ def open_shop_rules_dialog(pool, pool_shop_list):
         st.rerun()
 
 
-@st.dialog("⏱️ 待補鐘 & 剩餘休假一覽", width="large")
+_STATUS_LABELS = {
+    "confirmed": "✅ 已確認",
+    "matched": "✅ 更表與打卡吻合",
+    "daka_adjusted": "⚠️ 已按打卡調整（待確認）",
+    "review": "⚠️ 異常待核對",
+    "incomplete": "⚠️ 打卡不全（沿用更表）",
+    "scheduled": "🗓️ 預計更表",
+    "roster_only": "📋 僅按更表",
+    "leave": "休假",
+}
+
+
+@st.dialog("⏱️ 待補鐘對數中心 & 剩餘休假一覽", width="large")
 def open_balances_dialog(week_dates, pool_people, staff_df, *, pool="retail"):
     balances = compute_retail_balances(pool_people, week_dates, pool=pool, staff_df=staff_df)
     ft_people = [p for p in pool_people if not p["is_pt"]]
@@ -1143,60 +1158,292 @@ def open_balances_dialog(week_dates, pool_people, staff_df, *, pool="retail"):
         st.info("目前沒有全職同事。")
         return
 
-    sample_close = next((balances[p["employee_no"]]["close_month"] for p in ft_people if p["employee_no"] in balances), "")
-    st.caption(
-        f"自動由系統結轉檔（**{sample_close}**）計起，加減截至 **{week_dates[0] - timedelta(days=1)}** 的已排／實際更表、"
-        "公眾假期及病假規則。如需額外調整補鐘結餘，可直接修改「手動調整 (h)」並儲存。"
-    )
+    wk_key = week_dates[0].isoformat()
+    total_unreviewed = sum(int((balances.get(p["employee_no"]) or {}).get("ot_unreviewed_count") or 0) for p in ft_people)
+    default_cutoff = week_dates[0] - timedelta(days=1)
 
-    rows = []
-    emp_order = []
-    for p in ft_people:
+    tab_opts = [
+        "📊 全員補鐘總覽 & 基準鎖定",
+        f"🔎 逐日更表 vs 打卡明細（待核對 {total_unreviewed}）" if total_unreviewed else "🔎 逐日更表 vs 打卡明細",
+    ]
+    active_tab = st.segmented_control(
+        "補鐘分頁",
+        options=tab_opts,
+        default=tab_opts[0],
+        label_visibility="collapsed",
+        key=f"bal-tab-{pool}-{wk_key}",
+    ) or tab_opts[0]
+
+    if active_tab == tab_opts[0]:
+        sample_close = next((balances[p["employee_no"]]["close_month"] for p in ft_people if p["employee_no"] in balances), "")
+        locked_cnt = sum(1 for p in ft_people if (balances.get(p["employee_no"]) or {}).get("ot_baseline_date"))
+        st.caption(
+            f"已鎖定基準：{locked_cnt}/{len(ft_people)} 人｜系統結轉檔：**{sample_close}**｜"
+            f"截至 **{default_cutoff.isoformat()}** 已自動結合「更表 + 實際 DAKA 打卡」核對。"
+            "正數（`+`）= 公司欠同事補鐘；負數（`-`）= 同事欠時數。"
+        )
+        if total_unreviewed:
+            st.warning(
+                f"目前有 **{total_unreviewed}** 筆「更表 vs 實際打卡」差異尚未人手確認，請切換到「🔎 逐日更表 vs 打卡明細」一鍵確認。",
+                title="待核對打卡差異",
+            )
+
+        rows = []
+        emp_order = []
+        for p in ft_people:
+            emp = p["employee_no"]
+            b = balances.get(emp) or {}
+            emp_order.append(emp)
+            unrev = int(b.get("ot_unreviewed_count") or 0)
+            bl_dt = str(b.get("ot_baseline_date") or "")
+            rows.append(
+                {
+                    "同事": f"{p['display_name']} ({emp})",
+                    "常駐店": short_shop_name(p["home_shop"]),
+                    "基準日": bl_dt or f"結轉({b.get('close_month', '')})",
+                    "基準結餘(h)": float(b.get("ot_opening") or 0.0),
+                    "基準後累計(h)": float(b.get("ot_month_delta") or 0.0),
+                    "待核對": f"⚠️ {unrev}日" if unrev else "✓",
+                    "手動微調(h)": float(b.get("ot_manual_offset") or 0.0),
+                    "調整備註": str(b.get("ot_manual_note") or ""),
+                    "最新待補鐘(h)": float(b.get("ot_balance") or 0.0),
+                    "剩餘休假(日)": float(b.get("rest_remaining") or 0.0),
+                    "休假計算明細": str(b.get("rest_breakdown") or ""),
+                }
+            )
+
+        df = pd.DataFrame(rows)
+        edited = st.data_editor(
+            df,
+            hide_index=True,
+            num_rows="fixed",
+            disabled=[
+                "同事", "常駐店", "基準日", "基準結餘(h)", "基準後累計(h)",
+                "待核對", "最新待補鐘(h)", "剩餘休假(日)", "休假計算明細",
+            ],
+            column_config={
+                "基準結餘(h)": st.column_config.NumberColumn("基準結餘(h)", format="%+.2f"),
+                "基準後累計(h)": st.column_config.NumberColumn("基準後累計(h)", format="%+.2f"),
+                "手動微調(h)": st.column_config.NumberColumn("手動微調(h)", step=0.25, format="%+.2f"),
+                "最新待補鐘(h)": st.column_config.NumberColumn("最新待補鐘(h)", format="%+.2f"),
+                "剩餘休假(日)": st.column_config.NumberColumn("剩餘休假(日)", format="%.1f"),
+            },
+            width="stretch",
+            height=min(440, 44 + len(rows) * 36),
+            alt="全員待補鐘與剩餘休假總覽",
+            key=f"bal-editor-{pool}-{wk_key}",
+        )
+
+        c_save, c_lock = st.columns(2, vertical_alignment="bottom")
+        with c_save:
+            if st.button("💾 儲存手動微調", type="primary", width="stretch", key=f"bal-save-{pool}-{wk_key}"):
+                updates = []
+                for idx, emp in enumerate(emp_order):
+                    updates.append(
+                        {
+                            "employee_no": emp,
+                            "offset_hours": float(edited.iloc[idx]["手動微調(h)"] or 0.0),
+                            "note": str(edited.iloc[idx]["調整備註"] or "").strip(),
+                        }
+                    )
+                bulk_save_ot_adjustments(updates)
+                st.toast("✅ 已更新待補鐘手動微調。")
+                st.rerun()
+
+        with c_lock:
+            lock_exp = st.expander("🔒 鎖定核對基準（避免舊表變動影響）", expanded=False, on_change="rerun")
+            if lock_exp.open:
+                st.caption("核對好所有同事結餘後，可鎖定截至指定日期的基準結餘；之後系統只會計算該日期**之後**的新班次與打卡。")
+                bl_date_val = st.date_input(
+                    "基準截止日期（含當日）",
+                    value=default_cutoff,
+                    key=f"bl-date-{pool}-{wk_key}",
+                )
+                bl_note_val = st.text_input(
+                    "鎖定備註",
+                    value=f"核對基準 ({bl_date_val.isoformat()})",
+                    key=f"bl-note-{pool}-{wk_key}",
+                )
+                bl_rows = [
+                    {
+                        "同事": f"{p['display_name']} ({p['employee_no']})",
+                        "鎖定結餘(h)": float((balances.get(p["employee_no"]) or {}).get("ot_balance") or 0.0),
+                    }
+                    for p in ft_people
+                ]
+                bl_edited = st.data_editor(
+                    pd.DataFrame(bl_rows),
+                    hide_index=True,
+                    num_rows="fixed",
+                    disabled=["同事"],
+                    column_config={
+                        "鎖定結餘(h)": st.column_config.NumberColumn("鎖定結餘(h)", step=0.25, format="%+.2f"),
+                    },
+                    width="stretch",
+                    height=min(320, 44 + len(bl_rows) * 35),
+                    alt="鎖定基準編輯表",
+                    key=f"bl-editor-{pool}-{wk_key}",
+                )
+                if st.button("🔒 確認鎖定以上全部同事基準", type="primary", width="stretch", key=f"bl-commit-{pool}-{wk_key}"):
+                    bl_payload = []
+                    zero_adj = []
+                    for idx, emp in enumerate(emp_order):
+                        bl_payload.append(
+                            {
+                                "employee_no": emp,
+                                "as_of_date": bl_date_val.isoformat(),
+                                "balance_hours": float(bl_edited.iloc[idx]["鎖定結餘(h)"] or 0.0),
+                                "note": bl_note_val.strip(),
+                            }
+                        )
+                        zero_adj.append({"employee_no": emp, "offset_hours": 0.0, "note": ""})
+                    bulk_save_ot_baselines(bl_payload)
+                    bulk_save_ot_adjustments(zero_adj)
+                    st.toast(f"✅ 已鎖定 {len(bl_payload)} 位同事截至 {bl_date_val.isoformat()} 的補鐘基準！")
+                    st.rerun()
+        return
+
+    # Tab 2: Day-by-day Roster vs DAKA reconciliation ledger
+    # Sort staff with unreviewed anomalies to the top so HR sees issues first
+    sorted_ft = sorted(
+        ft_people,
+        key=lambda p: (-int((balances.get(p["employee_no"]) or {}).get("ot_unreviewed_count") or 0), p["home_shop"], p["employee_no"]),
+    )
+    emp_labels = []
+    label_to_emp = {}
+    for p in sorted_ft:
         emp = p["employee_no"]
         b = balances.get(emp) or {}
-        emp_order.append(emp)
-        rows.append(
+        u = int(b.get("ot_unreviewed_count") or 0)
+        lbl = f"{'⚠️ ' if u else ''}{p['display_name']} ({short_shop_name(p['home_shop'])}) — 結餘 {float(b.get('ot_balance') or 0):+g}h" + (f"｜待核對 {u}日" if u else "")
+        emp_labels.append(lbl)
+        label_to_emp[lbl] = emp
+
+    c_pick, c_filt = st.columns([3, 1.4], vertical_alignment="bottom")
+    with c_pick:
+        picked_lbl = st.selectbox("選擇同事查看逐日更表與打卡對照", options=emp_labels, key=f"ledger-emp-{pool}-{wk_key}")
+    with c_filt:
+        only_interesting = st.toggle("只看有異常／加減", value=True, key=f"ledger-filt-{pool}-{wk_key}")
+
+    sel_emp = label_to_emp[picked_lbl]
+    sel_b = balances.get(sel_emp) or {}
+    st.caption(f"計算明細：**{sel_b.get('ot_breakdown', '')}**")
+
+    all_days = list(sel_b.get("ot_ledger_days") or [])
+    shown_days = [
+        d for d in all_days
+        if (not only_interesting)
+        or d.get("needs_review")
+        or d.get("status") == "confirmed"
+        or abs(float(d.get("roster_delta") or 0)) >= 0.05
+        or abs(float(d.get("effective_delta") or 0)) >= 0.05
+    ]
+
+    if not shown_days:
+        st.success("此同事基準後沒有任何異常或超時／補鐘紀錄。")
+        return
+
+    table_rows = []
+    for d in shown_days:
+        st_lbl = _STATUS_LABELS.get(d.get("status"), str(d.get("status") or ""))
+        if d.get("in_current_week"):
+            st_lbl = f"本週・{st_lbl}"
+        table_rows.append(
             {
-                "同事": f"{p['display_name']} ({emp})",
-                "常駐店": short_shop_name(p["home_shop"]),
-                "剩餘休假": b.get("rest_remaining", 0.0),
-                "休假計算明細": b.get("rest_breakdown", ""),
-                "上月結轉OT": b.get("ot_opening", 0.0),
-                "本月累計OT": b.get("ot_month_delta", 0.0),
-                "手動調整(h)": b.get("ot_manual_offset", 0.0),
-                "調整備註": b.get("ot_manual_note", ""),
-                "最新待補鐘": b.get("ot_balance", 0.0),
+                "日期": d["date"],
+                "分店": short_shop_name(d.get("shop_code") or ""),
+                "更表班次": d.get("roster_text") or "—",
+                "實際打卡": d.get("daka_text") or "—",
+                "打卡地點": d.get("daka_places") or "—",
+                "更表加減": float(d.get("roster_delta") or 0.0),
+                "打卡建議": float(d.get("daka_delta") or 0.0),
+                "採用加減": float(d.get("effective_delta") or 0.0),
+                "狀態": st_lbl,
+                "說明": d.get("flag_reason") or "",
             }
         )
 
-    df = pd.DataFrame(rows)
-    edited = st.data_editor(
-        df,
+    st.dataframe(
+        pd.DataFrame(table_rows),
         hide_index=True,
-        num_rows="fixed",
-        disabled=["同事", "常駐店", "剩餘休假", "休假計算明細", "上月結轉OT", "本月累計OT", "最新待補鐘"],
-        column_config={
-            "剩餘休假": st.column_config.NumberColumn("剩餘休假(日)", format="%.1f"),
-            "上月結轉OT": st.column_config.NumberColumn("上月OT(h)", format="%+.2f"),
-            "本月累計OT": st.column_config.NumberColumn("本月累計(h)", format="%+.2f"),
-            "手動調整(h)": st.column_config.NumberColumn("手動調整(h)", step=0.25, format="%+.2f"),
-            "最新待補鐘": st.column_config.NumberColumn("最新待補鐘(h)", format="%+.2f"),
-        },
         width="stretch",
-        height=min(460, 44 + len(rows) * 36),
-        key=f"bal-editor-{week_dates[0].isoformat()}",
+        height=min(360, 44 + len(table_rows) * 35),
+        column_config={
+            "更表加減": st.column_config.NumberColumn("更表(h)", format="%+.2f"),
+            "打卡建議": st.column_config.NumberColumn("打卡(h)", format="%+.2f"),
+            "採用加減": st.column_config.NumberColumn("採用(h)", format="%+.2f"),
+        },
+        alt="逐日更表與實際打卡補鐘對照表",
     )
 
-    if st.button("💾 儲存手動補鐘調整", type="primary", width="stretch", key=f"bal-save-{week_dates[0].isoformat()}"):
-        updates = []
-        for idx, emp in enumerate(emp_order):
-            updates.append(
-                {
-                    "employee_no": emp,
-                    "offset_hours": float(edited.iloc[idx]["手動調整(h)"] or 0.0),
-                    "note": str(edited.iloc[idx]["調整備註"] or "").strip(),
-                }
+    # 1-click day confirmation / override bar
+    with st.container(border=True):
+        st.markdown("**✏️ 單日確認／修正（儲存後永久鎖定該日補鐘，不再浮動）**")
+        day_opts = [
+            f"{d['date']}｜更表 {float(d.get('roster_delta') or 0):+g}h｜打卡 {float(d.get('daka_delta') or 0):+g}h"
+            + (f"｜{d.get('flag_reason')}" if d.get("flag_reason") else "")
+            for d in shown_days
+        ]
+        # Default to first needs_review day if present
+        def_idx = next((i for i, d in enumerate(shown_days) if d.get("needs_review")), 0)
+        picked_day_lbl = st.selectbox("選擇日期", options=day_opts, index=def_idx, key=f"ledger-day-{sel_emp}-{wk_key}")
+        day_obj = shown_days[day_opts.index(picked_day_lbl)]
+        d_iso = day_obj["date"]
+
+        b1, b2, b3, b4 = st.columns([1.2, 1.2, 1.4, 1.2], vertical_alignment="bottom")
+        with b1:
+            if st.button(
+                f"✅ 採用打卡 ({float(day_obj.get('daka_delta') or 0):+g}h)",
+                type="primary",
+                width="stretch",
+                key=f"ov-daka-{sel_emp}-{d_iso}",
+            ):
+                upsert_ot_day_override(
+                    sel_emp,
+                    d_iso,
+                    delta_hours=float(day_obj.get("daka_delta") or 0.0),
+                    source_choice="daka",
+                    reason=f"已確認採用打卡 ({day_obj.get('daka_text') or ''})",
+                )
+                st.toast(f"✅ 已鎖定 {d_iso} 採用打卡 {float(day_obj.get('daka_delta') or 0):+g}h。")
+                st.rerun()
+        with b2:
+            if st.button(
+                f"📋 維持更表 ({float(day_obj.get('roster_delta') or 0):+g}h)",
+                width="stretch",
+                key=f"ov-roster-{sel_emp}-{d_iso}",
+            ):
+                upsert_ot_day_override(
+                    sel_emp,
+                    d_iso,
+                    delta_hours=float(day_obj.get("roster_delta") or 0.0),
+                    source_choice="roster",
+                    reason=f"已確認維持更表 ({day_obj.get('roster_text') or ''})",
+                )
+                st.toast(f"✅ 已鎖定 {d_iso} 維持更表 {float(day_obj.get('roster_delta') or 0):+g}h。")
+                st.rerun()
+        with b3:
+            custom_h = st.number_input(
+                "自訂時數 (h)",
+                value=float(day_obj.get("effective_delta") or 0.0),
+                step=0.25,
+                format="%.2f",
+                key=f"ov-custom-val-{sel_emp}-{d_iso}",
             )
-        bulk_save_ot_adjustments(updates)
-        st.toast("✅ 已更新待補鐘手動調整。")
-        st.rerun()
+        with b4:
+            if st.button("💾 儲存自訂", width="stretch", key=f"ov-custom-btn-{sel_emp}-{d_iso}"):
+                upsert_ot_day_override(
+                    sel_emp,
+                    d_iso,
+                    delta_hours=float(custom_h),
+                    source_choice="manual",
+                    reason="人手核對自訂",
+                )
+                st.toast(f"✅ 已鎖定 {d_iso} 為 {float(custom_h):+g}h。")
+                st.rerun()
+
+        if day_obj.get("status") == "confirmed":
+            if st.button("↩️ 清除該日鎖定（回復自動比對）", key=f"ov-del-{sel_emp}-{d_iso}"):
+                delete_ot_day_override(sel_emp, d_iso)
+                st.toast(f"已清除 {d_iso} 手動鎖定。")
+                st.rerun()

@@ -77,11 +77,49 @@ def _read(path):
     raise SystemExit(f"讀不到 DAKA 檔案 {path}（{last_error}）")
 
 
+def chronological_punches(columns, values):
+    """Collect all filled (minutes, clock_str, kind, place) punches sorted chronologically.
+
+    Collapses accidental same-kind double-taps within <= 5 minutes so wrong-button
+    recovery and OT ledger checks see every real tap (including .2 / .3 punch columns).
+    """
+    raw = []
+    pending = None
+    for index, name in enumerate(columns):
+        kind = _column_kind(name)
+        if kind in {"in", "out"}:
+            if pending is not None and pending[0] is not None:
+                raw.append(pending)
+            mins = _minutes(values[index])
+            clk = _clock(values[index]) if mins is not None else ""
+            pending = (mins, clk, kind, "")
+        elif kind == "in-place" and pending is not None and pending[2] == "in":
+            pending = (pending[0], pending[1], pending[2], _shown(values[index]))
+        elif kind == "out-place" and pending is not None and pending[2] == "out":
+            pending = (pending[0], pending[1], pending[2], _shown(values[index]))
+    if pending is not None and pending[0] is not None:
+        raw.append(pending)
+    raw.sort(key=lambda item: item[0])
+    dedup = []
+    for item in raw:
+        if dedup and abs(item[0] - dedup[-1][0]) <= 5 and item[2] == dedup[-1][2]:
+            if not dedup[-1][3] and item[3]:
+                dedup[-1] = (dedup[-1][0], dedup[-1][1], dedup[-1][2], item[3])
+            continue
+        dedup.append(item)
+    return dedup
+
+
 def _pair_punches(columns, values):
     """First 上班 is arrival. Last 下班 is leaving. The lunch pair in between is ignored.
 
-    A day that starts with 下班 is a forgotten morning clock-in. A later 上班 is the
-    return from lunch, not the start of the shift.
+    A day that starts with 下班 is normally a forgotten morning clock-in (e.g. lunch-out
+    at 13:06 followed by lunch-return at 14:01). Two wrong-button edge cases are recovered:
+    1. Morning wrong-button tap: 下班 followed within <= 15 min by 上班 (e.g. 08:53 then 08:56),
+       or a full-day >= 8h span starting on 下班.
+    2. Late wrong-button clock-out: a final 上班 punch (e.g. 上班.2 = 21:15 after 下班.1 = 18:02)
+       that is >= 90 min after the last 下班 (or >= 30 min when >= 5 punches already exist),
+       and >= 180 min after day start.
     """
     arrivals = []
     leaves = []
@@ -117,6 +155,28 @@ def _pair_punches(columns, values):
         clock_in, in_place = _clock(arrivals[0][0]), arrivals[0][1]
     if leaves:
         clock_out, out_place = _clock(leaves[-1][0]), leaves[-1][1]
+
+    all_pts = chronological_punches(columns, values)
+    if len(all_pts) >= 2:
+        first_m, first_clk, first_kind, first_place = all_pts[0]
+        last_m, last_clk, last_kind, last_place = all_pts[-1]
+        # 1. Recover wrong-button morning arrival (e.g. tapped 下班 08:53 then 上班 08:56, or >= 8h full shift)
+        if missing_morning_in and not clock_in and first_kind == "out":
+            second_m, _s_clk, second_kind, _s_pl = all_pts[1]
+            quick_re_tap = (second_kind == "in" and (second_m - first_m) <= 15)
+            full_day_span = (last_m - first_m) >= 480
+            if quick_re_tap or full_day_span:
+                clock_in, in_place = first_clk, first_place
+        # 2. Recover wrong-button final clock-out (e.g. 上班.2 = 21:15 after 下班.1 = 18:02 at second shop)
+        if last_kind == "in" and (last_m - first_m) >= 180:
+            cur_out_m = _minutes(clock_out) if clock_out else None
+            if cur_out_m is None:
+                if (last_m - first_m) >= 240:
+                    clock_out, out_place = last_clk, last_place
+            else:
+                gap_after_out = last_m - cur_out_m
+                if gap_after_out >= 90 or (len(all_pts) >= 5 and gap_after_out >= 30):
+                    clock_out, out_place = last_clk, last_place
     return clock_in, in_place, clock_out, out_place
 
 

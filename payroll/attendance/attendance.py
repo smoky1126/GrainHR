@@ -78,24 +78,41 @@ def _clock(value):
 
 
 def xiaban(book):
-    # 获取最晚下班时间
+    # 获取最晚下班时间（並兼容誤按「上班.2/.3」作為最後收工打卡的情況）
     list1 = []
-    # 按行遍历
-    for index, row in book.iterrows():
-        col_list = list(book.columns.values)
-        num1 = len(col_list)
-        str11, str1 = 'nan','nan'
-        time11 = datetime(2001, 1, 1, 0, 0)
-        for i in range(num1-1,1,-1):
-            if '下班' in col_list[i]:
-                if '地點' not in col_list[i] and '位置' not in col_list[i]:
-                    time1 = _clock(row[col_list[i]])
-                    if time1 is not None and time1 > time11:
-                        time11 = time1
-                        str11 = row[col_list[i]]
-        if time11 > datetime(2001, 1, 1, 0, 0):
-            str1 = str11
-        list1.append(str1)
+    col_list = list(book.columns.values)
+    num1 = len(col_list)
+    for _index, row in book.iterrows():
+        best_out = datetime(2001, 1, 1, 0, 0)
+        best_out_str = 'nan'
+        all_times = []
+        for i in range(num1):
+            cname = str(col_list[i])
+            if '地點' in cname or '位置' in cname or '地点' in cname or cname.startswith('應') or cname.startswith('应'):
+                continue
+            if '下班' in cname or '上班' in cname:
+                t = _clock(row[col_list[i]])
+                if t is None:
+                    continue
+                is_out = '下班' in cname
+                all_times.append((t, is_out, row[col_list[i]]))
+                if is_out and t > best_out:
+                    best_out = t
+                    best_out_str = row[col_list[i]]
+        if len(all_times) >= 2:
+            all_times.sort(key=lambda item: item[0])
+            first_t = all_times[0][0]
+            last_t, last_is_out, last_raw = all_times[-1]
+            span_mins = (last_t - first_t).total_seconds() / 60.0
+            if not last_is_out and span_mins >= 180:
+                if best_out <= datetime(2001, 1, 1, 0, 0):
+                    if span_mins >= 240:
+                        best_out, best_out_str = last_t, last_raw
+                else:
+                    gap_mins = (last_t - best_out).total_seconds() / 60.0
+                    if gap_mins >= 90 or (len(all_times) >= 5 and gap_mins >= 30):
+                        best_out, best_out_str = last_t, last_raw
+        list1.append(best_out_str if best_out > datetime(2001, 1, 1, 0, 0) else 'nan')
     return list1
 
 
