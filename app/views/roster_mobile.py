@@ -240,7 +240,7 @@ def _count_blank_ft_days(year, month, shop_people, by_key):
 
 
 def _blank_ft_entries(year, month, shop_code, pool, shop_people, by_key, usual_map, *, skip_key=None):
-    """Build entries for all blank FT employed days in `(year, month)` so first tap completes the team."""
+    """Build entries for all blank FT employed days in `(year, month)` so any edit completes the team."""
     last_day = calendar.monthrange(year, month)[1]
     entries = []
     for p in shop_people:
@@ -258,6 +258,22 @@ def _blank_ft_entries(year, month, shop_code, pool, shop_people, by_key, usual_m
                 continue
             entries.append(_make_shift_entry(p, d, shop_code, pool, my_s))
     return entries
+
+
+def _effective_month_shifts(year, month, shop_code, pool, shop_people, month_shifts, usual_map):
+    """Return `(effective_shifts, effective_by_key)` where active FT staff default to working their
+    fixed shift on every employed day that has no explicit record yet (PTs stay blank per Option A).
+
+    Guarantees 100% consistency across the tap calendar, Google-Sheet monthly table, daily coverage,
+    and all 3 JPEG exports without writing to `roster.db` on read-only views.
+    """
+    raw_by_key = {(r["employee_no"], r["work_date"]): r for r in (month_shifts or [])}
+    synth = _blank_ft_entries(year, month, shop_code, pool, shop_people, raw_by_key, usual_map)
+    eff_shifts = list(month_shifts or []) + synth
+    eff_by_key = dict(raw_by_key)
+    for row in synth:
+        eff_by_key[(row["employee_no"], row["work_date"])] = row
+    return eff_shifts, eff_by_key
 
 
 def _leave_short_tag(txt):
@@ -328,7 +344,7 @@ def _render_fixed_shifts_expander(shop_code, pool, cal_y, cal_m, shop_people, by
             st.rerun()
 
 
-def _render_tap_schedule_tab(shop_code, pool, cal_y, cal_m, shop_people, by_key, usual_map, presets):
+def _render_tap_schedule_tab(shop_code, pool, cal_y, cal_m, shop_people, raw_by_key, by_key, usual_map, presets):
     """Tab 1: 👆 點假排更 — 1-tap staff pills + 1-tap edge-to-edge 31-day iPhone calendar."""
     if not shop_people:
         st.info("本月暫無在職同事。")
@@ -486,7 +502,11 @@ def _render_tap_schedule_tab(shop_code, pool, cal_y, cal_m, shop_people, by_key,
                     + f" · {cur_txt or ('預設 ' + my_shift if not is_pt else '唔返')}"
                 )
                 if col.button(btn_lbl, type=btn_type, width="stretch", help=help_txt, key=f"mob-calbtn-{picked_emp}-{iso}"):
-                    entries = []
+                    # Persist any unmaterialized FT defaults alongside the manager's edit so payroll & DB stay 100% synced!
+                    entries = _blank_ft_entries(
+                        cal_y, cal_m, shop_code, pool, shop_people, raw_by_key, usual_map,
+                        skip_key=(picked_emp, iso) if not is_pt else None,
+                    )
                     if is_pt:
                         if brush == "work":
                             new_val = "" if (cur_txt and not is_leave_text(cur_txt)) else my_shift
@@ -498,13 +518,6 @@ def _render_tap_schedule_tab(shop_code, pool, cal_y, cal_m, shop_people, by_key,
                         bulk_upsert_shifts(entries)
                         st.toast(f"✅ {_short_person_name(person)} {d.month}/{d.day} → {new_val or '唔返'}")
                     else:
-                        # Auto-fill ALL blank FT working days for this month on first holiday tap!
-                        entries.extend(
-                            _blank_ft_entries(
-                                cal_y, cal_m, shop_code, pool, shop_people, by_key, usual_map,
-                                skip_key=(picked_emp, iso),
-                            )
-                        )
                         if brush == "custom":
                             new_val = my_shift if cur_txt == custom_shift_val else custom_shift_val
                         else:
@@ -583,27 +596,15 @@ def _render_tap_schedule_tab(shop_code, pool, cal_y, cal_m, shop_people, by_key,
     _render_fixed_shifts_expander(shop_code, pool, cal_y, cal_m, shop_people, by_key, usual_map, presets)
 
 
-def _render_sheet_and_daily_tab(shop_code, pool, cal_y, cal_m, shop_people, by_key, usual_map, presets):
+def _render_sheet_and_daily_tab(shop_code, pool, cal_y, cal_m, shop_people, raw_by_key, by_key, usual_map, presets):
     """Tab 2: 📊 全月總表 — Classic Google-Sheet stacked weekly table + optional 1-day coverage check."""
     if not shop_people:
         st.info("本月暫無在職同事。")
         return
 
-    blank_ft = _count_blank_ft_days(cal_y, cal_m, shop_people, by_key)
-    if blank_ft > 0:
-        if st.button(
-            f"✨ 一鍵補齊 {cal_m}月全部全職返工（未填 {blank_ft} 格）",
-            type="primary",
-            width="stretch",
-            key=f"mob-init-ft-{shop_code}-{cal_y}-{cal_m}",
-        ):
-            filled = bulk_upsert_shifts(_blank_ft_entries(cal_y, cal_m, shop_code, pool, shop_people, by_key, usual_map))
-            st.toast(f"✅ 已填好 {filled} 格全職固定班次！")
-            st.rerun()
-
     day_check_on = st.toggle("👥 改用「逐日睇人手」檢查開門班次", value=False, key=f"mob-sheet-daychk-{shop_code}")
     if day_check_on:
-        _render_daily_check_panel(shop_code, pool, cal_y, cal_m, shop_people, by_key, usual_map, presets)
+        _render_daily_check_panel(shop_code, pool, cal_y, cal_m, shop_people, raw_by_key, by_key, usual_map, presets)
         return
 
     weeks = month_weeks(cal_y, cal_m)
@@ -696,7 +697,8 @@ def _render_sheet_and_daily_tab(shop_code, pool, cal_y, cal_m, shop_people, by_k
 
             def _on_gs_change(widget_key=ed_key, col_map=day_col_to_date):
                 edited = (st.session_state.get(widget_key) or {}).get("edited_rows") or {}
-                entries = []
+                edits = []
+                edited_keys = set()
                 for r_raw, changes in edited.items():
                     r_i = int(r_raw)
                     if r_i < 0 or r_i >= len(shop_people):
@@ -706,10 +708,15 @@ def _render_sheet_and_daily_tab(shop_code, pool, cal_y, cal_m, shop_people, by_k
                         d_obj = col_map.get(c_nm)
                         if d_obj is None or not _is_employed_on(person, d_obj) or str(new_val or "") == "已離職":
                             continue
-                        entries.append(_make_shift_entry(person, d_obj, shop_code, pool, new_val or ""))
-                if entries:
-                    bulk_upsert_shifts(entries)
-                    st.toast(f"✅ 已儲存（{len(entries)} 格）")
+                        edited_keys.add((person["employee_no"], d_obj.isoformat()))
+                        edits.append(_make_shift_entry(person, d_obj, shop_code, pool, new_val or ""))
+                if edits:
+                    base_ft = [
+                        e for e in _blank_ft_entries(cal_y, cal_m, shop_code, pool, shop_people, raw_by_key, usual_map)
+                        if (e["employee_no"], e["work_date"]) not in edited_keys
+                    ]
+                    bulk_upsert_shifts(base_ft + edits)
+                    st.toast(f"✅ 已儲存（{len(edits)} 格）")
 
             st.data_editor(
                 pd.DataFrame(records),
@@ -725,7 +732,7 @@ def _render_sheet_and_daily_tab(shop_code, pool, cal_y, cal_m, shop_people, by_k
             )
 
 
-def _render_daily_check_panel(shop_code, pool, cal_y, cal_m, shop_people, by_key, usual_map, presets):
+def _render_daily_check_panel(shop_code, pool, cal_y, cal_m, shop_people, raw_by_key, by_key, usual_map, presets):
     first_day = date(cal_y, cal_m, 1)
     last_day = date(cal_y, cal_m, calendar.monthrange(cal_y, cal_m)[1])
     def_day = date.today() if (date.today().year == cal_y and date.today().month == cal_m) else first_day
@@ -765,7 +772,11 @@ def _render_daily_check_panel(shop_code, pool, cal_y, cal_m, shop_people, by_key
 
             def _on_dchk_change(widget_key=sk, target_person=p):
                 new_val = st.session_state.get(widget_key) or ""
-                bulk_upsert_shifts([_make_shift_entry(target_person, picked_d, shop_code, pool, new_val)])
+                base_ft = _blank_ft_entries(
+                    cal_y, cal_m, shop_code, pool, shop_people, raw_by_key, usual_map,
+                    skip_key=(target_person["employee_no"], iso),
+                )
+                bulk_upsert_shifts(base_ft + [_make_shift_entry(target_person, picked_d, shop_code, pool, new_val)])
                 st.toast(f"✅ {_short_person_name(target_person)} → {new_val or '唔返'}")
 
             c_sel.selectbox(
@@ -787,25 +798,17 @@ def _render_daily_check_panel(shop_code, pool, cal_y, cal_m, shop_people, by_key
             badge = f":orange-badge[{cur_txt}]" if cur_txt else ":gray[唔返]"
             c_nm.markdown(f"**{_short_person_name(p)}** {badge}")
             if c_btn.button(f"改返 {my_s}", width="stretch", key=f"mob-dchk-add-{emp}-{iso}"):
-                bulk_upsert_shifts([_make_shift_entry(p, picked_d, shop_code, pool, my_s)])
+                base_ft = _blank_ft_entries(
+                    cal_y, cal_m, shop_code, pool, shop_people, raw_by_key, usual_map,
+                    skip_key=(emp, iso),
+                )
+                bulk_upsert_shifts(base_ft + [_make_shift_entry(p, picked_d, shop_code, pool, my_s)])
                 st.toast(f"✅ {_short_person_name(p)} 改返 {my_s}")
                 st.rerun()
 
 
-def _render_jpeg_save_tab(shop_code, shop_name, pool, cal_y, cal_m, month_people, month_shifts, by_key, usual_map):
+def _render_jpeg_save_tab(shop_code, shop_name, pool, cal_y, cal_m, month_people, eff_shifts, usual_map):
     """Tab 3: 🖼️ 存圖 — iPhone Camera Roll JPEG-only hub (Monthly Roster, Weekly Roster, HR Rest-Day Calendar)."""
-    blank_ft = _count_blank_ft_days(cal_y, cal_m, month_people, by_key)
-    if blank_ft > 0:
-        if st.button(
-            f"✨ 補齊 {cal_m}月未填全職返工（{blank_ft} 格）再出圖",
-            type="primary",
-            width="stretch",
-            key=f"mob-exp-init-ft-{shop_code}-{cal_y}-{cal_m}",
-        ):
-            filled = bulk_upsert_shifts(_blank_ft_entries(cal_y, cal_m, shop_code, pool, month_people, by_key, usual_map))
-            st.toast(f"✅ 已補齊 {filled} 格！")
-            st.rerun()
-
     pic_kind = st.segmented_control(
         "圖片類型",
         options=["monthly", "weekly", "calendar"],
@@ -819,7 +822,7 @@ def _render_jpeg_save_tab(shop_code, shop_name, pool, cal_y, cal_m, month_people
     st.caption("📱 **iPhone 存圖：** 長按下方圖片 → 選「儲存到相片」直接存入相簿。")
 
     if pic_kind == "monthly":
-        jpg_bytes = render_monthly_roster_jpeg(cal_y, cal_m, shop_code, month_people, month_shifts)
+        jpg_bytes = render_monthly_roster_jpeg(cal_y, cal_m, shop_code, month_people, eff_shifts)
         st.download_button(
             f"🖼️ 儲存 {cal_m}月全月更表 (JPEG)",
             data=jpg_bytes,
@@ -856,6 +859,18 @@ def _render_jpeg_save_tab(shop_code, shop_name, pool, cal_y, cal_m, month_people
         span_str = f"{wk_dates[0].month}月{wk_dates[0].day}日-{wk_dates[-1].month}月{wk_dates[-1].day}日"
         raw_wk = load_shifts(wk_dates[0].isoformat(), wk_dates[-1].isoformat(), pool=pool)
         wk_shifts = _filter_shop_shifts(raw_wk, shop_code, {p["employee_no"] for p in month_people})
+        wk_by_key = {(r["employee_no"], r["work_date"]): r for r in wk_shifts}
+        # Synthesize FT default working shifts for any blank days in this week (incl. current month)
+        for p in month_people:
+            if p.get("is_pt"):
+                continue
+            emp = p["employee_no"]
+            my_s = _person_usual_shift(p, usual_map, pool)
+            for d in wk_dates:
+                if not _is_employed_on(p, d):
+                    continue
+                if (emp, d.isoformat()) not in wk_by_key:
+                    wk_shifts.append(_make_shift_entry(p, d, shop_code, pool, my_s))
         wk_jpg = render_roster_week_jpeg(
             month_people,
             wk_dates,
@@ -885,7 +900,7 @@ def _render_jpeg_save_tab(shop_code, shop_name, pool, cal_y, cal_m, month_people
     st.session_state["mob-include-pt-val"] = inc_pt
     scope_tag = "全員" if inc_pt else "全職"
     cal_jpg = render_monthly_leave_calendar_jpeg(
-        cal_y, cal_m, shop_code, month_people, month_shifts, include_pt=inc_pt
+        cal_y, cal_m, shop_code, month_people, eff_shifts, include_pt=inc_pt
     )
     st.download_button(
         f"🖼️ 儲存 {cal_m}月 HR 休假月曆 (JPEG)",
@@ -899,7 +914,7 @@ def _render_jpeg_save_tab(shop_code, shop_name, pool, cal_y, cal_m, month_people
     )
     st.image(cal_jpg, width="stretch", alt=f"{shop_name} {cal_y}年{cal_m}月 全員休假月曆")
 
-    sum_rows = summarize_month_roster(cal_y, cal_m, shop_code, month_people, month_shifts, include_pt=inc_pt)
+    sum_rows = summarize_month_roster(cal_y, cal_m, shop_code, month_people, eff_shifts, include_pt=inc_pt)
     if sum_rows:
         st.dataframe(
             pd.DataFrame(
@@ -959,16 +974,19 @@ def render_scoped_manager_roster(mgr_shops, staff_df, info):
         st.session_state["mob-cal-ym"] = _month_shift_ym(cal_y, cal_m, 1)
         st.rerun()
 
-    # Load full-month staff + shifts + fixed shifts once
+    # Load full-month staff + shifts + fixed shifts once, with FT default-working synthesized cleanly
     raw_month_shifts = load_month_shifts(cal_y, cal_m, pool=pool)
     month_people = _load_shop_people_for_month(staff_df, shop_code, pool, cal_y, cal_m, raw_month_shifts)
     month_emp_set = {p["employee_no"] for p in month_people}
     month_shifts = _filter_shop_shifts(raw_month_shifts, shop_code, month_emp_set)
-    by_key = {(r["employee_no"], r["work_date"]): r for r in month_shifts}
+    raw_by_key = {(r["employee_no"], r["work_date"]): r for r in month_shifts}
     usual_map = infer_usual_shifts_for_shop(
         shop_code, month_people, ref_year=cal_y, ref_month=cal_m, lookback_months=2
     )
     presets = _shop_presets(pool, usual_map)
+    eff_shifts, eff_by_key = _effective_month_shifts(
+        cal_y, cal_m, shop_code, pool, month_people, month_shifts, usual_map
+    )
 
     # Flat 3-tab navigation (ZERO nested tabs!)
     tab = st.segmented_control(
@@ -982,8 +1000,8 @@ def render_scoped_manager_roster(mgr_shops, staff_df, info):
     ) or "tap"
 
     if tab == "tap":
-        _render_tap_schedule_tab(shop_code, pool, cal_y, cal_m, month_people, by_key, usual_map, presets)
+        _render_tap_schedule_tab(shop_code, pool, cal_y, cal_m, month_people, raw_by_key, eff_by_key, usual_map, presets)
     elif tab == "sheet":
-        _render_sheet_and_daily_tab(shop_code, pool, cal_y, cal_m, month_people, by_key, usual_map, presets)
+        _render_sheet_and_daily_tab(shop_code, pool, cal_y, cal_m, month_people, raw_by_key, eff_by_key, usual_map, presets)
     else:
-        _render_jpeg_save_tab(shop_code, shop_name, pool, cal_y, cal_m, month_people, month_shifts, by_key, usual_map)
+        _render_jpeg_save_tab(shop_code, shop_name, pool, cal_y, cal_m, month_people, eff_shifts, usual_map)

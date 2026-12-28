@@ -799,6 +799,17 @@ class TestRosterUIAndRBAC(unittest.TestCase):
         usual_ov = infer_usual_shifts_for_shop(shop_use, ppl_jan04, ref_year=2027, ref_month=1)
         self.assertEqual(usual_ov.get("PT01"), "08:30-17:00")
 
+        # Verify `_effective_month_shifts()` auto-fills FT defaults for immediate JPEG/table display
+        # even when roster.db is completely empty (PT stays blank; resigned P002 stops at 2027-01-10!)
+        from app.views.roster_mobile import _effective_month_shifts
+
+        eff_list, eff_map = _effective_month_shifts(2027, 1, shop_use, "production", ppl_jan04, [], usual_ov)
+        self.assertEqual(eff_map[("P001", "2027-01-15")]["shift_text"], "05:30-15:00")
+        self.assertEqual(eff_map[("P002", "2027-01-10")]["shift_text"], "06:30-16:00")
+        self.assertNotIn(("P002", "2027-01-11"), eff_map)
+        self.assertNotIn(("PT01", "2027-01-15"), eff_map)
+        self.assertEqual(len(eff_list), 31 + 10)
+
         info_jan = parse_month("2027-01")
 
         def run_mobile_mgr():
