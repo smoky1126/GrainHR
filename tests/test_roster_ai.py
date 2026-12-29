@@ -1777,6 +1777,15 @@ class TestRetailAIRoster(unittest.TestCase):
             self.assertEqual(sp["split_end"], "16:30")
             self.assertEqual(val["staff_deltas"][sp["employee_no"]]["week_ot_delta"], 0.0)
 
+        # Long-holiday Sat detection: Jan 2 (day after Jan 1 PH) drops target_sat from 3 -> 2.5,
+        # while regular Jan 9 Sat keeps target_sat = 3!
+        from payroll.roster.solver_production import _is_long_holiday_sat, _target_for_day
+        sat_rule = {"min_sat": 2.5, "target_sat": 3, "target_sat_long_holiday": 2.5}
+        self.assertTrue(_is_long_holiday_sat(date(2027, 1, 2)))
+        self.assertEqual(_target_for_day(sat_rule, "Sat", d_obj=date(2027, 1, 2)), 2.5)
+        self.assertFalse(_is_long_holiday_sat(date(2027, 1, 9)))
+        self.assertEqual(_target_for_day(sat_rule, "Sat", d_obj=date(2027, 1, 9)), 3)
+
 
 if __name__ == "__main__":
     unittest.main()

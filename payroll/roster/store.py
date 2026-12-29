@@ -940,6 +940,9 @@ def normalize_shop_rule(shop_code, raw_rule, pool="retail"):
         elif str(pool or "").strip().lower() == "production":
             cur_t = _normalize_hc_num(base.get(t_key) or base[m_key], base[m_key])
             base[t_key] = cur_t if cur_t >= base[m_key] else base[m_key]
+    if raw_rule.get("target_sat_long_holiday") is not None:
+        val_lh = _normalize_hc_num(raw_rule["target_sat_long_holiday"], base["min_sat"])
+        base["target_sat_long_holiday"] = val_lh if val_lh >= base["min_sat"] else base["min_sat"]
     for key in ("weekday_slots", "sat_slots", "sun_slots", "ph_slots", "comp_shifts"):
         if key in raw_rule and raw_rule[key] is not None:
             base[key] = _normalize_slots(raw_rule[key])
