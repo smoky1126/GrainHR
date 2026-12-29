@@ -76,6 +76,7 @@ from payroll.roster.solver_rebalance import (
     grant_tight_shop_double_rest,
     rebalance_cross_shop_third_rest,
     rebalance_overstaffed_days,
+    unwind_bidirectional_cross_swaps,
 )
 from payroll.roster.store import (
     is_leave_text,
@@ -524,6 +525,7 @@ def solve_retail_schedule(
     # Post-rebalance consecutive-rest & avoid-pair polish so any rest day added or transferred
     # during the final cleanup pass is also snapped into consecutive blocks.
     polish_consecutive_rest_and_avoid_pairs(ctx)
+    unwind_bidirectional_cross_swaps(ctx)
 
     # Steps 6c & 7: OT balance swaps & opportunistic comp shifts
     ot_comp_notes = polish_ot_and_comp_shifts(ctx)

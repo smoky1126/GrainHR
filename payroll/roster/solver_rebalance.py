@@ -15,6 +15,23 @@ from payroll.roster.store import (
 )
 
 
+def _has_reverse_visitor(ctx, from_shop, to_shop, iso, *, exclude_emp=None):
+    """True if any worker whose home_shop == `to_shop` is already visiting `from_shop` on `iso`."""
+    if not from_shop or not to_shop or from_shop == to_shop:
+        return False
+    for (e_id, e_iso), e_row in ctx.assign.items():
+        if e_iso != iso or e_id == exclude_emp:
+            continue
+        if is_leave_text(e_row.get("shift_text") or ""):
+            continue
+        ep = ctx.by_emp.get(e_id)
+        if not ep or ep.get("home_shop") != to_shop:
+            continue
+        if e_row.get("shop_code") == from_shop or e_row.get("split_shop") == from_shop:
+            return True
+    return False
+
+
 def _try_flip_following_am_to_pm(ctx, emp, start_idx):
     """If placing `emp` on PM at `start_idx - 1` caused a PM->AM flip at `start_idx` (and possibly subsequent days),
     try swapping `emp`'s AM shift(s) with a same-shop non-locked PM teammate on each affected day.
@@ -146,6 +163,9 @@ def rebalance_overstaffed_days(ctx):
                         if handoff_1a is None:
                             continue
                     for target_sc in cand_ts:
+                        # Never create a pointless A<->B cross-swap on the same day (e.g. TKS local -> WC while WC staff is already visiting TKS)
+                        if p_rm.get("home_shop") == sc_q and _has_reverse_visitor(ctx, sc_q, target_sc, iso_q, exclude_emp=emp_rm):
+                            continue
                         for (t_emp, t_iso), t_entry in list(assign.items()):
                             if t_iso != iso_q or t_entry["shop_code"] != target_sc or t_entry.get("split_shop"):
                                 continue
@@ -238,6 +258,7 @@ def rebalance_overstaffed_days(ctx):
                                 if (t_emp, d_i) in assign and is_leave_text(assign[(t_emp, d_i)]["shift_text"])
                             ) else 1
                             cand_key = (
+                                0 if p_rm.get("home_shop") == target_sc else 1,
                                 t_rc,
                                 adj_bonus if t_rc >= 2 else 0,
                                 -(t_rem - t_rc) if t_rc >= 2 else 0.0,
@@ -283,6 +304,8 @@ def rebalance_overstaffed_days(ctx):
                     saved_rm = dict(assign[(emp_rm, iso_q)])
                     did_1b = False
                     for target_sc in t_shops:
+                        if p_rm.get("home_shop") == sc_q and _has_reverse_visitor(ctx, sc_q, target_sc, iso_q, exclude_emp=emp_rm):
+                            continue
                         tw_cnt, tmin_q, tam_q, _tpm_q, _trpm_q = ctx.day_shop_stats(target_sc, iso_q)
                         if (tmin_q <= 2 and tw_cnt >= tmin_q) or (tw_cnt + 1 - tmin_q) >= excess:
                             continue
@@ -810,3 +833,58 @@ def grant_tight_shop_double_rest(ctx):
                 break
         if not granted_6a3:
             break
+
+
+def unwind_bidirectional_cross_swaps(ctx):
+    """Safety pass: eliminate any same-day A->B + B->A bidirectional cross-swap by returning both staff home."""
+    assign = ctx.assign
+    by_emp = ctx.by_emp
+    hard_locked = ctx.hard_locked
+
+    for iso in ctx.ordered_isos:
+        for _round in range(6):
+            visitors = []
+            for (emp, d_iso), row in list(assign.items()):
+                if d_iso != iso or (emp, iso) in hard_locked:
+                    continue
+                if row.get("split_shop") or is_leave_text(row.get("shift_text") or ""):
+                    continue
+                p = by_emp.get(emp)
+                if not p or p.get("is_pt"):
+                    continue
+                home = p.get("home_shop") or ""
+                cur_sc = row.get("shop_code") or ""
+                if home and cur_sc and home != cur_sc:
+                    visitors.append((emp, home, cur_sc, row))
+
+            unwound = False
+            for i in range(len(visitors)):
+                emp_a, home_a, sc_a, row_a = visitors[i]
+                for j in range(i + 1, len(visitors)):
+                    emp_b, home_b, sc_b, row_b = visitors[j]
+                    if home_a != sc_b or home_b != sc_a:
+                        continue
+                    pa, pb = by_emp[emp_a], by_emp[emp_b]
+                    sh_a, sh_b = row_a["shift_text"], row_b["shift_text"]
+                    pol_a = shift_polarity(sh_a, "")
+                    pol_b = shift_polarity(sh_b, "")
+                    if not _newcomer_polarity_allowed(pa, pol_b) or not _newcomer_polarity_allowed(pb, pol_a):
+                        continue
+                    saved_a, saved_b = dict(row_a), dict(row_b)
+                    ctx.put(emp_a, iso, home_a, sh_b)
+                    ctx.put(emp_b, iso, home_b, sh_a)
+                    ok = (
+                        ctx.max_streak_for(emp_a) <= 6
+                        and ctx.max_streak_for(emp_b) <= 6
+                        and not ctx.has_continuity_flip(emp_a)
+                        and not ctx.has_continuity_flip(emp_b)
+                    )
+                    if ok:
+                        unwound = True
+                        break
+                    assign[(emp_a, iso)] = saved_a
+                    assign[(emp_b, iso)] = saved_b
+                if unwound:
+                    break
+            if not unwound:
+                break

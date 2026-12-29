@@ -316,7 +316,20 @@ def _run_pass_e_surplus(ctx, idx, iso, dtype):
         )
         home_is_full = home_cur_today >= home_min_today
 
+        def _has_reverse_visitor_today(from_sc, to_sc, *, exclude_emp=None):
+            if not from_sc or not to_sc or from_sc == to_sc:
+                return False
+            for (oe, od), orow in assign.items():
+                if od != iso or oe == exclude_emp or is_leave_text(orow.get("shift_text") or ""):
+                    continue
+                op = by_emp.get(oe)
+                if op and op.get("home_shop") == to_sc and (orow.get("shop_code") == from_sc or orow.get("split_shop") == from_sc):
+                    return True
+            return False
+
         def _cross_holiday_target_score(traveler_p, target_sc, t_emp, t_entry, *, allow_second_rest):
+            if _has_reverse_visitor_today(traveler_p.get("home_shop"), target_sc, exclude_emp=traveler_p.get("employee_no")):
+                return None
             if t_entry["shop_code"] != target_sc or t_entry.get("split_shop"):
                 return None
             if (t_emp, iso) in hard_locked or is_leave_text(t_entry["shift_text"]):
@@ -529,6 +542,8 @@ def _run_pass_e_surplus(ctx, idx, iso, dtype):
                 for target_sc in travel_targets:
                     if target_sc not in shop_rules or target_sc == home:
                         continue
+                    if _has_reverse_visitor_today(home, target_sc, exclude_emp=emp):
+                        continue
                     t_min = max(1, _min_for_day(shop_rules[target_sc], dtype) + ctx.extra_need.get((target_sc, iso), 0))
                     t_cur = sum(
                         1 for (_oe, _od), _oe_r in assign.items()
@@ -569,6 +584,8 @@ def _run_pass_e_surplus(ctx, idx, iso, dtype):
                         continue
                     saved_tr = assign.pop((tr_emp, iso))
                     for target_sc in tr_targets:
+                        if _has_reverse_visitor_today(home, target_sc, exclude_emp=tr_emp):
+                            continue
                         t_min = max(1, _min_for_day(shop_rules[target_sc], dtype) + ctx.extra_need.get((target_sc, iso), 0))
                         t_cur = sum(
                             1 for (_oe, _od), _oe_r in assign.items()

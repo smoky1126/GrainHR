@@ -1636,6 +1636,82 @@ class TestRetailAIRoster(unittest.TestCase):
         self.assertEqual(by_ed[("S1B", week[0].isoformat())]["shift_text"], "12:15-21:45")
         self.assertEqual(by_ed[("S2A", week[0].isoformat())]["shift_text"], "08:15-17:45")
 
+    def test_no_bidirectional_cross_swap_when_rebalancing_overstaffed_shop(self):
+        """Rebalancing an overstaffed shop must return visitors home and NEVER create an A->B + B->A swap."""
+        from datetime import timedelta
+        from payroll.roster.solver_helpers import SolverContext
+        from payroll.roster.solver_rebalance import rebalance_overstaffed_days, unwind_bidirectional_cross_swaps
+
+        sc_a = self.s1
+        sc_b = self.s2 if self.s2 != sc_a else "S2_Retail"
+        week = [date(2027, 1, 4) + timedelta(days=i) for i in range(7)]
+        d0 = week[0].isoformat()
+        hctx = {"days": [{"date": d.isoformat(), "day_type": "Weekday"} for d in week]}
+        rules = {
+            sc_a: {
+                "min_weekday": 3, "min_sat": 3, "min_sun": 3, "min_ph": 3,
+                "weekday_slots": [
+                    {"role": "am", "time": "07:45-17:15"},
+                    {"role": "long", "time": "08:30-21:15"},
+                    {"role": "pm", "time": "11:45-21:15"},
+                ],
+                "sat_slots": [{"role": "am", "time": "08:30-18:00"}, {"role": "pm", "time": "11:45-21:15"}, {"role": "pm", "time": "11:45-21:15"}],
+                "sun_slots": [{"role": "am", "time": "08:30-18:00"}, {"role": "pm", "time": "11:45-21:15"}, {"role": "pm", "time": "11:45-21:15"}],
+                "ph_slots": [{"role": "am", "time": "08:30-18:00"}, {"role": "pm", "time": "11:45-21:15"}, {"role": "pm", "time": "11:45-21:15"}],
+            },
+            sc_b: {
+                "min_weekday": 3, "min_sat": 3, "min_sun": 3, "min_ph": 3,
+                "weekday_slots": [
+                    {"role": "am", "time": "07:00-16:30"},
+                    {"role": "pm", "time": "11:15-20:45"},
+                    {"role": "pm", "time": "11:15-20:45"},
+                ],
+                "sat_slots": [{"role": "am", "time": "07:30-17:00"}, {"role": "pm", "time": "11:15-20:45"}, {"role": "pm", "time": "11:15-20:45"}],
+                "sun_slots": [{"role": "am", "time": "07:30-17:00"}, {"role": "pm", "time": "11:15-20:45"}, {"role": "pm", "time": "11:15-20:45"}],
+                "ph_slots": [{"role": "am", "time": "07:30-17:00"}, {"role": "pm", "time": "11:15-20:45"}, {"role": "pm", "time": "11:15-20:45"}],
+            },
+        }
+        # Local A2 can visit B, while B1 (home B) is currently visiting A making A overstaffed (4/3)
+        def _prof(emp, home, cross):
+            return {
+                "employee_no": emp, "display_name": emp, "roster_name": emp, "is_pt": False,
+                "home_shop": home, "cross_shop_history": list(cross), "cross_shop_patterns": {},
+                "is_recent_newcomer": False, "trained_polarities": ["AM", "PM"],
+                "prev_streak_end": {"consecutive_days": 0, "last_polarity": ""},
+                "balance": {"rest_remaining": 4.0, "scheme": "hk", "ot_balance": 0.0},
+            }
+
+        profiles = [
+            _prof("A1", sc_a, []),
+            _prof("A2", sc_a, [sc_b]),
+            _prof("A3", sc_a, []),
+            _prof("B1", sc_b, [sc_a]),
+            _prof("B2", sc_b, []),
+            _prof("B3", sc_b, []),
+            _prof("B4", sc_b, []),
+        ]
+        ctx = SolverContext(week_dates=week, staff_profiles=profiles, shop_rules=rules, holiday_ctx=hctx)
+        # Seed Day 0: Shop A has A1, A2, A3 + visiting B1 (4/3 overstaffed); Shop B has B2, B3, B4 (3/3)
+        ctx.put("A1", d0, sc_a, "07:45-17:15")
+        ctx.put("A2", d0, sc_a, "08:30-21:15")
+        ctx.put("A3", d0, sc_a, "11:45-21:15")
+        ctx.put("B1", d0, sc_a, "11:45-21:15")
+        ctx.put("B2", d0, sc_b, "07:00-16:30")
+        ctx.put("B3", d0, sc_b, "11:15-20:45")
+        ctx.put("B4", d0, sc_b, "11:15-20:45")
+
+        rebalance_overstaffed_days(ctx)
+        # Must send visitor B1 back home to sc_b, NOT ship local A2 to sc_b while leaving B1 in sc_a!
+        self.assertEqual(ctx.assign[("A2", d0)]["shop_code"], sc_a)
+        self.assertEqual(ctx.assign[("B1", d0)]["shop_code"], sc_b)
+
+        # Also verify unwind_bidirectional_cross_swaps unwinds an existing A->B + B->A swap cleanly
+        ctx.put("A2", d0, sc_b, "11:15-20:45")
+        ctx.put("B1", d0, sc_a, "11:45-21:15")
+        unwind_bidirectional_cross_swaps(ctx)
+        self.assertEqual(ctx.assign[("A2", d0)]["shop_code"], sc_a)
+        self.assertEqual(ctx.assign[("B1", d0)]["shop_code"], sc_b)
+
 
 if __name__ == "__main__":
     unittest.main()
