@@ -829,6 +829,7 @@ def default_shop_rule(shop_code="", pool="retail"):
             ],
             "comp_shifts": [],
             "ot_delta_overrides": {},
+            "holiday_cover_rules": [],
             "extra_notes": "",
         }
     return {
@@ -855,8 +856,33 @@ def default_shop_rule(shop_code="", pool="retail"):
         ],
         "comp_shifts": [],
         "ot_delta_overrides": {},
+        "holiday_cover_rules": [],
         "extra_notes": "",
     }
+
+
+def _normalize_cover_rules(raw_rules):
+    """Normalize per-shop automatic holiday cover rules from config/DB.
+
+    Each rule dict has:
+      - `off`: employee_no whose leave triggers coverage
+      - `cover`: employee_no who automatically steps in
+      - `shift`: target shift time (e.g. '05:30-15:00'); falls back to off person's usual shift if blank
+      - `label`: optional short human label (e.g. '早更')
+    Priority follows list order when multiple `off` staff share the same `cover`.
+    """
+    out = []
+    for item in raw_rules or []:
+        if not isinstance(item, dict):
+            continue
+        off_emp = str(item.get("off") or "").strip()
+        cover_emp = str(item.get("cover") or "").strip()
+        if not off_emp or not cover_emp or off_emp == cover_emp:
+            continue
+        shift = normalize_shift_text(item.get("shift") or "")
+        label = str(item.get("label") or "").strip()
+        out.append({"off": off_emp, "cover": cover_emp, "shift": shift, "label": label})
+    return out
 
 
 def _normalize_slots(raw_slots):
@@ -920,9 +946,332 @@ def normalize_shop_rule(shop_code, raw_rule, pool="retail"):
             except (TypeError, ValueError):
                 continue
         base["ot_delta_overrides"] = clean_ov
+    if isinstance(raw_rule.get("holiday_cover_rules"), list):
+        base["holiday_cover_rules"] = _normalize_cover_rules(raw_rule["holiday_cover_rules"])
     if "extra_notes" in raw_rule and raw_rule["extra_notes"] is not None:
         base["extra_notes"] = str(raw_rule["extra_notes"]).strip()
     return base
+
+
+def holiday_cover_rules(shop_code, rules_by_shop=None):
+    """Return normalized holiday auto-cover rules for `shop_code` in priority order."""
+    sc = str(shop_code or "").strip()
+    if not sc:
+        return []
+    rule_map = rules_by_shop if isinstance(rules_by_shop, dict) else roster_rules_config()
+    raw = (rule_map.get(sc) or {}).get("holiday_cover_rules") or []
+    return _normalize_cover_rules(raw)
+
+
+def _short_staff_label(person, fallback=""):
+    if not isinstance(person, dict):
+        return str(fallback or "").strip()
+    return (
+        str(person.get("name_zh") or "").strip()
+        or str(person.get("display_name") or "").strip()
+        or str(person.get("roster_name") or "").strip()
+        or str(person.get("employee_no") or fallback or "").strip()
+    )
+
+
+def _person_employed_iso(person, iso):
+    if not isinstance(person, dict):
+        return False
+    s_iso = str(iso or "")[:10]
+    join_s = str(person.get("join_date") or "").strip()[:10]
+    if len(join_s) == 10 and s_iso < join_s:
+        return False
+    leave_s = str(person.get("leave_date") or "").strip()[:10]
+    if len(leave_s) == 10 and s_iso > leave_s:
+        return False
+    return True
+
+
+def _short_md(iso):
+    try:
+        dt = date.fromisoformat(str(iso)[:10])
+        return f"{dt.month}/{dt.day}"
+    except ValueError:
+        return str(iso)[:10]
+
+
+def reconcile_holiday_cover(
+    shop_code,
+    shop_people,
+    current_by_key,
+    pending_edits,
+    usual_map,
+    *,
+    pool="production",
+    rules_by_shop=None,
+):
+    """Apply configured `holiday_cover_rules` on dates touched by `pending_edits`.
+
+    When a primary staff member (`off`) takes leave, their designated backup (`cover`) is
+    automatically shifted to `rule['shift']` (in rule priority order). When the primary
+    staff member returns to work, the backup automatically reverts to their usual shift
+    (or switches to the next still-off colleague's cover shift). Manual overrides on the
+    backup staff member are always respected.
+
+    Returns `(final_edits, auto_notes, warning_notes)` where `final_edits` contains all
+    original `pending_edits` plus any auto-cover adjustments.
+    """
+    rules = holiday_cover_rules(shop_code, rules_by_shop=rules_by_shop)
+    edits_out = [dict(e) for e in (pending_edits or [])]
+    if not rules or not edits_out:
+        return edits_out, [], []
+
+    by_emp = {str(p.get("employee_no") or "").strip(): p for p in (shop_people or []) if p.get("employee_no")}
+    usual = {str(k).strip(): normalize_shift_text(v) for k, v in (usual_map or {}).items() if v}
+
+    def _usual_for(emp):
+        if emp in usual and usual[emp]:
+            return usual[emp]
+        p = by_emp.get(emp) or {}
+        if p.get("is_pt"):
+            return "08:30-17:00" if pool == "production" else "12:00-17:45"
+        return "07:00-16:30" if pool == "production" else "08:45-18:15"
+
+    def _rule_shift(rule):
+        return rule.get("shift") or _usual_for(rule["off"])
+
+    def _before_txt(emp, iso):
+        row = (current_by_key or {}).get((emp, iso))
+        txt = normalize_shift_text((row or {}).get("shift_text") or "")
+        if txt:
+            return txt
+        p = by_emp.get(emp)
+        if p and not p.get("is_pt") and _person_employed_iso(p, iso):
+            return _usual_for(emp)
+        return ""
+
+    # Index explicit pending edits by (emp, iso)
+    edit_idx = {}
+    dates_touched = {}
+    for idx, e in enumerate(edits_out):
+        emp = str(e.get("employee_no") or "").strip()
+        iso = str(e.get("work_date") or "")[:10]
+        if not emp or len(iso) != 10:
+            continue
+        edit_idx[(emp, iso)] = idx
+        dates_touched.setdefault(iso, set()).add(emp)
+
+    def _after_txt(emp, iso):
+        if (emp, iso) in edit_idx:
+            return normalize_shift_text(edits_out[edit_idx[(emp, iso)]].get("shift_text") or "")
+        return _before_txt(emp, iso)
+
+    def _set_cover_shift(cover_emp, iso, new_shift):
+        p = by_emp[cover_emp]
+        if (cover_emp, iso) in edit_idx:
+            edits_out[edit_idx[(cover_emp, iso)]]["shift_text"] = new_shift
+            edits_out[edit_idx[(cover_emp, iso)]]["shop_code"] = shop_code
+            edits_out[edit_idx[(cover_emp, iso)]]["split_shop"] = ""
+            edits_out[edit_idx[(cover_emp, iso)]]["split_end"] = ""
+        else:
+            edit_idx[(cover_emp, iso)] = len(edits_out)
+            edits_out.append(
+                {
+                    "employee_no": cover_emp,
+                    "work_date": iso,
+                    "roster_name": p.get("roster_name") or _short_staff_label(p, cover_emp),
+                    "pool": pool,
+                    "home_shop": p.get("home_shop") or shop_code,
+                    "shop_code": shop_code,
+                    "shift_text": new_shift,
+                    "split_shop": "",
+                    "split_end": "",
+                    "note": "",
+                }
+            )
+
+    # Group rules by cover employee preserving priority order
+    rules_by_cover = {}
+    for r in rules:
+        rules_by_cover.setdefault(r["cover"], []).append(r)
+
+    auto_notes = []
+    warning_notes = []
+
+    for iso in sorted(dates_touched.keys()):
+        edited_emps = dates_touched[iso]
+        md = _short_md(iso)
+        for cover_emp, c_rules in rules_by_cover.items():
+            cover_p = by_emp.get(cover_emp)
+            if not cover_p or not _person_employed_iso(cover_p, iso):
+                continue
+            watched = {cover_emp} | {r["off"] for r in c_rules}
+            if not (edited_emps & watched):
+                continue
+
+            cover_nm = _short_staff_label(cover_p, cover_emp)
+            cover_usual = _usual_for(cover_emp)
+            all_cover_shifts = {_rule_shift(r) for r in c_rules if _rule_shift(r)}
+            cur_cover = _after_txt(cover_emp, iso)
+            prev_cover = _before_txt(cover_emp, iso)
+
+            needed = [
+                r
+                for r in c_rules
+                if r["off"] in by_emp
+                and _person_employed_iso(by_emp[r["off"]], iso)
+                and is_leave_text(_after_txt(r["off"], iso))
+            ]
+
+            if cover_emp in edited_emps:
+                if is_leave_text(cur_cover):
+                    for r in needed:
+                        off_nm = _short_staff_label(by_emp[r["off"]], r["off"])
+                        sh = _rule_shift(r)
+                        lbl = f"（{r['label']}）" if r.get("label") else ""
+                        warning_notes.append(
+                            f"{md} {off_nm} 放假，但頂更 {cover_nm} 同日亦放假，請手動安排 {sh}{lbl}"
+                        )
+                elif (
+                    needed
+                    and is_leave_text(prev_cover)
+                    and cur_cover == cover_usual
+                ):
+                    top = needed[0]
+                    target_sh = _rule_shift(top)
+                    off_nm = _short_staff_label(by_emp[top["off"]], top["off"])
+                    if target_sh and target_sh != cur_cover:
+                        _set_cover_shift(cover_emp, iso, target_sh)
+                        lbl = f" {top['label']}" if top.get("label") else ""
+                        auto_notes.append(f"自動安排 {cover_nm} 頂 {off_nm} ({target_sh}{lbl})")
+                    if len(needed) >= 2:
+                        off_names = "、".join(_short_staff_label(by_emp[r["off"]], r["off"]) for r in needed)
+                        rest_sh = "／".join(_rule_shift(r) for r in needed[1:])
+                        warning_notes.append(
+                            f"{md} {off_names} 同日放假，{cover_nm} 已優先頂 {target_sh}，請另安排 {rest_sh}"
+                        )
+                # Otherwise respect explicit manual time override on cover_emp
+                continue
+
+            # cover_emp was NOT manually edited; an off_emp was edited on this date
+            if needed:
+                top = needed[0]
+                target_sh = _rule_shift(top)
+                off_nm = _short_staff_label(by_emp[top["off"]], top["off"])
+                if is_leave_text(cur_cover):
+                    lbl = f"（{top['label']}）" if top.get("label") else ""
+                    warning_notes.append(
+                        f"{md} {off_nm} 放假，但頂更 {cover_nm} 同日亦放假，請手動安排 {target_sh}{lbl}"
+                    )
+                elif cur_cover == target_sh:
+                    if len(needed) >= 2:
+                        off_names = "、".join(_short_staff_label(by_emp[r["off"]], r["off"]) for r in needed)
+                        rest_sh = "／".join(_rule_shift(r) for r in needed[1:])
+                        warning_notes.append(
+                            f"{md} {off_names} 同日放假，{cover_nm} 無法同時頂兩更，請另安排 {rest_sh}"
+                        )
+                elif cur_cover in ({"", cover_usual} | all_cover_shifts):
+                    _set_cover_shift(cover_emp, iso, target_sh)
+                    if cur_cover in all_cover_shifts and cur_cover != target_sh:
+                        auto_notes.append(f"{cover_nm} 改頂 {target_sh}")
+                    else:
+                        auto_notes.append(f"自動安排 {cover_nm} 頂 {target_sh}")
+                    if len(needed) >= 2:
+                        off_names = "、".join(_short_staff_label(by_emp[r["off"]], r["off"]) for r in needed)
+                        rest_sh = "／".join(_rule_shift(r) for r in needed[1:])
+                        warning_notes.append(
+                            f"{md} {off_names} 同日放假，{cover_nm} 已優先頂 {target_sh}，請另安排 {rest_sh}"
+                        )
+                else:
+                    warning_notes.append(
+                        f"{md} {off_nm} 放假，但 {cover_nm} 已設特別更 {cur_cover}，請確認 {target_sh} 頂更"
+                    )
+            else:
+                # No watched off_emp is on leave anymore — revert cover_emp if an off_emp just returned
+                returned = any(
+                    r["off"] in edited_emps
+                    and is_leave_text(_before_txt(r["off"], iso))
+                    and not is_leave_text(_after_txt(r["off"], iso))
+                    for r in c_rules
+                )
+                if returned and cur_cover in all_cover_shifts and cur_cover != cover_usual:
+                    _set_cover_shift(cover_emp, iso, cover_usual)
+                    auto_notes.append(f"{cover_nm} 已還原 {cover_usual}")
+
+    return edits_out, auto_notes, warning_notes
+
+
+def holiday_cover_warnings(shop_code, dates, shop_people, eff_by_key, usual_map, *, pool="production", rules_by_shop=None):
+    """Return live Cantonese warnings for any date where a holiday cover rule is conflicted or uncovered."""
+    rules = holiday_cover_rules(shop_code, rules_by_shop=rules_by_shop)
+    if not rules or not dates:
+        return []
+
+    by_emp = {str(p.get("employee_no") or "").strip(): p for p in (shop_people or []) if p.get("employee_no")}
+    usual = {str(k).strip(): normalize_shift_text(v) for k, v in (usual_map or {}).items() if v}
+
+    def _usual_for(emp):
+        if emp in usual and usual[emp]:
+            return usual[emp]
+        p = by_emp.get(emp) or {}
+        if p.get("is_pt"):
+            return "08:30-17:00" if pool == "production" else "12:00-17:45"
+        return "07:00-16:30" if pool == "production" else "08:45-18:15"
+
+    def _rule_shift(rule):
+        return rule.get("shift") or _usual_for(rule["off"])
+
+    rules_by_cover = {}
+    for r in rules:
+        rules_by_cover.setdefault(r["cover"], []).append(r)
+
+    warnings = []
+    for d in dates:
+        iso = d.isoformat() if isinstance(d, date) else str(d)[:10]
+        md = _short_md(iso)
+        working_shifts_today = set()
+        for p in shop_people or []:
+            emp = str(p.get("employee_no") or "").strip()
+            if not emp or not _person_employed_iso(p, iso):
+                continue
+            r_row = (eff_by_key or {}).get((emp, iso))
+            txt = normalize_shift_text((r_row or {}).get("shift_text") or "")
+            if txt and not is_leave_text(txt):
+                working_shifts_today.add(txt)
+
+        for cover_emp, c_rules in rules_by_cover.items():
+            cover_p = by_emp.get(cover_emp)
+            if not cover_p or not _person_employed_iso(cover_p, iso):
+                continue
+            cover_nm = _short_staff_label(cover_p, cover_emp)
+            cover_row = (eff_by_key or {}).get((cover_emp, iso))
+            cover_txt = normalize_shift_text((cover_row or {}).get("shift_text") or "")
+
+            needed = []
+            for r in c_rules:
+                off_p = by_emp.get(r["off"])
+                if not off_p or not _person_employed_iso(off_p, iso):
+                    continue
+                off_row = (eff_by_key or {}).get((r["off"], iso))
+                off_txt = normalize_shift_text((off_row or {}).get("shift_text") or "")
+                if is_leave_text(off_txt):
+                    needed.append(r)
+            if not needed:
+                continue
+
+            if len(needed) >= 2:
+                uncovered = [r for r in needed if _rule_shift(r) not in working_shifts_today]
+                if uncovered:
+                    off_names = "、".join(_short_staff_label(by_emp[r["off"]], r["off"]) for r in needed)
+                    miss = "／".join(_rule_shift(r) for r in uncovered)
+                    warnings.append(f"{md} {off_names} 同日放假，{cover_nm} 無法同時頂兩更（未有人頂 {miss}）")
+                continue
+
+            r = needed[0]
+            sh = _rule_shift(r)
+            if sh not in working_shifts_today:
+                off_nm = _short_staff_label(by_emp[r["off"]], r["off"])
+                lbl = f"（{r['label']}）" if r.get("label") else ""
+                if is_leave_text(cover_txt):
+                    warnings.append(f"{md} {off_nm} 與頂更 {cover_nm} 同日放假，無人頂 {sh}{lbl}")
+                else:
+                    warnings.append(f"{md} {off_nm} 放假，當日未見有人返 {sh}{lbl}")
+    return warnings
 
 
 def load_shop_rules(pool="retail", shop_codes=None):

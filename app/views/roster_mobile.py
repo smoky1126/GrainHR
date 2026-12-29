@@ -32,12 +32,15 @@ from payroll.roster.io import (
 from payroll.roster.store import (
     DEFAULT_SHIFT_PRESETS,
     bulk_upsert_shifts,
+    holiday_cover_rules,
+    holiday_cover_warnings,
     is_leave_text,
     load_month_shifts,
     load_shifts,
     month_weeks,
     normalize_shift_text,
     pool_for_shop,
+    reconcile_holiday_cover,
     save_staff_default_shifts,
     shift_hours,
 )
@@ -301,6 +304,61 @@ def _leave_short_tag(txt):
     return "假"
 
 
+def _save_with_cover(cal_y, cal_m, shop_code, pool, shop_people, raw_by_key, eff_by_key, usual_map, pending_edits):
+    """Apply holiday auto-cover rules on `pending_edits`, fill any blank FT days, and save atomically."""
+    final_edits, auto_notes, warn_notes = reconcile_holiday_cover(
+        shop_code,
+        shop_people,
+        eff_by_key,
+        pending_edits,
+        usual_map,
+        pool=pool,
+    )
+    touched = {(e["employee_no"], e["work_date"]) for e in final_edits}
+    base_ft = [
+        e
+        for e in _blank_ft_entries(cal_y, cal_m, shop_code, pool, shop_people, raw_by_key, usual_map)
+        if (e["employee_no"], e["work_date"]) not in touched
+    ]
+    bulk_upsert_shifts(base_ft + final_edits)
+    return auto_notes, warn_notes
+
+
+def _cover_rule_caption(shop_code, person, shop_people, usual_map, pool):
+    """Return a concise 1-line auto-cover hint if `person` participates in shop cover rules."""
+    rules = holiday_cover_rules(shop_code)
+    if not rules:
+        return ""
+    emp = person["employee_no"]
+    by_emp = {p["employee_no"]: p for p in shop_people}
+    as_off = [r for r in rules if r["off"] == emp and r["cover"] in by_emp]
+    if as_off:
+        parts = []
+        for r in as_off:
+            c_nm = _short_person_name(by_emp[r["cover"]])
+            sh = r.get("shift") or _person_usual_shift(person, usual_map, pool)
+            lbl = f"（{r['label']}）" if r.get("label") else ""
+            parts.append(f"{c_nm} 頂 `{sh}`{lbl}")
+        return f"🔁 放假時自動安排 {'、'.join(parts)}"
+    as_cover = [r for r in rules if r["cover"] == emp and r["off"] in by_emp]
+    if as_cover:
+        parts = []
+        for r in as_cover:
+            o_nm = _short_person_name(by_emp[r["off"]])
+            sh = r.get("shift") or _person_usual_shift(by_emp[r["off"]], usual_map, pool)
+            parts.append(f"{o_nm} 放假 → `{sh}`")
+        return f"🔁 自動頂更：{' · '.join(parts)}"
+    return ""
+
+
+def _render_cover_warnings(shop_code, pool, cal_y, cal_m, shop_people, by_key, usual_map):
+    last_day = calendar.monthrange(cal_y, cal_m)[1]
+    dates = [date(cal_y, cal_m, dn) for dn in range(1, last_day + 1)]
+    warns = holiday_cover_warnings(shop_code, dates, shop_people, by_key, usual_map, pool=pool)
+    if warns:
+        st.warning("\n".join(f"- {w}" for w in warns[:6]) + (f"\n- 等共 {len(warns)} 日" if len(warns) > 6 else ""), title="早更頂更提醒")
+
+
 def _render_fixed_shifts_expander(shop_code, pool, cal_y, cal_m, shop_people, by_key, usual_map, presets):
     """Quiet bottom expander so permanent fixed-shift changes stay out of the thumb area."""
     exp = st.expander("⚙️ 修改每人固定返工時間", on_change="rerun")
@@ -465,6 +523,9 @@ def _render_tap_schedule_tab(shop_code, pool, cal_y, cal_m, shop_people, raw_by_
         st.caption(f"👆 點選 **{_short_person_name(person)}** 報返工日子（亮色 = `{my_shift}`，再點取消）")
     else:
         st.caption(f"👆 **{_short_person_name(person)}** 預設全月返 `{my_shift}` — 直接點選放假日子即可")
+    cover_hint = _cover_rule_caption(shop_code, person, shop_people, usual_map, pool)
+    if cover_hint:
+        st.caption(cover_hint)
 
     # Edge-to-edge 7-column iPhone Mon-Sun Calendar: separate pixel-aligned weekday header
     # above the button st.grid so Week 1 Fri-Sun NEVER collides with weekday labels!
@@ -514,11 +575,6 @@ def _render_tap_schedule_tab(shop_code, pool, cal_y, cal_m, shop_people, raw_by_
                     + f" · {cur_txt or ('預設 ' + my_shift if not is_pt else '唔返')}"
                 )
                 if st.button(btn_lbl, type=btn_type, width="stretch", help=help_txt, key=f"mob-calbtn-{picked_emp}-{iso}"):
-                    # Persist any unmaterialized FT defaults alongside the manager's edit so payroll & DB stay 100% synced!
-                    entries = _blank_ft_entries(
-                        cal_y, cal_m, shop_code, pool, shop_people, raw_by_key, usual_map,
-                        skip_key=(picked_emp, iso) if not is_pt else None,
-                    )
                     if is_pt:
                         if brush == "work":
                             new_val = "" if (cur_txt and not is_leave_text(cur_txt)) else my_shift
@@ -526,18 +582,23 @@ def _render_tap_schedule_tab(shop_code, pool, cal_y, cal_m, shop_people, raw_by_
                             new_val = "" if cur_txt == custom_shift_val else custom_shift_val
                         else:
                             new_val = "" if cur_txt == brush else brush
-                        entries.append(_make_shift_entry(person, d, shop_code, pool, new_val))
-                        bulk_upsert_shifts(entries)
-                        st.toast(f"✅ {_short_person_name(person)} {d.month}/{d.day} → {new_val or '唔返'}")
                     else:
                         if brush == "custom":
                             new_val = my_shift if cur_txt == custom_shift_val else custom_shift_val
                         else:
                             new_val = my_shift if cur_txt == brush else brush
-                        entries.append(_make_shift_entry(person, d, shop_code, pool, new_val))
-                        bulk_upsert_shifts(entries)
-                        st.toast(f"✅ {_short_person_name(person)} {d.month}/{d.day} → {new_val}")
+                    pending = [_make_shift_entry(person, d, shop_code, pool, new_val)]
+                    auto_notes, warn_notes = _save_with_cover(
+                        cal_y, cal_m, shop_code, pool, shop_people, raw_by_key, by_key, usual_map, pending
+                    )
+                    suffix = f"（{'；'.join(auto_notes)}）" if auto_notes else ""
+                    st.toast(f"✅ {_short_person_name(person)} {d.month}/{d.day} → {new_val or '唔返'}{suffix}")
+                    for wn in warn_notes[:2]:
+                        st.toast(f"⚠️ {wn}")
                     st.rerun()
+
+    # Show live holiday cover conflict / uncovered-shift alerts right below the calendar
+    _render_cover_warnings(shop_code, pool, cal_y, cal_m, shop_people, by_key, usual_map)
 
     # Show any custom non-default shift times for this person cleanly right below the calendar
     custom_day_notes = []
@@ -601,8 +662,11 @@ def _render_tap_schedule_tab(shop_code, pool, cal_y, cal_m, shop_people, raw_by_
                 for dn in range(1, last_day + 1)
                 if _is_employed_on(person, date(cal_y, cal_m, dn))
             ]
-            bulk_upsert_shifts(entries)
-            st.toast(f"已重設 {_short_person_name(person)} 全月為 {my_shift}。")
+            auto_notes, _warn_notes = _save_with_cover(
+                cal_y, cal_m, shop_code, pool, shop_people, raw_by_key, by_key, usual_map, entries
+            )
+            extra = f"（已同步還原頂更 {len(auto_notes)} 日）" if auto_notes else ""
+            st.toast(f"已重設 {_short_person_name(person)} 全月為 {my_shift}。{extra}")
             st.rerun()
 
     _render_fixed_shifts_expander(shop_code, pool, cal_y, cal_m, shop_people, by_key, usual_map, presets)
@@ -615,6 +679,7 @@ def _render_sheet_and_daily_tab(shop_code, pool, cal_y, cal_m, shop_people, raw_
         return
 
     day_check_on = st.toggle("👥 改用「逐日睇人手」檢查開門班次", value=False, key=f"mob-sheet-daychk-{shop_code}")
+    _render_cover_warnings(shop_code, pool, cal_y, cal_m, shop_people, by_key, usual_map)
     if day_check_on:
         _render_daily_check_panel(shop_code, pool, cal_y, cal_m, shop_people, raw_by_key, by_key, usual_map, presets)
         return
@@ -723,12 +788,13 @@ def _render_sheet_and_daily_tab(shop_code, pool, cal_y, cal_m, shop_people, raw_
                         edited_keys.add((person["employee_no"], d_obj.isoformat()))
                         edits.append(_make_shift_entry(person, d_obj, shop_code, pool, new_val or ""))
                 if edits:
-                    base_ft = [
-                        e for e in _blank_ft_entries(cal_y, cal_m, shop_code, pool, shop_people, raw_by_key, usual_map)
-                        if (e["employee_no"], e["work_date"]) not in edited_keys
-                    ]
-                    bulk_upsert_shifts(base_ft + edits)
-                    st.toast(f"✅ 已儲存（{len(edits)} 格）")
+                    auto_notes, warn_notes = _save_with_cover(
+                        cal_y, cal_m, shop_code, pool, shop_people, raw_by_key, by_key, usual_map, edits
+                    )
+                    suffix = f"（{'；'.join(auto_notes[:2])}）" if auto_notes else ""
+                    st.toast(f"✅ 已儲存（{len(edits)} 格）{suffix}")
+                    for wn in warn_notes[:2]:
+                        st.toast(f"⚠️ {wn}")
 
             st.data_editor(
                 pd.DataFrame(records),
@@ -784,12 +850,14 @@ def _render_daily_check_panel(shop_code, pool, cal_y, cal_m, shop_people, raw_by
 
             def _on_dchk_change(widget_key=sk, target_person=p):
                 new_val = st.session_state.get(widget_key) or ""
-                base_ft = _blank_ft_entries(
-                    cal_y, cal_m, shop_code, pool, shop_people, raw_by_key, usual_map,
-                    skip_key=(target_person["employee_no"], iso),
+                pending = [_make_shift_entry(target_person, picked_d, shop_code, pool, new_val)]
+                auto_notes, warn_notes = _save_with_cover(
+                    cal_y, cal_m, shop_code, pool, shop_people, raw_by_key, by_key, usual_map, pending
                 )
-                bulk_upsert_shifts(base_ft + [_make_shift_entry(target_person, picked_d, shop_code, pool, new_val)])
-                st.toast(f"✅ {_short_person_name(target_person)} → {new_val or '唔返'}")
+                suffix = f"（{'；'.join(auto_notes)}）" if auto_notes else ""
+                st.toast(f"✅ {_short_person_name(target_person)} → {new_val or '唔返'}{suffix}")
+                for wn in warn_notes[:2]:
+                    st.toast(f"⚠️ {wn}")
 
             c_sel.selectbox(
                 f"班次 {emp}",
@@ -810,12 +878,14 @@ def _render_daily_check_panel(shop_code, pool, cal_y, cal_m, shop_people, raw_by
             badge = f":orange-badge[{cur_txt}]" if cur_txt else ":gray[唔返]"
             c_nm.markdown(f"**{_short_person_name(p)}** {badge}")
             if c_btn.button(f"改返 {my_s}", width="stretch", key=f"mob-dchk-add-{emp}-{iso}"):
-                base_ft = _blank_ft_entries(
-                    cal_y, cal_m, shop_code, pool, shop_people, raw_by_key, usual_map,
-                    skip_key=(emp, iso),
+                pending = [_make_shift_entry(p, picked_d, shop_code, pool, my_s)]
+                auto_notes, warn_notes = _save_with_cover(
+                    cal_y, cal_m, shop_code, pool, shop_people, raw_by_key, by_key, usual_map, pending
                 )
-                bulk_upsert_shifts(base_ft + [_make_shift_entry(p, picked_d, shop_code, pool, my_s)])
-                st.toast(f"✅ {_short_person_name(p)} 改返 {my_s}")
+                suffix = f"（{'；'.join(auto_notes)}）" if auto_notes else ""
+                st.toast(f"✅ {_short_person_name(p)} 改返 {my_s}{suffix}")
+                for wn in warn_notes[:2]:
+                    st.toast(f"⚠️ {wn}")
                 st.rerun()
 
 

@@ -41,6 +41,7 @@ from payroll.roster.io import (
     format_whatsapp_shop_week,
     full_week_dates,
     import_month_from_inbox,
+    infer_usual_shifts_for_shop,
     next_week_monday,
     office_default_shift_for_day,
     parse_shift_cell,
@@ -52,6 +53,7 @@ from payroll.roster.store import (
     bulk_upsert_shifts,
     copy_week,
     effective_shift_hours,
+    holiday_cover_rules,
     is_leave_text,
     load_month_shifts,
     load_office_schedule_config,
@@ -61,6 +63,7 @@ from payroll.roster.store import (
     parse_shift_legs,
     pool_for_shop,
     pool_shops,
+    reconcile_holiday_cover,
     save_office_schedule_config,
     shift_hours,
     shift_ot_delta,
@@ -332,8 +335,35 @@ def _on_grid_change(editor_key, people_meta, day_col_to_iso, pool, focus_shop, p
             entries.append(entry)
 
     if entries:
+        auto_notes, warn_notes = [], []
+        touched_shops = {
+            str(e.get("home_shop") or e.get("shop_code") or "").strip()
+            for e in entries
+            if str(e.get("home_shop") or e.get("shop_code") or "").strip()
+        }
+        cover_shops = [sc for sc in sorted(touched_shops) if holiday_cover_rules(sc)]
+        if cover_shops:
+            dates_iso = sorted({e["work_date"] for e in entries if e.get("work_date")})
+            existing = load_shifts(dates_iso[0], dates_iso[-1], pool=pool)
+            cur_by_key = {(r["employee_no"], r["work_date"]): r for r in existing}
+            ref_d = date.fromisoformat(dates_iso[0])
+            for sc in cover_shops:
+                sc_people = [p for p in people_meta if p.get("home_shop") == sc]
+                if not sc_people:
+                    continue
+                usual_map = infer_usual_shifts_for_shop(
+                    sc, sc_people, ref_year=ref_d.year, ref_month=ref_d.month, lookback_months=2
+                )
+                entries, a_n, w_n = reconcile_holiday_cover(
+                    sc, sc_people, cur_by_key, entries, usual_map, pool=pool
+                )
+                auto_notes.extend(a_n)
+                warn_notes.extend(w_n)
         bulk_upsert_shifts(entries)
-        st.toast(f"✅ 已自動儲存（{len(entries)} 格）")
+        suffix = f"（{'；'.join(auto_notes[:2])}）" if auto_notes else ""
+        st.toast(f"✅ 已自動儲存（{len(entries)} 格）{suffix}")
+        for wn in warn_notes[:2]:
+            st.toast(f"⚠️ {wn}")
 
 
 @st.dialog("➕ 調他店同事／自訂時間／半日轉店", width="large")

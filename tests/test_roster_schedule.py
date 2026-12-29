@@ -931,6 +931,102 @@ class TestRosterUIAndRBAC(unittest.TestCase):
             self.assertFalse(at_adm.exception)
             self.assertIsNone(at_adm.session_state["roster-mgr-preview-shop"] if "roster-mgr-preview-shop" in at_adm.session_state else None)
 
+    def test_holiday_cover_auto_swap_priority_revert_and_warnings(self):
+        """Automatic holiday shift coverage: swap, priority conflict, revert, backup-off guard, and manual override."""
+        from payroll.roster.store import holiday_cover_warnings, reconcile_holiday_cover
+
+        shop = "SHOP_BAKE"
+        rules_by_shop = {
+            shop: {
+                "holiday_cover_rules": [
+                    {"off": "B01", "cover": "B03", "shift": "05:30-15:00", "label": "焗爐早更"},
+                    {"off": "B02", "cover": "B03", "shift": "06:30-16:00", "label": "06:30早更"},
+                ]
+            }
+        }
+        people = [
+            {"employee_no": "B01", "roster_name": "甲師傅", "name_zh": "甲師傅", "home_shop": shop, "is_pt": False},
+            {"employee_no": "B02", "roster_name": "乙師傅", "name_zh": "乙師傅", "home_shop": shop, "is_pt": False},
+            {"employee_no": "B03", "roster_name": "丙師傅", "name_zh": "丙師傅", "home_shop": shop, "is_pt": False},
+        ]
+        usual = {"B01": "05:30-15:00", "B02": "06:30-16:00", "B03": "07:00-16:30"}
+
+        def _entry(emp, iso, txt):
+            p = next(x for x in people if x["employee_no"] == emp)
+            return {
+                "employee_no": emp, "work_date": iso, "roster_name": p["roster_name"],
+                "pool": "production", "home_shop": shop, "shop_code": shop,
+                "shift_text": txt, "split_shop": "", "split_end": "", "note": "",
+            }
+
+        def _apply(state, pending):
+            edits, auto_n, warn_n = reconcile_holiday_cover(
+                shop, people, state, pending, usual, pool="production", rules_by_shop=rules_by_shop
+            )
+            nxt = dict(state)
+            for e in edits:
+                nxt[(e["employee_no"], e["work_date"])] = e
+            return nxt, auto_n, warn_n
+
+        d5, d6, d8 = "2027-01-05", "2027-01-06", "2027-01-08"
+        state = {
+            (emp, iso): _entry(emp, iso, usual[emp])
+            for iso in (d5, d6, d8)
+            for emp in ("B01", "B02", "B03")
+        }
+
+        # 1. B01 takes holiday on d5 -> B03 auto-takes 05:30-15:00
+        state, auto_n, warn_n = _apply(state, [_entry("B01", d5, "休假")])
+        self.assertEqual(state[("B03", d5)]["shift_text"], "05:30-15:00")
+        self.assertTrue(auto_n)
+        self.assertEqual(warn_n, [])
+        self.assertEqual(holiday_cover_warnings(shop, [d5], people, state, usual, rules_by_shop=rules_by_shop), [])
+
+        # 2. B02 takes annual leave on d6 -> B03 auto-takes 06:30-16:00
+        state, auto_n, warn_n = _apply(state, [_entry("B02", d6, "年假")])
+        self.assertEqual(state[("B03", d6)]["shift_text"], "06:30-16:00")
+        self.assertTrue(auto_n)
+        self.assertEqual(warn_n, [])
+
+        # 3. B02 ALSO takes holiday on d5 (same day as B01!) -> B03 keeps priority 05:30-15:00 + conflict warning
+        state, _auto_n, warn_n = _apply(state, [_entry("B02", d5, "休假")])
+        self.assertEqual(state[("B03", d5)]["shift_text"], "05:30-15:00")
+        self.assertTrue(any("06:30-16:00" in w for w in warn_n))
+        live_w = holiday_cover_warnings(shop, [d5], people, state, usual, rules_by_shop=rules_by_shop)
+        self.assertEqual(len(live_w), 1)
+
+        # 4. B01 cancels holiday on d5 while B02 still off -> B03 auto-switches to 06:30-16:00 & warning clears
+        state, auto_n, warn_n = _apply(state, [_entry("B01", d5, "05:30-15:00")])
+        self.assertEqual(state[("B03", d5)]["shift_text"], "06:30-16:00")
+        self.assertTrue(auto_n)
+        self.assertEqual(warn_n, [])
+        self.assertEqual(holiday_cover_warnings(shop, [d5], people, state, usual, rules_by_shop=rules_by_shop), [])
+
+        # 5. B02 cancels holiday on d5 -> B03 auto-reverts to 07:00-16:30
+        state, auto_n, warn_n = _apply(state, [_entry("B02", d5, "06:30-16:00")])
+        self.assertEqual(state[("B03", d5)]["shift_text"], "07:00-16:30")
+        self.assertTrue(auto_n)
+        self.assertEqual(warn_n, [])
+
+        # 6. B03 is ALREADY on holiday on d8, then B01 takes holiday -> keep B03 holiday & emit warning
+        state, _a, _w = _apply(state, [_entry("B03", d8, "休假")])
+        state, auto_n, warn_n = _apply(state, [_entry("B01", d8, "休假")])
+        self.assertEqual(state[("B03", d8)]["shift_text"], "休假")
+        self.assertEqual(auto_n, [])
+        self.assertTrue(warn_n)
+        self.assertEqual(len(holiday_cover_warnings(shop, [d8], people, state, usual, rules_by_shop=rules_by_shop)), 1)
+
+        # 7. B03 cancels holiday on d8 while B01 is off -> B03 jumps directly to 05:30-15:00 & warning clears
+        state, auto_n, warn_n = _apply(state, [_entry("B03", d8, "07:00-16:30")])
+        self.assertEqual(state[("B03", d8)]["shift_text"], "05:30-15:00")
+        self.assertTrue(auto_n)
+        self.assertEqual(holiday_cover_warnings(shop, [d8], people, state, usual, rules_by_shop=rules_by_shop), [])
+
+        # 8. Manual override on B03 while B01 is off -> respected, not overwritten
+        state, auto_n, _w = _apply(state, [_entry("B03", d8, "08:00-17:30")])
+        self.assertEqual(state[("B03", d8)]["shift_text"], "08:00-17:30")
+        self.assertEqual(auto_n, [])
+
 
 if __name__ == "__main__":
     unittest.main()
