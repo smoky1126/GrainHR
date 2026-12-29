@@ -911,6 +911,15 @@ def _normalize_slots(raw_slots):
     return out
 
 
+def _normalize_hc_num(val, fallback=2):
+    """Normalize a headcount floor/target supporting 0.5 increments (e.g. 2.5 via half-day split)."""
+    try:
+        n = max(1.0, round(float(val) * 2.0) / 2.0)
+        return int(n) if n.is_integer() else n
+    except (TypeError, ValueError):
+        return fallback
+
+
 def normalize_shop_rule(shop_code, raw_rule, pool="retail"):
     """Merge a partial rule dict onto default_shop_rule with safe types."""
     base = default_shop_rule(shop_code, pool=pool)
@@ -918,10 +927,7 @@ def normalize_shop_rule(shop_code, raw_rule, pool="retail"):
         return base
     for key in ("min_weekday", "min_sat", "min_sun", "min_ph"):
         if key in raw_rule and raw_rule[key] is not None:
-            try:
-                base[key] = max(1, int(raw_rule[key]))
-            except (TypeError, ValueError):
-                pass
+            base[key] = _normalize_hc_num(raw_rule[key], base[key])
     for t_key, m_key in (
         ("target_weekday", "min_weekday"),
         ("target_sat", "min_sat"),
@@ -929,12 +935,11 @@ def normalize_shop_rule(shop_code, raw_rule, pool="retail"):
         ("target_ph", "min_ph"),
     ):
         if t_key in raw_rule and raw_rule[t_key] is not None:
-            try:
-                base[t_key] = max(base[m_key], int(raw_rule[t_key]))
-            except (TypeError, ValueError):
-                pass
+            val = _normalize_hc_num(raw_rule[t_key], base[m_key])
+            base[t_key] = val if val >= base[m_key] else base[m_key]
         elif str(pool or "").strip().lower() == "production":
-            base[t_key] = max(base[m_key], int(base.get(t_key) or base[m_key]))
+            cur_t = _normalize_hc_num(base.get(t_key) or base[m_key], base[m_key])
+            base[t_key] = cur_t if cur_t >= base[m_key] else base[m_key]
     for key in ("weekday_slots", "sat_slots", "sun_slots", "ph_slots", "comp_shifts"):
         if key in raw_rule and raw_rule[key] is not None:
             base[key] = _normalize_slots(raw_rule[key])

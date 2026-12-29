@@ -58,13 +58,16 @@ _JOB_TTL_SECONDS = 1800
 
 
 def _expected_min_headcount(rule, day_type):
-    if day_type == "PH":
-        return int(rule.get("min_ph") or rule.get("min_sun") or 2)
-    if day_type == "Sat":
-        return int(rule.get("min_sat") or 2)
-    if day_type == "Sun":
-        return int(rule.get("min_sun") or 2)
-    return int(rule.get("min_weekday") or 2)
+    raw = (
+        rule.get("min_ph") or rule.get("min_sun") or 2
+        if day_type == "PH"
+        else (rule.get("min_sat") or 2 if day_type == "Sat" else (rule.get("min_sun") or 2 if day_type == "Sun" else rule.get("min_weekday") or 2))
+    )
+    try:
+        num = max(1.0, round(float(raw) * 2.0) / 2.0)
+        return int(num) if num.is_integer() else num
+    except (TypeError, ValueError):
+        return 2
 
 
 def build_locked_cells(existing_shifts, *, keep_existing_work=True, keep_regular_rest=True, pt_emps=None, flexible_pt=False):
@@ -1935,6 +1938,8 @@ def validate_production_schedule(
         iso = str(raw.get("work_date") or "").strip()[:10]
         txt = normalize_shift_text(raw.get("shift_text") or "")
         shop = str(raw.get("shop_code") or "").strip()
+        split_shop = str(raw.get("split_shop") or "").strip()
+        split_end = str(raw.get("split_end") or "").strip()
         note = str(raw.get("note") or "").strip()
 
         if not emp or iso not in valid_isos:
@@ -1953,11 +1958,15 @@ def validate_production_schedule(
 
         if is_leave_text(txt):
             shop = person["home_shop"] or shop
+            split_shop, split_end = "", ""
         else:
             if shop not in valid_shops:
                 critical.append(f"無效分店代碼：{person['display_name']}（{iso}）分店 '{shop}' 不在已選餅房名單內。")
                 continue
-            if shift_hours(txt) <= 0:
+            if split_shop and split_shop not in valid_shops:
+                critical.append(f"無效半日轉店代碼：{person['display_name']}（{iso}）'{split_shop}'。")
+                split_shop, split_end = "", ""
+            if shift_hours(txt, split_end) <= 0:
                 critical.append(f"無效班次時間：{person['display_name']}（{iso}）'{txt}' 無法解析。")
                 continue
 
@@ -1969,8 +1978,8 @@ def validate_production_schedule(
             "work_date": iso,
             "shop_code": shop,
             "shift_text": txt,
-            "split_shop": "",
-            "split_end": "",
+            "split_shop": split_shop,
+            "split_end": split_end,
             "note": note,
         }
         clean_shifts.append(entry)
@@ -2018,11 +2027,12 @@ def validate_production_schedule(
                         wk_leave += 1
                 continue
             wk_work += 1
-            hrs = shift_hours(txt)
+            sp_end = row.get("split_end") or ""
+            hrs = shift_hours(txt, sp_end)
             wk_hours = round(wk_hours + hrs, 2)
             if not person["is_pt"]:
                 wk_ot_delta = round(
-                    wk_ot_delta + shift_ot_delta(txt, shop_code=row["shop_code"], rules_by_shop=shop_rules),
+                    wk_ot_delta + shift_ot_delta(txt, shop_code=row["shop_code"], split_end=sp_end, rules_by_shop=shop_rules),
                     2,
                 )
             streak_days += 1
@@ -2060,13 +2070,21 @@ def validate_production_schedule(
         for sc, rule in shop_rules.items():
             min_t = _expected_min_headcount(rule, dtype)
             req_early = len(_prod_early_slots(rule, dtype))
-            w_rows = [
+            full_rows = [
                 r for r in clean_shifts
-                if r["work_date"] == iso and not is_leave_text(r["shift_text"]) and r["shop_code"] == sc
+                if r["work_date"] == iso and not is_leave_text(r["shift_text"])
+                and r["shop_code"] == sc and not r.get("split_shop")
             ]
-            cnt = len(w_rows)
-            early_cnt = sum(1 for r in w_rows if _prod_is_early_slot({"time": r["shift_text"]}))
-            senior_cnt = sum(1 for r in w_rows if by_emp[r["employee_no"]].get("is_senior_baker"))
+            split_here_rows = [
+                r for r in clean_shifts
+                if r["work_date"] == iso and not is_leave_text(r["shift_text"])
+                and r.get("split_shop") and (r["shop_code"] == sc or r.get("split_shop") == sc)
+            ]
+            cnt_f = round(len(full_rows) + 0.5 * len(split_here_rows), 1)
+            cnt = int(cnt_f) if float(cnt_f).is_integer() else cnt_f
+            all_touch = full_rows + split_here_rows
+            early_cnt = sum(1 for r in full_rows if _prod_is_early_slot({"time": r["shift_text"]}))
+            senior_cnt = sum(1 for r in all_touch if by_emp[r["employee_no"]].get("is_senior_baker"))
             daily_coverage[(sc, iso)] = {
                 "count": cnt,
                 "early": early_cnt,
@@ -2078,11 +2096,13 @@ def validate_production_schedule(
                 "req_early": req_early,
             }
             lbl = shop_label(sc) or sc
-            if cnt < min_t:
-                critical.append(f"人手不足：{lbl} 在 {iso} 只有 {cnt} 人（最少需 {min_t} 人）。")
-            if req_early > 0 and early_cnt == 0 and cnt > 0:
+            if cnt_f < float(min_t) - 1e-9:
+                cnt_s = f"{int(cnt_f)}" if float(cnt_f).is_integer() else f"{cnt_f:g}"
+                min_s = f"{int(min_t)}" if float(min_t).is_integer() else f"{float(min_t):g}"
+                critical.append(f"人手不足：{lbl} 在 {iso} 只有 {cnt_s} 人（最少需 {min_s} 人）。")
+            if req_early > 0 and early_cnt == 0 and cnt_f > 0:
                 warnings.append(f"欠早開爐更：{lbl} 在 {iso} 未排 06:00 早更（平日建議 {req_early} 位）。")
-            if cnt > 0 and senior_cnt == 0:
+            if cnt_f > 0 and senior_cnt == 0:
                 warnings.append(f"全初級當值：{lbl} 在 {iso} 暫無資深／中級或師傅當值，建議按需要微調。")
 
     return {
@@ -2145,8 +2165,8 @@ def _apply_safe_production_tweaks(
             "work_date": iso,
             "shop_code": p["home_shop"] if is_leave_text(stxt) else sc,
             "shift_text": stxt,
-            "split_shop": "",
-            "split_end": "",
+            "split_shop": str(tw.get("split_shop") or "").strip() if not is_leave_text(stxt) else "",
+            "split_end": str(tw.get("split_end") or "").strip() if not is_leave_text(stxt) else "",
             "note": "ai",
         })
         trial_val = validate_production_schedule(

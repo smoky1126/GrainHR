@@ -1712,6 +1712,71 @@ class TestRetailAIRoster(unittest.TestCase):
         self.assertEqual(ctx.assign[("A2", d0)]["shop_code"], sc_a)
         self.assertEqual(ctx.assign[("B1", d0)]["shop_code"], sc_b)
 
+    def test_production_solver_hits_2_5_floors_via_half_day_splits(self):
+        """4-shop production solver must honor 2.5-person floors via 07:00-11:30 / -16:30 half-day splits."""
+        from datetime import timedelta
+        from payroll.roster.ai_scheduler import validate_production_schedule
+        from payroll.roster.solver_production import solve_production_schedule
+
+        week = [date(2027, 1, 4) + timedelta(days=i) for i in range(7)]
+        hctx = {
+            "days": [
+                {"date": d.isoformat(), "day_type": ("Sun" if d.weekday() == 6 else ("Sat" if d.weekday() == 5 else "Weekday")), "label": ""}
+                for d in week
+            ]
+        }
+        rules = {
+            "B1_Bread": {"min_weekday": 3, "min_sat": 3, "min_sun": 3, "min_ph": 3, "target_weekday": 3, "target_sat": 3, "target_sun": 3, "target_ph": 3, "weekday_slots": [{"role": "early", "time": "06:00-15:30"}, {"role": "am", "time": "07:00-16:30"}], "sat_slots": [{"role": "am", "time": "07:00-16:30"}], "sun_slots": [{"role": "am", "time": "07:00-16:30"}], "ph_slots": [{"role": "am", "time": "07:00-16:30"}]},
+            "B2_Bread": {"min_weekday": 2.5, "min_sat": 2.5, "min_sun": 2.5, "min_ph": 2.5, "target_weekday": 3, "target_sat": 3, "target_sun": 2.5, "target_ph": 2.5, "weekday_slots": [{"role": "am", "time": "07:00-16:30"}], "sat_slots": [{"role": "am", "time": "07:00-16:30"}], "sun_slots": [{"role": "am", "time": "07:00-16:30"}], "ph_slots": [{"role": "am", "time": "07:00-16:30"}]},
+            "B3_Bread": {"min_weekday": 2.5, "min_sat": 2.5, "min_sun": 2.5, "min_ph": 2.5, "target_weekday": 3, "target_sat": 3, "target_sun": 3, "target_ph": 2.5, "weekday_slots": [{"role": "am", "time": "07:00-16:30"}], "sat_slots": [{"role": "am", "time": "07:00-16:30"}], "sun_slots": [{"role": "am", "time": "07:00-16:30"}], "ph_slots": [{"role": "am", "time": "07:00-16:30"}]},
+            "B4_Bread": {"min_weekday": 2.5, "min_sat": 2.5, "min_sun": 2.5, "min_ph": 2.5, "target_weekday": 3, "target_sat": 2.5, "target_sun": 2.5, "target_ph": 2.5, "weekday_slots": [{"role": "am", "time": "07:00-16:30"}], "sat_slots": [{"role": "am", "time": "07:00-16:30"}], "sun_slots": [{"role": "am", "time": "07:00-16:30"}], "ph_slots": [{"role": "am", "time": "07:00-16:30"}]},
+        }
+
+        def _bp(emp, home, cross=(), senior=True, early=False, scheme="mpf"):
+            return {
+                "employee_no": emp, "display_name": emp, "roster_name": emp, "is_pt": False,
+                "home_shop": home, "cross_shop_history": list(cross), "cross_shop_patterns": {},
+                "is_senior_baker": senior, "early_0600_capable": early, "is_recent_newcomer": False,
+                "prev_streak_end": {"consecutive_days": 3, "last_polarity": "AM"},
+                "balance": {"rest_remaining": 6.0, "scheme": scheme, "ot_balance": 0.0},
+            }
+
+        profiles = [
+            _bp("W1", "B1_Bread", early=True, scheme="rent"),
+            _bp("W2", "B1_Bread", cross=["B4_Bread"], early=True, scheme="rent"),
+            _bp("W3", "B1_Bread"),
+            _bp("W4", "B1_Bread", senior=False),
+            _bp("J1", "B2_Bread"),
+            _bp("J2", "B2_Bread", senior=False),
+            _bp("J3", "B2_Bread", cross=["B1_Bread"], scheme="rent"),
+            _bp("T1", "B3_Bread", senior=False),
+            _bp("T2", "B3_Bread", senior=False),
+            _bp("K1", "B4_Bread"),
+            _bp("K2", "B4_Bread", cross=["B1_Bread"]),
+            _bp("K3", "B4_Bread", cross=["B2_Bread", "B3_Bread"], scheme="rent"),
+            _bp("K4", "B4_Bread", cross=["B3_Bread", "B2_Bread"], scheme="rent"),
+        ]
+        solved = solve_production_schedule(
+            week_dates=week, staff_profiles=profiles, locked_cells={}, shop_rules=rules, holiday_ctx=hctx
+        )
+        val = validate_production_schedule(
+            solved["shifts"], week_dates=week, staff_profiles=profiles, locked_cells={}, shop_rules=rules, holiday_ctx=hctx
+        )
+        self.assertEqual(val["critical"], [], f"Unexpected criticals: {val['critical']}")
+        # Must use half-day splits to achieve 2.5 floors across B2/B3/B4 every day
+        splits = [s for s in solved["shifts"] if s.get("split_shop")]
+        self.assertGreaterEqual(len(splits), 3)
+        for d in week:
+            iso = d.isoformat()
+            self.assertGreaterEqual(val["daily_coverage"][("B1_Bread", iso)]["count"], 3.0)
+            for sc in ("B2_Bread", "B3_Bread", "B4_Bread"):
+                self.assertGreaterEqual(val["daily_coverage"][(sc, iso)]["count"], 2.5)
+        # Split bakers must be credited full 9.5h (0h OT delta), not 4.5h!
+        for sp in splits:
+            self.assertEqual(sp["shift_text"], "07:00-11:30")
+            self.assertEqual(sp["split_end"], "16:30")
+            self.assertEqual(val["staff_deltas"][sp["employee_no"]]["week_ot_delta"], 0.0)
+
 
 if __name__ == "__main__":
     unittest.main()

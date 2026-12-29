@@ -24,14 +24,23 @@ def _slots_for_day(rule, day_type):
     return list(rule.get("weekday_slots") or [])
 
 
+def _half_hc(val, default=2):
+    """Parse headcount supporting 0.5 increments (e.g. 2.5 via half-day split)."""
+    try:
+        num = max(1.0, round(float(val) * 2.0) / 2.0)
+        return int(num) if num.is_integer() else num
+    except (TypeError, ValueError):
+        return default
+
+
 def _min_for_day(rule, day_type):
     if day_type == "PH":
-        return int(rule.get("min_ph") or rule.get("min_sun") or 2)
+        return _half_hc(rule.get("min_ph") or rule.get("min_sun") or 2)
     if day_type == "Sat":
-        return int(rule.get("min_sat") or 2)
+        return _half_hc(rule.get("min_sat") or 2)
     if day_type == "Sun":
-        return int(rule.get("min_sun") or 2)
-    return int(rule.get("min_weekday") or 2)
+        return _half_hc(rule.get("min_sun") or 2)
+    return _half_hc(rule.get("min_weekday") or 2)
 
 
 def _slot_polarity(slot):

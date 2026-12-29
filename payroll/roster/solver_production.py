@@ -40,12 +40,14 @@ Tier 5 — Production OT & Rollover:
 
 from collections import defaultdict
 from datetime import date
+import math
 import re
 
 from payroll.core.settings import shop_label
 from payroll.roster.solver_helpers import (
     _WEEKDAY_EN,
     _WEEKDAY_ZH,
+    _half_hc,
     _min_for_day,
     _rest_weekday_indices,
     _slots_for_day,
@@ -61,12 +63,14 @@ from payroll.roster.store import (
 def _target_for_day(rule, day_type):
     floor = _min_for_day(rule, day_type)
     if day_type == "PH":
-        return max(floor, int(rule.get("target_ph") or floor))
-    if day_type == "Sat":
-        return max(floor, int(rule.get("target_sat") or floor))
-    if day_type == "Sun":
-        return max(floor, int(rule.get("target_sun") or floor))
-    return max(floor, int(rule.get("target_weekday") or floor))
+        val = _half_hc(rule.get("target_ph") or floor, floor)
+    elif day_type == "Sat":
+        val = _half_hc(rule.get("target_sat") or floor, floor)
+    elif day_type == "Sun":
+        val = _half_hc(rule.get("target_sun") or floor, floor)
+    else:
+        val = _half_hc(rule.get("target_weekday") or floor, floor)
+    return val if val >= floor else floor
 
 
 def _is_early_slot(slot):
@@ -171,19 +175,24 @@ def solve_production_schedule(
     extra_need = defaultdict(int)
     planned_rest = defaultdict(set)
 
-    def _put(emp, iso, shop_code, shift_text, *, note="", lock=False):
+    def _put(emp, iso, shop_code, shift_text, *, split_shop="", split_end="", note="", lock=False):
         p = by_emp[emp]
         stxt = normalize_shift_text(shift_text)
+        is_lv = is_leave_text(stxt)
+        sp_sc = "" if is_lv else str(split_shop or "").strip()
+        sp_end = "" if is_lv else str(split_end or "").strip()
+        if not sp_sc or sp_sc == shop_code:
+            sp_sc, sp_end = "", ""
         assign[(emp, iso)] = {
             "employee_no": emp,
             "roster_name": p["roster_name"],
             "pool": "production",
             "home_shop": p["home_shop"] or shop_code,
             "work_date": iso,
-            "shop_code": (p["home_shop"] or shop_code) if is_leave_text(stxt) else shop_code,
+            "shop_code": (p["home_shop"] or shop_code) if is_lv else shop_code,
             "shift_text": stxt,
-            "split_shop": "",
-            "split_end": "",
+            "split_shop": sp_sc,
+            "split_end": sp_end,
             "note": note,
         }
         if lock:
@@ -267,18 +276,77 @@ def solve_production_schedule(
         return pen
 
     def _shop_workers(sc, iso):
+        """Full-day bakers working at `sc` on `iso` (excluding split legs)."""
         return [
             e for (_e, d), e in assign.items()
-            if d == iso and not is_leave_text(e["shift_text"]) and e["shop_code"] == sc
+            if d == iso and not is_leave_text(e["shift_text"])
+            and e["shop_code"] == sc and not e.get("split_shop")
         ]
+
+    def _shop_all_touching(sc, iso):
+        """All bakers working at `sc` on `iso`, including half-day split legs."""
+        return [
+            e for (_e, d), e in assign.items()
+            if d == iso and not is_leave_text(e["shift_text"])
+            and (e["shop_code"] == sc or e.get("split_shop") == sc)
+        ]
+
+    def _shop_headcount(sc, iso):
+        """Effective headcount at `sc` on `iso` (1.0 full day, 0.5 per half-day split leg)."""
+        tot = 0.0
+        for (_e, d), e in assign.items():
+            if d != iso or is_leave_text(e["shift_text"]):
+                continue
+            if e.get("split_shop"):
+                if e["shop_code"] == sc:
+                    tot += 0.5
+                if e["split_shop"] == sc:
+                    tot += 0.5
+            elif e["shop_code"] == sc:
+                tot += 1.0
+        return round(tot, 1)
 
     def _day_floor(sc, iso):
         dtype = day_types.get(iso, "Weekday")
-        return max(1, _min_for_day(shop_rules[sc], dtype) + extra_need.get((sc, iso), 0))
+        val = round(float(_min_for_day(shop_rules[sc], dtype)) + float(extra_need.get((sc, iso), 0)), 1)
+        return max(1.0, val)
+
+    def _day_base_whole(sc, iso):
+        """Whole-person floor before 0.5 half-day split balancing (e.g. 2.5 -> 2, 3.0 -> 3)."""
+        return int(math.floor(_day_floor(sc, iso) + 1e-9))
 
     def _day_target(sc, iso):
         dtype = day_types.get(iso, "Weekday")
-        return max(_day_floor(sc, iso), _target_for_day(shop_rules[sc], dtype) + extra_need.get((sc, iso), 0))
+        val = round(float(_target_for_day(shop_rules[sc], dtype)) + float(extra_need.get((sc, iso), 0)), 1)
+        return max(_day_floor(sc, iso), val)
+
+    def _day_total_bakers_needed(iso):
+        return int(math.ceil(sum(_day_floor(sc, iso) for sc in shop_codes) - 1e-9))
+
+    def _day_avail_bakers(iso):
+        return sum(1 for p in ft_profiles if (p["employee_no"], iso) not in departed_cells)
+
+    def _day_working_count(iso):
+        return sum(
+            1 for p in ft_profiles
+            if (p["employee_no"], iso) not in departed_cells
+            and not (
+                (p["employee_no"], iso) in assign
+                and is_leave_text(assign[(p["employee_no"], iso)]["shift_text"])
+            )
+        )
+
+    def _split_legs_for(p, sc_a, sc_b):
+        """Choose clean half-day split `(shop1, first_leg, shop2, split_end)` for `p` across `{sc_a, sc_b}`."""
+        pats = p.get("cross_shop_patterns") or {}
+        for target_s, other_s in ((sc_b, sc_a), (sc_a, sc_b)):
+            for sp in (pats.get(target_s) or {}).get("typical_splits") or []:
+                if sp.get("from_shop") == other_s and sp.get("first_leg") and sp.get("split_end"):
+                    return other_s, normalize_shift_text(sp["first_leg"]), target_s, str(sp["split_end"]).strip()
+        home = p.get("home_shop") or ""
+        if home == sc_b:
+            return sc_b, "07:00-11:30", sc_a, "16:30"
+        return sc_a, "07:00-11:30", sc_b, "16:30"
 
     def _can_take_second_rest(p, rest_cnt):
         if p.get("is_recent_newcomer"):
@@ -300,6 +368,8 @@ def solve_production_schedule(
                 iso,
                 cell.get("shop_code") or by_emp[emp]["home_shop"],
                 cell.get("shift_text") or "",
+                split_shop=cell.get("split_shop") or "",
+                split_end=cell.get("split_end") or "",
                 note=cell.get("note") or "",
                 lock=True,
             )
@@ -327,9 +397,13 @@ def solve_production_schedule(
         iso = str(item.get("work_date") or "").strip()[:10]
         sc = str(item.get("shop_code") or "").strip()
         stxt = normalize_shift_text(item.get("shift_text") or "")
+        sp_sc = str(item.get("split_shop") or "").strip()
+        sp_end = str(item.get("split_end") or "").strip()
+        if sp_sc and sp_sc not in shop_rules:
+            sp_sc, sp_end = "", ""
         can_set = (emp, iso) not in hard_locked or bool(item.get("override"))
-        if emp in by_emp and iso in iso_to_idx and sc in shop_rules and shift_hours(stxt) > 0 and can_set:
-            _put(emp, iso, sc, stxt, lock=True)
+        if emp in by_emp and iso in iso_to_idx and sc in shop_rules and shift_hours(stxt, sp_end) > 0 and can_set:
+            _put(emp, iso, sc, stxt, split_shop=sp_sc, split_end=sp_end, lock=True)
 
     for item in constraints.get("extra_headcount") or []:
         sc = str(item.get("shop_code") or "").strip()
@@ -386,17 +460,18 @@ def solve_production_schedule(
         for idx, iso in enumerate(ordered_isos):
             if (emp, iso) in assign or (emp, iso) in departed_cells:
                 continue
-            # Allow idx > max_first_rest ONLY with a heavy penalty when all days <= max_first_rest already have
-            # a teammate at the same shop resting (prevents 2 WC bakers both forced off Mon on 12-day prior streaks!)
+            # Prefer resting within <= 6 consecutive days, but NEVER pile >= 3 rests onto Mon/Tue and break
+            # the 2.5+/3.0 daily headcount floor when multiple bakers come off a prior-week streak!
             over_streak_pen = 0.0
             if idx > max_first_rest:
-                if max_first_rest == 0 and idx <= 2:
-                    over_streak_pen = 18.0 * idx
-                else:
-                    continue
+                over_streak_pen = 14.0 * (idx - max_first_rest)
             dtype = day_types.get(iso, "Weekday")
             score = over_streak_pen
-            # Even global spread across Mon-Sun so every day keeps ~10-11 working bakers
+            # Protect daily total floor (e.g. 3 + 2.5 + 2.5 + 2.5 = 10.5 -> need >= 11 working bakers/day -> max 2 off/day!)
+            max_rest_today = max(1, _day_avail_bakers(iso) - _day_total_bakers_needed(iso))
+            if global_rest_by_day[iso] >= max_rest_today:
+                score += 120.0
+            # Even global spread across Mon-Sun so every day keeps ~11-12 working bakers
             score += global_rest_by_day[iso] * 18.0
             # Never double-rest the same shop on the same day if avoidable
             score += shop_rest_by_day[(home, iso)] * 24.0
@@ -407,7 +482,7 @@ def solve_production_schedule(
                     score += 30.0
                 else:
                     score += early_rest_by_day[iso] * 6.0
-            # Stagger floaters covering overlapping shops
+            # Strongly stagger floaters covering overlapping shops so half-day splits stay available every day!
             if my_xshops:
                 cotravel_off = sum(
                     1 for op in ft_profiles
@@ -416,7 +491,7 @@ def solve_production_schedule(
                     and is_leave_text(assign[(op["employee_no"], iso)]["shift_text"])
                     and (my_xshops & (set(op.get("cross_shop_history") or []) & shop_set))
                 )
-                score += cotravel_off * 8.0
+                score += cotravel_off * 22.0
             # Avoid resting a shop's senior bakers together
             if p.get("is_senior_baker"):
                 seniors_off_here = sum(
@@ -446,14 +521,14 @@ def solve_production_schedule(
 
     def _pick_replacement_rest_day(emp, start_idx):
         home = by_emp[emp]["home_shop"]
-        prev_c = int((by_emp[emp].get("prev_streak_end") or {}).get("consecutive_days") or 0)
-        end_idx = min(6, max(start_idx, 6 - prev_c))
         best = None
-        for r_idx in range(start_idx, end_idx + 1):
+        for r_idx in range(start_idx, len(ordered_isos)):
             r_iso = ordered_isos[r_idx]
             if (emp, r_iso) in assign or (emp, r_iso) in departed_cells:
                 continue
-            cand = (shop_rest_by_day[(home, r_iso)], global_rest_by_day[r_iso], r_idx)
+            max_rest_r = max(1, _day_avail_bakers(r_iso) - _day_total_bakers_needed(r_iso))
+            over_cap = 1 if global_rest_by_day[r_iso] >= max_rest_r else 0
+            cand = (over_cap, shop_rest_by_day[(home, r_iso)], global_rest_by_day[r_iso], r_idx)
             if best is None or cand < best[0]:
                 best = (cand, r_iso)
         return best[1] if best else None
@@ -548,9 +623,9 @@ def solve_production_schedule(
                         continue
                     if sc not in (p.get("cross_shop_history") or []):
                         continue
-                    # Don't pull a traveler whose own home shop is still below floor today
+                    # Don't pull a traveler whose own home shop is still below base floor today
                     h_sc = p["home_shop"]
-                    if h_sc in shop_rules and len(_shop_workers(h_sc, iso)) < _day_floor(h_sc, iso):
+                    if h_sc in shop_rules and _shop_headcount(h_sc, iso) < _day_base_whole(h_sc, iso):
                         continue
                 if _streak_if_worked(emp, idx) > max_streak:
                     continue
@@ -602,11 +677,11 @@ def solve_production_schedule(
             ),
         )
 
-        # Pass A: Hard floor with HOME FT
+        # Pass A: Whole-person base floor with HOME FT (e.g. 3 for WC, 2 for 2.5-floor shops)
         for sc in ordered_shops:
-            floor = _day_floor(sc, iso)
+            base_fl = _day_base_whole(sc, iso)
             reg_t = _regular_time_for_day(shop_rules[sc], dtype)
-            while len(_shop_workers(sc, iso)) < floor:
+            while _shop_headcount(sc, iso) < base_fl - 1e-9:
                 cands = _eligible_bakers(sc, allow_cross=False)
                 if not cands:
                     break
@@ -614,11 +689,11 @@ def solve_production_schedule(
                 _put(chosen, iso, sc, reg_t)
                 ft_work_count[chosen] += 1
 
-        # Pass B: Hard floor with proven cross-shop travelers (direct or 2-step home backfill!)
+        # Pass B: Whole-person base floor with proven cross-shop travelers (direct or 2-step home backfill!)
         for sc in ordered_shops:
-            floor = _day_floor(sc, iso)
+            base_fl = _day_base_whole(sc, iso)
             reg_t = _regular_time_for_day(shop_rules[sc], dtype)
-            while len(_shop_workers(sc, iso)) < floor:
+            while _shop_headcount(sc, iso) < base_fl - 1e-9:
                 cands = _eligible_bakers(sc, allow_cross=True)
                 if cands:
                     chosen = cands[0][1]
@@ -632,13 +707,13 @@ def solve_production_schedule(
                     if p_tr["home_shop"] == sc or sc not in (p_tr.get("cross_shop_history") or []):
                         continue
                     cur_e = assign.get((tr_emp, iso))
-                    if not cur_e or (tr_emp, iso) in hard_locked or is_leave_text(cur_e["shift_text"]):
+                    if not cur_e or (tr_emp, iso) in hard_locked or cur_e.get("split_shop") or is_leave_text(cur_e["shift_text"]):
                         continue
                     donor_sc = cur_e["shop_code"]
                     if donor_sc == sc:
                         continue
                     saved = assign.pop((tr_emp, iso))
-                    if len(_shop_workers(donor_sc, iso)) >= _day_floor(donor_sc, iso):
+                    if _shop_headcount(donor_sc, iso) >= _day_base_whole(donor_sc, iso) - 1e-9:
                         _put(tr_emp, iso, sc, reg_t)
                         swapped = True
                         break
@@ -659,11 +734,11 @@ def solve_production_schedule(
                 if not swapped:
                     break
 
-        # Pass C: Priority-1 floor guarantee — recall non-locked rest day only if still below floor
+        # Pass C: Priority-1 base floor guarantee — recall non-locked rest day only if still below whole floor
         for sc in ordered_shops:
-            floor = _day_floor(sc, iso)
+            base_fl = _day_base_whole(sc, iso)
             reg_t = _regular_time_for_day(shop_rules[sc], dtype)
-            while len(_shop_workers(sc, iso)) < floor:
+            while _shop_headcount(sc, iso) < base_fl - 1e-9:
                 cands = (
                     _eligible_bakers(sc, allow_cross=False, allow_recall_rest=True, max_streak=6)
                     or _eligible_bakers(sc, allow_cross=True, allow_recall_rest=True, max_streak=6)
@@ -711,7 +786,7 @@ def solve_production_schedule(
             )
         )
 
-        # First let bakers who CANNOT (or shouldn't) take extra rest boost shops below target!
+        # First let bakers who CANNOT (or shouldn't) take extra rest boost shops toward floor (2.5+) & target!
         for p in list(unassigned):
             emp = p["employee_no"]
             if (emp, iso) in assign:
@@ -721,18 +796,24 @@ def solve_production_schedule(
                 continue
             rc = len(planned_rest[emp])
             pref_off = emp in set(constraints.get("prefer_extra_off") or [])
-            # Check shops below target among this baker's allowed shops
-            below_target = [sc for sc in elig_shops if len(_shop_workers(sc, iso)) < _day_target(sc, iso)]
-            # Grant 2nd rest ONLY if explicitly requested, OR all eligible shops already hit target,
-            # OR local baker has very high rest_remaining (>= 5d) & every eligible shop already has >= floor + senior!
+            # Check shops below exact floor (incl. 2.5) and below target
+            any_shop_below_floor = any(_shop_headcount(sc_c, iso) < _day_floor(sc_c, iso) - 1e-9 for sc_c in shop_codes)
+            has_spare_global = _day_working_count(iso) > _day_total_bakers_needed(iso)
+            below_floor = [sc for sc in elig_shops if _shop_headcount(sc, iso) < _day_floor(sc, iso) - 1e-9]
+            below_target = [sc for sc in elig_shops if _shop_headcount(sc, iso) < _day_target(sc, iso) - 1e-9]
+            # Grant 2nd rest ONLY if explicitly requested, OR global manpower strictly exceeds total floors AND
+            # no shop needs this baker to hit its 2.5+/3.0 floor!
             bal = p.get("balance") or {}
             rem = float(bal.get("rest_remaining") or 0.0)
             is_ml = bal.get("scheme") == "rent"
             wants_2nd_rest = (
-                (pref_off and rc < 3)
+                (pref_off and rc < 3 and has_spare_global)
                 or (
                     _can_take_second_rest(p, rc)
                     and not is_ml
+                    and has_spare_global
+                    and not below_floor
+                    and not any_shop_below_floor
                     and (
                         not below_target
                         or (rem - rc >= 4.0 and prev_iso in planned_rest[emp])
@@ -746,19 +827,20 @@ def solve_production_schedule(
                 shop_rest_by_day[(p["home_shop"], iso)] += 1
                 continue
 
-            # Pick best shop to boost (prioritizing below-target shops with lowest cumulative average & missing senior!)
-            cand_shops = below_target if below_target else elig_shops
+            # Pick best shop to boost (prioritizing below-floor 2.5 shops, then below-target, then lowest avg!)
+            cand_shops = below_floor if below_floor else (below_target if below_target else elig_shops)
             def _boost_rank(sc):
-                cur_w = _shop_workers(sc, iso)
-                cur_n = len(cur_w)
+                cur_w = _shop_all_touching(sc, iso)
+                cur_n = _shop_headcount(sc, iso)
+                fl = _day_floor(sc, iso)
                 tgt = _day_target(sc, iso)
                 has_sen = any(by_emp[e["employee_no"]].get("is_senior_baker") for e in cur_w)
                 need_sen = 0 if (not has_sen and p.get("is_senior_baker")) else 1
-                # Cumulative avg so far this week ensures JD / TW / TKS stay balanced >= 2.5!
                 avg_so_far = cum_shop_count[sc] / max(1, idx)
                 return (
-                    0 if cur_n < tgt else 1,
-                    cur_n - tgt,
+                    0 if cur_n < fl - 1e-9 else 1,
+                    0 if cur_n < tgt - 1e-9 else 1,
+                    round(cur_n - tgt, 2),
                     need_sen,
                     round(avg_so_far, 2),
                     0 if _worked_at_yesterday(emp, idx, sc) else 1,
@@ -769,24 +851,31 @@ def solve_production_schedule(
 
             cand_shops.sort(key=_boost_rank)
             best_sc = cand_shops[0]
-            # 2-step home-to-traveler boost swap: if `best_sc` is already at target (e.g. WC 3/3) and `p` is a
-            # non-traveler (or mainland baker), check if a traveler currently at `best_sc` can move to a below-target
-            # travel shop (e.g. TKS 2/3) while `p` takes their slot at `best_sc`!
-            if len(_shop_workers(best_sc, iso)) >= _day_target(best_sc, iso) and _streak_if_worked(emp, idx) <= 6:
+            # 2-step home-to-traveler boost swap: if `best_sc` is already >= floor & target (e.g. WC 3/3) and
+            # a traveler currently at `best_sc` can move to a below-floor/target shop while `p` takes their slot!
+            if _shop_headcount(best_sc, iso) >= _day_target(best_sc, iso) - 1e-9 and _streak_if_worked(emp, idx) <= 6:
                 did_two_step = False
                 for w_row in _shop_workers(best_sc, iso):
                     tr_emp = w_row["employee_no"]
                     if (tr_emp, iso) in hard_locked or tr_emp == emp:
                         continue
                     tr_p = by_emp[tr_emp]
-                    tr_below = [
+                    tr_need = [
                         tsc for tsc in _allowed_shops(tr_p, shop_codes)
-                        if tsc != best_sc and len(_shop_workers(tsc, iso)) < _day_target(tsc, iso)
+                        if tsc != best_sc and _shop_headcount(tsc, iso) < _day_floor(tsc, iso) - 1e-9
+                    ] or [
+                        tsc for tsc in _allowed_shops(tr_p, shop_codes)
+                        if tsc != best_sc and _shop_headcount(tsc, iso) < _day_target(tsc, iso) - 1e-9
                     ]
-                    if not tr_below:
+                    if not tr_need:
                         continue
-                    tr_below.sort(key=lambda tsc: (round(cum_shop_count[tsc] / max(1, idx), 2), len(_shop_workers(tsc, iso)), tsc))
-                    dst_sc = tr_below[0]
+                    tr_need.sort(key=lambda tsc: (
+                        0 if _shop_headcount(tsc, iso) < _day_floor(tsc, iso) - 1e-9 else 1,
+                        round(cum_shop_count[tsc] / max(1, idx), 2),
+                        _shop_headcount(tsc, iso),
+                        tsc,
+                    ))
+                    dst_sc = tr_need[0]
                     _put(tr_emp, iso, dst_sc, _regular_time_for_day(shop_rules[dst_sc], dtype))
                     _put(emp, iso, best_sc, _regular_time_for_day(shop_rules[best_sc], dtype))
                     ft_work_count[emp] += 1
@@ -795,15 +884,20 @@ def solve_production_schedule(
                 if did_two_step:
                     continue
 
-            # Avoid stacking a redundant 4th baker onto an already-full shop if this baker can cleanly rest instead!
-            if len(_shop_workers(best_sc, iso)) >= _day_target(best_sc, iso) and _can_take_second_rest(p, rc):
+            # Avoid stacking a redundant 4th baker ONLY if global manpower already covers all 2.5+ floors!
+            if (
+                _shop_headcount(best_sc, iso) >= _day_target(best_sc, iso) - 1e-9
+                and _can_take_second_rest(p, rc)
+                and has_spare_global
+                and not any_shop_below_floor
+            ):
                 _put(emp, iso, p["home_shop"], "休假")
                 planned_rest[emp].add(iso)
                 global_rest_by_day[iso] += 1
                 shop_rest_by_day[(p["home_shop"], iso)] += 1
                 continue
 
-            if _streak_if_worked(emp, idx) <= 6:
+            if _streak_if_worked(emp, idx) <= 6 or not has_spare_global or any_shop_below_floor:
                 _put(emp, iso, best_sc, _regular_time_for_day(shop_rules[best_sc], dtype))
                 ft_work_count[emp] += 1
             else:
@@ -812,18 +906,174 @@ def solve_production_schedule(
                 global_rest_by_day[iso] += 1
                 shop_rest_by_day[(p["home_shop"], iso)] += 1
 
-        # Pass E: Assign weekday 06:00 early slots cleanly (e.g. WC 2x 06:00-15:30)
+        # Pass D2: Half-day split balancing (`07:00-11:30 / SHOP2 -16:30`) so every 2.5-floor shop hits >= 2.5!
+        def _early_safe_to_leave(sc_chk, emp_rm):
+            need_e = len(_early_slots_for_day(shop_rules[sc_chk], dtype))
+            if need_e <= 0:
+                return True
+            if not by_emp[emp_rm].get("early_0600_capable"):
+                return True
+            rem_early = sum(
+                1 for w in _shop_workers(sc_chk, iso)
+                if w["employee_no"] != emp_rm and by_emp[w["employee_no"]].get("early_0600_capable")
+            )
+            return rem_early >= need_e
+
+        def _try_half_split_for_day():
+            progressed = False
+            for _sp_round in range(6):
+                under_fl = sorted(
+                    [sc for sc in shop_codes if _shop_headcount(sc, iso) < _day_floor(sc, iso) - 1e-9],
+                    key=lambda sc: (_shop_headcount(sc, iso) - _day_floor(sc, iso), sc),
+                )
+                if not under_fl:
+                    break
+                fixed_one = False
+                for sc_lo in under_fl:
+                    # Way 1: Direct 1-step half-day split from any donor shop with >= floor + 0.5
+                    donors = sorted(
+                        [sc for sc in shop_codes if sc != sc_lo and _shop_headcount(sc, iso) >= _day_floor(sc, iso) + 0.5 - 1e-9],
+                        key=lambda sc: (-(_shop_headcount(sc, iso) - _day_floor(sc, iso)), sc),
+                    )
+                    for sc_hi in donors:
+                        cands_sp = [
+                            w for w in _shop_workers(sc_hi, iso)
+                            if (w["employee_no"], iso) not in hard_locked
+                            and sc_lo in _allowed_shops(by_emp[w["employee_no"]], shop_codes)
+                            and _early_safe_to_leave(sc_hi, w["employee_no"])
+                        ]
+                        if not cands_sp:
+                            continue
+                        # Prefer floaters who historically do splits (e.g. proven cross_shop_patterns splits)
+                        cands_sp.sort(
+                            key=lambda w: (
+                                0 if ((by_emp[w["employee_no"]].get("cross_shop_patterns") or {}).get(sc_lo) or {}).get("typical_splits") else 1,
+                                0 if by_emp[w["employee_no"]].get("home_shop") in {sc_hi, sc_lo} else 1,
+                                w["employee_no"],
+                            )
+                        )
+                        sp_emp = cands_sp[0]["employee_no"]
+                        s1, leg1, s2, end2 = _split_legs_for(by_emp[sp_emp], sc_hi, sc_lo)
+                        _put(sp_emp, iso, s1, leg1, split_shop=s2, split_end=end2)
+                        fixed_one = True
+                        progressed = True
+                        break
+                    if fixed_one:
+                        break
+
+                    # Way 2: 2-step relay — move full-day baker from surplus shop (>= floor+1.0) to bridge shop,
+                    # then split a baker at bridge shop between bridge shop & sc_lo!
+                    surplus_full = sorted(
+                        [sc for sc in shop_codes if sc != sc_lo and _shop_headcount(sc, iso) >= _day_floor(sc, iso) + 1.0 - 1e-9],
+                        key=lambda sc: (-(_shop_headcount(sc, iso) - _day_floor(sc, iso)), sc),
+                    )
+                    for sc_hi in surplus_full:
+                        for w_hi in _shop_workers(sc_hi, iso):
+                            emp_hi = w_hi["employee_no"]
+                            if (emp_hi, iso) in hard_locked or not _early_safe_to_leave(sc_hi, emp_hi):
+                                continue
+                            for sc_mid in _allowed_shops(by_emp[emp_hi], shop_codes):
+                                if sc_mid in {sc_hi, sc_lo}:
+                                    continue
+                                # Check if someone already at sc_mid (or emp_hi itself) can split sc_mid <-> sc_lo
+                                mid_splitters = [
+                                    w for w in _shop_workers(sc_mid, iso)
+                                    if (w["employee_no"], iso) not in hard_locked
+                                    and sc_lo in _allowed_shops(by_emp[w["employee_no"]], shop_codes)
+                                    and _early_safe_to_leave(sc_mid, w["employee_no"])
+                                ]
+                                if sc_lo in _allowed_shops(by_emp[emp_hi], shop_codes):
+                                    s1, leg1, s2, end2 = _split_legs_for(by_emp[emp_hi], sc_mid, sc_lo)
+                                    _put(emp_hi, iso, s1, leg1, split_shop=s2, split_end=end2)
+                                    fixed_one = True
+                                    progressed = True
+                                    break
+                                if mid_splitters:
+                                    sp_emp = mid_splitters[0]["employee_no"]
+                                    _put(emp_hi, iso, sc_mid, _regular_time_for_day(shop_rules[sc_mid], dtype))
+                                    s1, leg1, s2, end2 = _split_legs_for(by_emp[sp_emp], sc_mid, sc_lo)
+                                    _put(sp_emp, iso, s1, leg1, split_shop=s2, split_end=end2)
+                                    fixed_one = True
+                                    progressed = True
+                                    break
+                            if fixed_one:
+                                break
+                        if fixed_one:
+                            break
+                    if fixed_one:
+                        break
+                if not fixed_one:
+                    break
+            return progressed
+
+        _try_half_split_for_day()
+
+        # Pass D3: If any 2.5-floor shop is STILL below floor (e.g. too many auto rests landed today),
+        # recall 1 non-locked rest day (shifting their rest to a leaner day if needed) and re-split!
+        for _rec_try in range(2):
+            under_fl = [sc for sc in shop_codes if _shop_headcount(sc, iso) < _day_floor(sc, iso) - 1e-9]
+            if not under_fl:
+                break
+            recalled = False
+            for sc_lo in under_fl:
+                cands = (
+                    _eligible_bakers(sc_lo, allow_cross=False, allow_recall_rest=True, max_streak=6)
+                    or _eligible_bakers(sc_lo, allow_cross=True, allow_recall_rest=True, max_streak=6)
+                    or _eligible_bakers(sc_lo, allow_cross=False, allow_recall_rest=True, max_streak=99)
+                    or _eligible_bakers(sc_lo, allow_cross=True, allow_recall_rest=True, max_streak=99)
+                )
+                if not cands:
+                    for sc_b in shop_codes:
+                        if sc_b == sc_lo:
+                            continue
+                        if any(
+                            (w["employee_no"], iso) not in hard_locked and sc_lo in _allowed_shops(by_emp[w["employee_no"]], shop_codes)
+                            for w in _shop_workers(sc_b, iso)
+                        ):
+                            cands = (
+                                _eligible_bakers(sc_b, allow_cross=False, allow_recall_rest=True, max_streak=6)
+                                or _eligible_bakers(sc_b, allow_cross=False, allow_recall_rest=True, max_streak=99)
+                            )
+                            if cands:
+                                sc_lo = sc_b
+                                break
+                if not cands:
+                    continue
+                chosen = cands[0][1]
+                planned_rest[chosen].discard(iso)
+                global_rest_by_day[iso] = max(0, global_rest_by_day[iso] - 1)
+                shop_rest_by_day[(by_emp[chosen]["home_shop"], iso)] = max(
+                    0, shop_rest_by_day[(by_emp[chosen]["home_shop"], iso)] - 1
+                )
+                _put(chosen, iso, sc_lo, _regular_time_for_day(shop_rules[sc_lo], dtype))
+                ft_work_count[chosen] += 1
+                if not planned_rest[chosen] and idx <= 5:
+                    prev_c = int((by_emp[chosen].get("prev_streak_end") or {}).get("consecutive_days") or 0)
+                    start_rep = idx + 1 if (prev_c + idx + 1) >= 5 else min(6, idx + 2)
+                    rep_iso = _pick_replacement_rest_day(chosen, start_rep)
+                    if rep_iso:
+                        _put(chosen, rep_iso, by_emp[chosen]["home_shop"], "休假")
+                        planned_rest[chosen].add(rep_iso)
+                        global_rest_by_day[rep_iso] += 1
+                        shop_rest_by_day[(by_emp[chosen]["home_shop"], rep_iso)] += 1
+                recalled = True
+                break
+            if not recalled:
+                break
+            _try_half_split_for_day()
+
+        # Pass E: Assign weekday 06:00 early slots cleanly (e.g. WC 2x 06:00-15:30; preserves splits!)
         for sc in shop_codes:
             _assign_early_slots_for_day(sc, iso)
-            cum_shop_count[sc] += len(_shop_workers(sc, iso))
+            cum_shop_count[sc] = round(cum_shop_count[sc] + _shop_headcount(sc, iso), 1)
 
-    # 5a. Post-Week Rebalancer: eliminate any > target (e.g. 4-person) pile-up while another shop sits at 2
+    # 5a. Post-Week Rebalancer: eliminate any > target (e.g. 4-person) pile-up while another shop sits below target/floor
     for _r in range(8):
         moved_5a = False
         for iso in ordered_isos:
             dtype = day_types.get(iso, "Weekday")
-            over = [sc for sc in shop_codes if len(_shop_workers(sc, iso)) > _day_target(sc, iso)]
-            under = [sc for sc in shop_codes if len(_shop_workers(sc, iso)) < _day_target(sc, iso)]
+            over = [sc for sc in shop_codes if _shop_headcount(sc, iso) > _day_target(sc, iso) + 1e-9]
+            under = [sc for sc in shop_codes if _shop_headcount(sc, iso) < _day_target(sc, iso) - 1e-9]
             for sc_hi in over:
                 for e in _shop_workers(sc_hi, iso):
                     emp = e["employee_no"]
@@ -840,9 +1090,16 @@ def solve_production_schedule(
                             break
                     if moved_5a:
                         break
-                    # Or grant a fair 2nd rest day to an eligible local baker instead of keeping a 4th body
+                    # Or grant a fair 2nd rest day ONLY if all shops meet floor & total working stays >= floor sum
                     rc = _cur_rest_count(emp)
-                    if _can_take_second_rest(p, rc) and (p.get("balance") or {}).get("scheme") != "rent":
+                    all_floors_ok = all(_shop_headcount(s_c, iso) >= _day_floor(s_c, iso) - 1e-9 for s_c in shop_codes)
+                    if (
+                        all_floors_ok
+                        and _day_working_count(iso) > _day_total_bakers_needed(iso)
+                        and _shop_headcount(sc_hi, iso) - 1.0 >= _day_floor(sc_hi, iso) - 1e-9
+                        and _can_take_second_rest(p, rc)
+                        and (p.get("balance") or {}).get("scheme") != "rent"
+                    ):
                         _put(emp, iso, p["home_shop"], "休假")
                         planned_rest[emp].add(iso)
                         _assign_early_slots_for_day(sc_hi, iso)
@@ -855,7 +1112,7 @@ def solve_production_schedule(
         if not moved_5a:
             break
 
-    # 5b. Consecutive Double-Rest & Avoid-Pair Polish (same-shop & compatible-baker 2-day swaps)
+    # 5b. Consecutive Double-Rest & Avoid-Pair Polish (same-shop & compatible-baker 2-day swaps; skip split shifts)
     for _round in range(4):
         improved = False
         for i_a in range(len(ft_profiles)):
@@ -869,7 +1126,7 @@ def solve_production_schedule(
                     if (emp_a, iso1) in hard_locked or (emp_b, iso1) in hard_locked:
                         continue
                     ea1, eb1 = assign.get((emp_a, iso1)), assign.get((emp_b, iso1))
-                    if not ea1 or not eb1:
+                    if not ea1 or not eb1 or ea1.get("split_shop") or eb1.get("split_shop"):
                         continue
                     if is_leave_text(ea1["shift_text"]) == is_leave_text(eb1["shift_text"]):
                         continue
@@ -878,7 +1135,7 @@ def solve_production_schedule(
                         if (emp_a, iso2) in hard_locked or (emp_b, iso2) in hard_locked:
                             continue
                         ea2, eb2 = assign.get((emp_a, iso2)), assign.get((emp_b, iso2))
-                        if not ea2 or not eb2:
+                        if not ea2 or not eb2 or ea2.get("split_shop") or eb2.get("split_shop"):
                             continue
                         if is_leave_text(ea2["shift_text"]) == is_leave_text(eb2["shift_text"]):
                             continue
@@ -933,8 +1190,9 @@ def solve_production_schedule(
     for iso in ordered_isos:
         dtype = day_types.get(iso, "Weekday")
         for sc in shop_codes:
+            w_touch = _shop_all_touching(sc, iso)
             w_here = _shop_workers(sc, iso)
-            if not w_here or any(by_emp[e["employee_no"]].get("is_senior_baker") for e in w_here):
+            if not w_touch or any(by_emp[e["employee_no"]].get("is_senior_baker") for e in w_touch):
                 continue
             fixed_sen = False
             for donor_sc in shop_codes:
@@ -949,8 +1207,7 @@ def solve_production_schedule(
                 ]
                 if len([e for e in d_w if by_emp[e["employee_no"]].get("is_senior_baker")]) < 2 or not d_seniors:
                     continue
-                # If donor has surplus (> floor) and sc < target, move senior directly; else swap with a junior who can go to donor_sc
-                if len(d_w) > _day_floor(donor_sc, iso) and len(w_here) < _day_target(sc, iso):
+                if _shop_headcount(donor_sc, iso) - 1.0 >= _day_floor(donor_sc, iso) - 1e-9 and _shop_headcount(sc, iso) < _day_target(sc, iso) - 1e-9:
                     sen_emp = d_seniors[0]["employee_no"]
                     _put(sen_emp, iso, sc, _regular_time_for_day(shop_rules[sc], dtype))
                     fixed_sen = True
@@ -977,11 +1234,11 @@ def solve_production_schedule(
             if ot_bal < 4.0 or (emp, iso) in hard_locked:
                 continue
             e = assign.get((emp, iso))
-            if not e or is_leave_text(e["shift_text"]):
+            if not e or e.get("split_shop") or is_leave_text(e["shift_text"]):
                 continue
             sc = e["shop_code"]
             dtype = day_types.get(iso, "Weekday")
-            if dtype == "Weekday" or len(_shop_workers(sc, iso)) < 3:
+            if dtype == "Weekday" or _shop_headcount(sc, iso) < 3.0 - 1e-9:
                 continue
             comp_slots = (shop_rules.get(sc) or {}).get("comp_shifts") or []
             if not comp_slots:
@@ -1009,7 +1266,13 @@ def solve_production_schedule(
         if is_leave_text(s["shift_text"]):
             continue
         p = by_emp[s["employee_no"]]
-        if s["home_shop"] and s["shop_code"] != s["home_shop"]:
+        if s.get("split_shop"):
+            s1_l = shop_label(s["shop_code"]) or s["shop_code"]
+            s2_l = shop_label(s["split_shop"]) or s["split_shop"]
+            cross_notes.append(
+                f"{p['display_name']} {s['work_date'][5:]} 半日轉店：{s1_l} {s['shift_text']} / {s2_l} -{s.get('split_end') or '16:30'}"
+            )
+        elif s["home_shop"] and s["shop_code"] != s["home_shop"]:
             cross_notes.append(
                 f"{p['display_name']} {s['work_date'][5:]} 調去 {shop_label(s['shop_code']) or s['shop_code']}（{s['shift_text']}）"
             )
@@ -1029,7 +1292,7 @@ def solve_production_schedule(
 
     avg_bits = []
     for sc in shop_codes:
-        total_w = sum(len(_shop_workers(sc, iso)) for iso in ordered_isos)
+        total_w = sum(_shop_headcount(sc, iso) for iso in ordered_isos)
         avg_bits.append(f"{shop_label(sc) or sc} 平均 {total_w / len(ordered_isos):.1f} 人")
 
     ph_days = [d["label"] for d in (holiday_ctx or {}).get("days", []) if d["day_type"] == "PH"]

@@ -1049,19 +1049,23 @@ def open_shop_rules_dialog(pool, pool_shop_list):
     rule = rules[picked]
     st.caption(f"設定 **{shop_label(picked) or picked}** 的預設班次、每日最少人手、補鐘短更及特殊規矩（儲存後即生效於 AI 排班）。")
 
-    c1, c2, c3, c4 = st.columns(4)
-    min_wd = c1.number_input("平日最少人數", min_value=1, max_value=12, value=int(rule["min_weekday"]), key=f"r-mwd-{picked}")
-    min_sat = c2.number_input("週六最少人數", min_value=1, max_value=12, value=int(rule["min_sat"]), key=f"r-msat-{picked}")
-    min_sun = c3.number_input("週日最少人數", min_value=1, max_value=12, value=int(rule["min_sun"]), key=f"r-msun-{picked}")
-    min_ph = c4.number_input("公眾假最少人數", min_value=1, max_value=12, value=int(rule["min_ph"]), key=f"r-mph-{picked}")
-
     is_prod_rules = str(pool or "").strip().lower() == "production"
+    c1, c2, c3, c4 = st.columns(4)
     if is_prod_rules:
+        min_wd = c1.number_input("平日最少人數", min_value=1.0, max_value=12.0, step=0.5, format="%.1f", value=float(rule["min_weekday"]), key=f"r-mwd-{picked}")
+        min_sat = c2.number_input("週六最少人數", min_value=1.0, max_value=12.0, step=0.5, format="%.1f", value=float(rule["min_sat"]), key=f"r-msat-{picked}")
+        min_sun = c3.number_input("週日最少人數", min_value=1.0, max_value=12.0, step=0.5, format="%.1f", value=float(rule["min_sun"]), key=f"r-msun-{picked}")
+        min_ph = c4.number_input("公眾假最少人數", min_value=1.0, max_value=12.0, step=0.5, format="%.1f", value=float(rule["min_ph"]), key=f"r-mph-{picked}")
         t1, t2, t3, t4 = st.columns(4)
-        tgt_wd = t1.number_input("平日目標人數", min_value=int(min_wd), max_value=12, value=max(int(min_wd), int(rule.get("target_weekday") or min_wd)), key=f"r-twd-{picked}")
-        tgt_sat = t2.number_input("週六目標人數", min_value=int(min_sat), max_value=12, value=max(int(min_sat), int(rule.get("target_sat") or min_sat)), key=f"r-tsat-{picked}")
-        tgt_sun = t3.number_input("週日目標人數", min_value=int(min_sun), max_value=12, value=max(int(min_sun), int(rule.get("target_sun") or min_sun)), key=f"r-tsun-{picked}")
-        tgt_ph = t4.number_input("公眾假目標人數", min_value=int(min_ph), max_value=12, value=max(int(min_ph), int(rule.get("target_ph") or min_ph)), key=f"r-tph-{picked}")
+        tgt_wd = t1.number_input("平日目標人數", min_value=float(min_wd), max_value=12.0, step=0.5, format="%.1f", value=max(float(min_wd), float(rule.get("target_weekday") or min_wd)), key=f"r-twd-{picked}")
+        tgt_sat = t2.number_input("週六目標人數", min_value=float(min_sat), max_value=12.0, step=0.5, format="%.1f", value=max(float(min_sat), float(rule.get("target_sat") or min_sat)), key=f"r-tsat-{picked}")
+        tgt_sun = t3.number_input("週日目標人數", min_value=float(min_sun), max_value=12.0, step=0.5, format="%.1f", value=max(float(min_sun), float(rule.get("target_sun") or min_sun)), key=f"r-tsun-{picked}")
+        tgt_ph = t4.number_input("公眾假目標人數", min_value=float(min_ph), max_value=12.0, step=0.5, format="%.1f", value=max(float(min_ph), float(rule.get("target_ph") or min_ph)), key=f"r-tph-{picked}")
+    else:
+        min_wd = c1.number_input("平日最少人數", min_value=1, max_value=12, value=int(rule["min_weekday"]), key=f"r-mwd-{picked}")
+        min_sat = c2.number_input("週六最少人數", min_value=1, max_value=12, value=int(rule["min_sat"]), key=f"r-msat-{picked}")
+        min_sun = c3.number_input("週日最少人數", min_value=1, max_value=12, value=int(rule["min_sun"]), key=f"r-msun-{picked}")
+        min_ph = c4.number_input("公眾假最少人數", min_value=1, max_value=12, value=int(rule["min_ph"]), key=f"r-mph-{picked}")
 
     s1, s2 = st.columns(2)
     wd_txt = s1.text_area(
@@ -1113,11 +1117,14 @@ def open_shop_rules_dialog(pool, pool_shop_list):
     )
 
     if st.button(f"💾 儲存 {short_shop_name(picked)} 規矩", type="primary", width="stretch", key=f"r-save-{picked}"):
+        def _hc_num(v):
+            n = round(float(v) * 2.0) / 2.0
+            return int(n) if n.is_integer() else n
         payload_rule = {
-            "min_weekday": int(min_wd),
-            "min_sat": int(min_sat),
-            "min_sun": int(min_sun),
-            "min_ph": int(min_ph),
+            "min_weekday": _hc_num(min_wd) if is_prod_rules else int(min_wd),
+            "min_sat": _hc_num(min_sat) if is_prod_rules else int(min_sat),
+            "min_sun": _hc_num(min_sun) if is_prod_rules else int(min_sun),
+            "min_ph": _hc_num(min_ph) if is_prod_rules else int(min_ph),
             "weekday_slots": _text_to_slots(wd_txt),
             "sat_slots": _text_to_slots(sat_txt),
             "sun_slots": _text_to_slots(sun_txt),
@@ -1128,10 +1135,10 @@ def open_shop_rules_dialog(pool, pool_shop_list):
         }
         if is_prod_rules:
             payload_rule.update({
-                "target_weekday": int(tgt_wd),
-                "target_sat": int(tgt_sat),
-                "target_sun": int(tgt_sun),
-                "target_ph": int(tgt_ph),
+                "target_weekday": _hc_num(tgt_wd),
+                "target_sat": _hc_num(tgt_sat),
+                "target_sun": _hc_num(tgt_sun),
+                "target_ph": _hc_num(tgt_ph),
             })
         save_shop_rule(pool, picked, payload_rule)
         st.toast(f"✅ 已儲存 {short_shop_name(picked)} 排班規矩。")
