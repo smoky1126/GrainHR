@@ -269,6 +269,15 @@ class SolverContext:
         self.ft_work_count = defaultdict(int)
         self.ft_ot_live = {}
 
+    def home_on(self, emp, iso):
+        """Effective home_shop for `emp` on `iso` (honors mid-week `transfer_shop`/`transfer_date`)."""
+        p = self.by_emp.get(emp) or {}
+        tr_shop = str(p.get("transfer_shop") or "").strip()
+        tr_date = str(p.get("transfer_date") or "").strip()[:10]
+        if tr_shop and tr_date and str(iso or "")[:10] >= tr_date:
+            return tr_shop
+        return str(p.get("home_shop") or "").strip()
+
     def put(self, emp, iso, shop_code, shift_text, *, split_shop="", split_end="", note="", lock=False):
         p = self.by_emp[emp]
         stxt = normalize_shift_text(shift_text)

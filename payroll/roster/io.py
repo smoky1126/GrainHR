@@ -317,21 +317,29 @@ def active_staff_roster(staff_df=None, *, ref_year=None, ref_month=None, lookbac
                 rest_usual = [s for s in (p.get("usual_shops") or []) if s != cfg_shop]
                 p["usual_shops"] = [cfg_shop, *rest_usual][:3]
 
-    # Honor explicit dated store transfers from company.toml [roster_transfers] as soon as
-    # `effective_date` falls on or before the end of the target week (`as_of + 6 days`), without
-    # waiting for 3-month historical shift averages to roll over.
+    # Honor explicit dated store transfers from company.toml [roster_transfers]:
+    # - If `effective_date <= as_of` (full week on/after transfer date): switch `home_shop` permanently.
+    # - If `as_of < effective_date <= week_end` (mid-week transition): keep `home_shop` for days before
+    #   `effective_date` and attach `transfer_shop` + `transfer_date` so the solver switches day-exact!
     transfers = roster_transfers_config()
     if transfers:
+        as_of_iso = as_of.isoformat()
         week_end_iso = (as_of + timedelta(days=6)).isoformat()
         for p in people:
             entries = transfers.get(p["employee_no"])
             if not entries:
                 continue
             active_shop = ""
+            midweek_tr = None
             for tr in entries:
                 eff = str(tr.get("effective_date") or "").strip()[:10]
-                if not eff or eff <= week_end_iso:
-                    active_shop = str(tr.get("shop") or "").strip()
+                sc_t = str(tr.get("shop") or "").strip()
+                if not sc_t:
+                    continue
+                if not eff or eff <= as_of_iso:
+                    active_shop = sc_t
+                elif eff <= week_end_iso:
+                    midweek_tr = (sc_t, eff)
             if active_shop and active_shop != p["home_shop"]:
                 prev_home = p["home_shop"]
                 p["home_shop"] = active_shop
@@ -342,6 +350,11 @@ def active_staff_roster(staff_df=None, *, ref_year=None, ref_month=None, lookbac
                     if s not in seen_u:
                         seen_u.append(s)
                 p["usual_shops"] = [active_shop, *seen_u][:3]
+            if midweek_tr is not None and midweek_tr[0] != p["home_shop"]:
+                p["transfer_shop"] = midweek_tr[0]
+                p["transfer_date"] = midweek_tr[1]
+                if midweek_tr[0] not in (p.get("usual_shops") or []):
+                    p["usual_shops"] = (list(p.get("usual_shops") or []) + [midweek_tr[0]])[:3]
 
     people.sort(key=lambda p: (p["pool"], p["home_shop"], p["is_pt"], p["employee_no"]))
     return people

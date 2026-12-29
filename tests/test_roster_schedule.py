@@ -1058,10 +1058,17 @@ class TestRosterUIAndRBAC(unittest.TestCase):
             during = active_staff_roster(fake_staff, ref_year=2027, ref_month=1, week_start=date(2027, 1, 4))
             after = active_staff_roster(fake_staff, ref_year=2027, ref_month=1, week_start=date(2027, 1, 11))
             self.assertEqual(before[0]["home_shop"], s_old)
-            self.assertEqual(during[0]["home_shop"], s_new)
+            self.assertEqual(before[0].get("transfer_shop", ""), "")
+            # Mid-week transition (Jan 4-10 contains effective_date Jan 7): stays at s_old Jan 4-6,
+            # switches day-exact to s_new on Jan 7-10!
+            self.assertEqual(during[0]["home_shop"], s_old)
+            if s_old != s_new:
+                self.assertEqual(during[0].get("transfer_shop"), s_new)
+                self.assertEqual(during[0].get("transfer_date"), "2027-01-07")
+            # First full week after Jan 7 (Jan 11-17): permanently based at s_new
             self.assertEqual(after[0]["home_shop"], s_new)
             if s_old != s_new:
-                self.assertIn(s_old, during[0]["usual_shops"])
+                self.assertIn(s_old, after[0]["usual_shops"])
 
 
 if __name__ == "__main__":

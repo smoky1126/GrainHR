@@ -16,7 +16,7 @@ from payroll.roster.store import (
 
 
 def _has_reverse_visitor(ctx, from_shop, to_shop, iso, *, exclude_emp=None):
-    """True if any worker whose home_shop == `to_shop` is already visiting `from_shop` on `iso`."""
+    """True if any worker whose effective home_shop == `to_shop` is already visiting `from_shop` on `iso`."""
     if not from_shop or not to_shop or from_shop == to_shop:
         return False
     for (e_id, e_iso), e_row in ctx.assign.items():
@@ -24,8 +24,7 @@ def _has_reverse_visitor(ctx, from_shop, to_shop, iso, *, exclude_emp=None):
             continue
         if is_leave_text(e_row.get("shift_text") or ""):
             continue
-        ep = ctx.by_emp.get(e_id)
-        if not ep or ep.get("home_shop") != to_shop:
+        if ctx.home_on(e_id, iso) != to_shop:
             continue
         if e_row.get("shop_code") == from_shop or e_row.get("split_shop") == from_shop:
             return True
@@ -135,9 +134,10 @@ def rebalance_overstaffed_days(ctx):
             for rest_cap_tier in ((2, 3) if allow_third_now else (2,)):
                 for emp_rm in day_workers_q:
                     p_rm = by_emp[emp_rm]
+                    rm_home_today = ctx.home_on(emp_rm, iso_q)
                     cand_ts = []
-                    if p_rm.get("home_shop") and p_rm["home_shop"] != sc_q and p_rm["home_shop"] in shop_rules:
-                        cand_ts.append(p_rm["home_shop"])
+                    if rm_home_today and rm_home_today != sc_q and rm_home_today in shop_rules:
+                        cand_ts.append(rm_home_today)
                     for ts in (p_rm.get("cross_shop_history") or []):
                         if ts in shop_rules and ts != sc_q and ts not in cand_ts:
                             cand_ts.append(ts)
@@ -164,7 +164,7 @@ def rebalance_overstaffed_days(ctx):
                             continue
                     for target_sc in cand_ts:
                         # Never create a pointless A<->B cross-swap on the same day (e.g. TKS local -> WC while WC staff is already visiting TKS)
-                        if p_rm.get("home_shop") == sc_q and _has_reverse_visitor(ctx, sc_q, target_sc, iso_q, exclude_emp=emp_rm):
+                        if rm_home_today == sc_q and _has_reverse_visitor(ctx, sc_q, target_sc, iso_q, exclude_emp=emp_rm):
                             continue
                         for (t_emp, t_iso), t_entry in list(assign.items()):
                             if t_iso != iso_q or t_entry["shop_code"] != target_sc or t_entry.get("split_shop"):
@@ -258,7 +258,7 @@ def rebalance_overstaffed_days(ctx):
                                 if (t_emp, d_i) in assign and is_leave_text(assign[(t_emp, d_i)]["shift_text"])
                             ) else 1
                             cand_key = (
-                                0 if p_rm.get("home_shop") == target_sc else 1,
+                                0 if rm_home_today == target_sc else 1,
                                 t_rc,
                                 adj_bonus if t_rc >= 2 else 0,
                                 -(t_rem - t_rc) if t_rc >= 2 else 0.0,
@@ -852,7 +852,7 @@ def unwind_bidirectional_cross_swaps(ctx):
                 p = by_emp.get(emp)
                 if not p or p.get("is_pt"):
                     continue
-                home = p.get("home_shop") or ""
+                home = ctx.home_on(emp, iso)
                 cur_sc = row.get("shop_code") or ""
                 if home and cur_sc and home != cur_sc:
                     visitors.append((emp, home, cur_sc, row))

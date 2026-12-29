@@ -1334,6 +1334,16 @@ def build_staff_profiles(people, week_dates, *, pool="retail", staff_df=None, ru
                 trained_polarities = ["AM", "PM"]
         else:
             trained_polarities = ["AM", "PM"]
+        tr_shop = str(person.get("transfer_shop") or "").strip()
+        tr_date = str(person.get("transfer_date") or "").strip()[:10]
+        if tr_shop and tr_shop != home:
+            if tr_shop not in cross_shops:
+                cross_shops = [tr_shop, *cross_shops]
+            pat_tr = dict(cross_shop_patterns.get(tr_shop) or {})
+            pat_tr["allowed_polarities"] = ["AM", "PM"]
+            pat_tr["prefer_partial"] = False
+            cross_shop_patterns[tr_shop] = pat_tr
+
         profiles.append(
             {
                 "employee_no": emp,
@@ -1351,6 +1361,8 @@ def build_staff_profiles(people, week_dates, *, pool="retail", staff_df=None, ru
                 "trained_polarities": trained_polarities,
                 "leave_date": str(person.get("leave_date") or "").strip(),
                 "home_shop": home,
+                "transfer_shop": tr_shop,
+                "transfer_date": tr_date,
                 "cross_shop_history": cross_shops,
                 "cross_shop_patterns": cross_shop_patterns,
                 "recent_work_days": recent_work_days,

@@ -69,19 +69,20 @@ def _eligible_ft(
                 continue
             if (emp, iso) in ctx.hard_locked or not is_leave_text(existing["shift_text"]):
                 continue
-        if not allow_cross and p["home_shop"] != sc:
+        emp_home = ctx.home_on(emp, iso)
+        if not allow_cross and emp_home != sc:
             continue
-        if allow_cross and p["home_shop"] == sc:
+        if allow_cross and emp_home == sc:
             continue
-        if allow_cross and require_travel_history and sc not in (p.get("cross_shop_history") or []):
+        if allow_cross and require_travel_history and sc not in (p.get("cross_shop_history") or []) and sc != p.get("home_shop"):
             continue
         if not _newcomer_polarity_allowed(p, slot_pol):
             continue
-        if allow_cross and require_travel_history and not _travel_polarity_allowed(p, sc, slot_pol):
+        if allow_cross and require_travel_history and sc != p.get("home_shop") and not _travel_polarity_allowed(p, sc, slot_pol):
             continue
         # Never borrow a staff member out of a home shop that is itself below min_target today
         if allow_cross:
-            h_sc = p["home_shop"]
+            h_sc = emp_home
             if h_sc in ctx.shop_rules:
                 h_min = max(1, _min_for_day(ctx.shop_rules[h_sc], dtype) + ctx.extra_need.get((h_sc, iso), 0))
                 h_cur = sum(
@@ -183,7 +184,7 @@ def _run_pass_e_surplus(ctx, idx, iso, dtype):
         ),
     ):
         emp = p["employee_no"]
-        home = p["home_shop"]
+        home = ctx.home_on(emp, iso)
         bal = p.get("balance") or {}
         rem = float(bal.get("rest_remaining") or 0.0)
         is_mainland = bal.get("scheme") == "rent"
@@ -322,13 +323,12 @@ def _run_pass_e_surplus(ctx, idx, iso, dtype):
             for (oe, od), orow in assign.items():
                 if od != iso or oe == exclude_emp or is_leave_text(orow.get("shift_text") or ""):
                     continue
-                op = by_emp.get(oe)
-                if op and op.get("home_shop") == to_sc and (orow.get("shop_code") == from_sc or orow.get("split_shop") == from_sc):
+                if ctx.home_on(oe, iso) == to_sc and (orow.get("shop_code") == from_sc or orow.get("split_shop") == from_sc):
                     return True
             return False
 
         def _cross_holiday_target_score(traveler_p, target_sc, t_emp, t_entry, *, allow_second_rest):
-            if _has_reverse_visitor_today(traveler_p.get("home_shop"), target_sc, exclude_emp=traveler_p.get("employee_no")):
+            if _has_reverse_visitor_today(ctx.home_on(traveler_p.get("employee_no"), iso), target_sc, exclude_emp=traveler_p.get("employee_no")):
                 return None
             if t_entry["shop_code"] != target_sc or t_entry.get("split_shop"):
                 return None
