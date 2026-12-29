@@ -205,6 +205,37 @@ def roster_travel_config():
     return out
 
 
+def roster_transfers_config():
+    """Optional dated permanent home-shop transfers from company.toml [roster_transfers].
+
+    Format:
+        [roster_transfers]
+        EMP01 = { shop = "S2_Retail", effective_date = "2027-01-07" }
+    Returns `{employee_no: [{"shop": ..., "effective_date": "YYYY-MM-DD"}, ...]}` sorted by date.
+    """
+    raw = load().get("roster_transfers") or {}
+    out = {}
+    if not isinstance(raw, dict):
+        return out
+    for emp, spec in raw.items():
+        key = str(emp).strip()
+        if not key:
+            continue
+        items = spec if isinstance(spec, list) else ([spec] if isinstance(spec, dict) else [])
+        parsed = []
+        for it in items:
+            if not isinstance(it, dict):
+                continue
+            sc = str(it.get("shop") or "").strip()
+            eff = str(it.get("effective_date") or "").strip()[:10]
+            if sc:
+                parsed.append({"shop": sc, "effective_date": eff})
+        if parsed:
+            parsed.sort(key=lambda x: x["effective_date"])
+            out[key] = parsed
+    return out
+
+
 def roster_avoid_pairs_config():
     """Optional list of [emp_a, emp_b] pairs to avoid pairing on the same shop/shift from company.toml [roster_preferences]."""
     raw = (load().get("roster_preferences") or {}).get("avoid_pairs") or []

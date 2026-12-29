@@ -23,7 +23,7 @@ from payroll.core.config import home as payroll_home
 from payroll.core.config import roster_sources
 from payroll.core.holidays import holiday_days
 from payroll.core.names import _office_names, chinese, match_roster_name
-from payroll.core.settings import code_for_shop, frozen_status, locations, name_aliases, shop_label
+from payroll.core.settings import code_for_shop, frozen_status, locations, name_aliases, roster_transfers_config, shop_label
 from payroll.roster.store import (
     bulk_upsert_shifts,
     effective_shift_hours,
@@ -316,6 +316,32 @@ def active_staff_roster(staff_df=None, *, ref_year=None, ref_month=None, lookbac
                 p["pool"] = pool_for_shop(cfg_shop) or p["pool"]
                 rest_usual = [s for s in (p.get("usual_shops") or []) if s != cfg_shop]
                 p["usual_shops"] = [cfg_shop, *rest_usual][:3]
+
+    # Honor explicit dated store transfers from company.toml [roster_transfers] as soon as
+    # `effective_date` falls on or before the end of the target week (`as_of + 6 days`), without
+    # waiting for 3-month historical shift averages to roll over.
+    transfers = roster_transfers_config()
+    if transfers:
+        week_end_iso = (as_of + timedelta(days=6)).isoformat()
+        for p in people:
+            entries = transfers.get(p["employee_no"])
+            if not entries:
+                continue
+            active_shop = ""
+            for tr in entries:
+                eff = str(tr.get("effective_date") or "").strip()[:10]
+                if not eff or eff <= week_end_iso:
+                    active_shop = str(tr.get("shop") or "").strip()
+            if active_shop and active_shop != p["home_shop"]:
+                prev_home = p["home_shop"]
+                p["home_shop"] = active_shop
+                p["pool"] = pool_for_shop(active_shop) or p["pool"]
+                rest_usual = [s for s in ([prev_home] + list(p.get("usual_shops") or [])) if s and s != active_shop]
+                seen_u = []
+                for s in rest_usual:
+                    if s not in seen_u:
+                        seen_u.append(s)
+                p["usual_shops"] = [active_shop, *seen_u][:3]
 
     people.sort(key=lambda p: (p["pool"], p["home_shop"], p["is_pt"], p["employee_no"]))
     return people

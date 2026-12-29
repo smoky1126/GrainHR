@@ -1027,6 +1027,42 @@ class TestRosterUIAndRBAC(unittest.TestCase):
         self.assertEqual(state[("B03", d8)]["shift_text"], "08:00-17:30")
         self.assertEqual(auto_n, [])
 
+    def test_dated_roster_transfer_switches_home_shop_on_effective_date(self):
+        """[roster_transfers] keeps staff at old shop before effective_date and switches home_shop on/after it."""
+        import pandas as pd
+        from payroll.roster.io import active_staff_roster
+
+        shops = [c for c, _ in pool_shops("retail")]
+        s_old = shops[0]
+        s_new = shops[1] if len(shops) > 1 else shops[0]
+        fake_staff = pd.DataFrame([
+            {
+                "employee_no": "R901",
+                "name_zh": "調店同事",
+                "name_en": "Mover",
+                "roster_hint": "Mover",
+                "department": s_old.replace("_", " - "),
+                "position": "售貨員",
+                "status": "在職",
+                "employment": "全職",
+                "join_date": "2024-01-01",
+                "leave_date": "",
+                "sheet": "零售",
+            }
+        ])
+        transfer_cfg = {"R901": [{"shop": s_new, "effective_date": "2027-01-07"}]}
+        with patch("payroll.roster.io.roster_transfers_config", return_value=transfer_cfg), \
+             patch("payroll.roster.io._facts_shop_counts", return_value={}), \
+             patch("payroll.roster.io.frozen_status", return_value={}):
+            before = active_staff_roster(fake_staff, ref_year=2026, ref_month=12, week_start=date(2026, 12, 28))
+            during = active_staff_roster(fake_staff, ref_year=2027, ref_month=1, week_start=date(2027, 1, 4))
+            after = active_staff_roster(fake_staff, ref_year=2027, ref_month=1, week_start=date(2027, 1, 11))
+            self.assertEqual(before[0]["home_shop"], s_old)
+            self.assertEqual(during[0]["home_shop"], s_new)
+            self.assertEqual(after[0]["home_shop"], s_new)
+            if s_old != s_new:
+                self.assertIn(s_old, during[0]["usual_shops"])
+
 
 if __name__ == "__main__":
     unittest.main()
