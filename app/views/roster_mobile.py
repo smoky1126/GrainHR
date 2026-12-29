@@ -66,10 +66,20 @@ _LEAVE_SHORT = {
 # inside st.grid(7, min_column_width=32, gap=(4, 4)) with zero sideways scroll.
 _MOBILE_CAL_CSS = """
 <style>
+.mob-wd-hdr {
+  display: grid;
+  grid-template-columns: repeat(7, minmax(32px, 1fr));
+  gap: 4px;
+  text-align: center;
+  font-weight: 700;
+  font-size: 13px;
+  line-height: 22px;
+  margin: 2px 0 6px;
+}
 .st-key-mob-cal-wrap button {
   padding: 3px 1px !important;
   min-width: 0 !important;
-  min-height: 42px !important;
+  min-height: 44px !important;
   line-height: 1.15 !important;
   font-size: 13px !important;
   border-radius: 9px !important;
@@ -79,13 +89,16 @@ _MOBILE_CAL_CSS = """
   line-height: 1.15 !important;
   margin: 0 !important;
 }
-.st-key-mob-cal-wrap p {
-  text-align: center !important;
-  margin: 0 !important;
-  font-size: 12px !important;
-}
 </style>
 """
+
+
+def _weekday_header_html():
+    cells = []
+    for i, wd in enumerate(_WEEKDAYS_ZH):
+        col = "#C62828" if i == 6 else ("#B85D19" if i == 5 else "#2B2520")
+        cells.append(f'<div style="color:{col};">{wd}</div>')
+    return _MOBILE_CAL_CSS + f'<div class="mob-wd-hdr">{"".join(cells)}</div>'
 
 
 def _ph_label(d):
@@ -453,14 +466,11 @@ def _render_tap_schedule_tab(shop_code, pool, cal_y, cal_m, shop_people, raw_by_
     else:
         st.caption(f"👆 **{_short_person_name(person)}** 預設全月返 `{my_shift}` — 直接點選放假日子即可")
 
-    # Edge-to-edge 7-column iPhone Mon-Sun Calendar via st.grid (min_column_width=32 -> fits 320px+ with ZERO horizontal scroll!)
-    st.html(_MOBILE_CAL_CSS)
+    # Edge-to-edge 7-column iPhone Mon-Sun Calendar: separate pixel-aligned weekday header
+    # above the button st.grid so Week 1 Fri-Sun NEVER collides with weekday labels!
+    st.html(_weekday_header_html())
     weeks = month_weeks(cal_y, cal_m)
     with st.grid(7, min_column_width=32, wrap=False, gap=(4, 4), key="mob-cal-wrap"):
-        for i, wd in enumerate(_WEEKDAYS_ZH):
-            lbl = f":red[**{wd}**]" if i == 6 else (f":orange[**{wd}**]" if i == 5 else f"**{wd}**")
-            st.markdown(lbl)
-
         for week in weeks:
             for d in week[:7]:
                 if d is None:
@@ -965,7 +975,8 @@ def render_scoped_manager_roster(mgr_shops, staff_df, info):
         st.session_state["mob-cal-ym"] = _default_schedule_ym()
     cal_y, cal_m = st.session_state["mob-cal-ym"]
 
-    # Ultra-compact single-row top header + Month Navigator (zero horizontal overflow on narrow phones!)
+    # Ultra-compact single-row top header + Month Navigator (clear of translucent mobile header!)
+    st.space("small")
     with st.container(horizontal=True, horizontal_alignment="distribute", vertical_alignment="center", wrap=False):
         if st.button("◀", width="content", key="mob-ym-prev", help="上一個月"):
             st.session_state["mob-cal-ym"] = _month_shift_ym(cal_y, cal_m, -1)
