@@ -827,8 +827,14 @@ def solve_production_schedule(
                 shop_rest_by_day[(p["home_shop"], iso)] += 1
                 continue
 
-            # Pick best shop to boost (prioritizing below-floor 2.5 shops, then below-target, then lowest avg!)
+            # Pick best shop to boost (prioritizing below-floor 2.5 shops, then below-target, then affinity & avg!)
             cand_shops = below_floor if below_floor else (below_target if below_target else elig_shops)
+
+            def _cross_aff(prof_p, sc_q):
+                if sc_q == prof_p.get("home_shop"):
+                    return 50
+                return int(((prof_p.get("cross_shop_patterns") or {}).get(sc_q) or {}).get("recent_count") or 0)
+
             def _boost_rank(sc):
                 cur_w = _shop_all_touching(sc, iso)
                 cur_n = _shop_headcount(sc, iso)
@@ -843,6 +849,7 @@ def solve_production_schedule(
                     round(cur_n - tgt, 2),
                     need_sen,
                     round(avg_so_far, 2),
+                    -_cross_aff(p, sc),
                     0 if _worked_at_yesterday(emp, idx, sc) else 1,
                     0 if sc == p["home_shop"] else 1,
                     _avoid_hits_at(emp, sc, iso),
@@ -944,9 +951,10 @@ def solve_production_schedule(
                         ]
                         if not cands_sp:
                             continue
-                        # Prefer floaters who historically do splits (e.g. proven cross_shop_patterns splits)
+                        # Prefer floaters with the highest historical visit count at sc_lo (e.g. primary JD vs TW floater)
                         cands_sp.sort(
                             key=lambda w: (
+                                -int((((by_emp[w["employee_no"]].get("cross_shop_patterns") or {}).get(sc_lo) or {}).get("recent_count")) or 0),
                                 0 if ((by_emp[w["employee_no"]].get("cross_shop_patterns") or {}).get(sc_lo) or {}).get("typical_splits") else 1,
                                 0 if by_emp[w["employee_no"]].get("home_shop") in {sc_hi, sc_lo} else 1,
                                 w["employee_no"],
@@ -1222,6 +1230,66 @@ def solve_production_schedule(
                         _put(j_emp, iso, donor_sc, _regular_time_for_day(shop_rules[donor_sc], dtype))
                         fixed_sen = True
                         break
+
+    # 5c2. Cross-Shop Affinity Polish: when two floaters work on the same day and swapping their
+    #      assignments strictly increases historical store familiarity (e.g. primary JD floater -> JD,
+    #      primary TW floater -> TW) with identical shop headcounts & seniority, swap them cleanly!
+    def _row_affinity(prof_p, row_e):
+        sc1 = row_e.get("shop_code") or ""
+        sc2 = row_e.get("split_shop") or ""
+        def _one(sc_x):
+            if not sc_x:
+                return 0
+            if sc_x == prof_p.get("home_shop"):
+                return 50
+            return int(((prof_p.get("cross_shop_patterns") or {}).get(sc_x) or {}).get("recent_count") or 0)
+        return (_one(sc1) + _one(sc2)) if sc2 else (_one(sc1) * 2)
+
+    def _can_take_row(prof_p, row_e):
+        allowed = set(_allowed_shops(prof_p, shop_codes))
+        sc1 = row_e.get("shop_code") or ""
+        sc2 = row_e.get("split_shop") or ""
+        if sc1 not in allowed:
+            return False
+        if sc2 and sc2 not in allowed:
+            return False
+        return True
+
+    for iso in ordered_isos:
+        day_work = [
+            e for (_emp, d_iso), e in assign.items()
+            if d_iso == iso and (e["employee_no"], iso) not in hard_locked and not is_leave_text(e["shift_text"])
+        ]
+        for _sw_round in range(4):
+            swapped_aff = False
+            for i in range(len(day_work)):
+                ea = day_work[i]
+                pa = by_emp[ea["employee_no"]]
+                for j in range(i + 1, len(day_work)):
+                    eb = day_work[j]
+                    pb = by_emp[eb["employee_no"]]
+                    if (ea["shop_code"], ea.get("split_shop") or "") == (eb["shop_code"], eb.get("split_shop") or ""):
+                        continue
+                    if bool(pa.get("is_senior_baker")) != bool(pb.get("is_senior_baker")):
+                        continue
+                    if bool(pa.get("early_0600_capable")) != bool(pb.get("early_0600_capable")):
+                        continue
+                    if not (_can_take_row(pa, eb) and _can_take_row(pb, ea)):
+                        continue
+                    before_sc = _row_affinity(pa, ea) + _row_affinity(pb, eb)
+                    after_sc = _row_affinity(pa, eb) + _row_affinity(pb, ea)
+                    if after_sc > before_sc:
+                        sa, sb = dict(ea), dict(eb)
+                        _put(pa["employee_no"], iso, sb["shop_code"], sb["shift_text"], split_shop=sb.get("split_shop") or "", split_end=sb.get("split_end") or "")
+                        _put(pb["employee_no"], iso, sa["shop_code"], sa["shift_text"], split_shop=sa.get("split_shop") or "", split_end=sa.get("split_end") or "")
+                        day_work[i] = assign[(pa["employee_no"], iso)]
+                        day_work[j] = assign[(pb["employee_no"], iso)]
+                        swapped_aff = True
+                        break
+                if swapped_aff:
+                    break
+            if not swapped_aff:
+                break
 
     # 5d. Optional High-OT Half-Day Comp (only if accumulated ot_balance >= 4.0h on a >= 3-staff weekend/PH day!)
     ot_comp_notes = []
