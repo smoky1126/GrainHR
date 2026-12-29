@@ -858,9 +858,12 @@ def solve_production_schedule(
 
             cand_shops.sort(key=_boost_rank)
             best_sc = cand_shops[0]
-            # 2-step home-to-traveler boost swap: if `best_sc` is already >= floor & target (e.g. WC 3/3) and
-            # a traveler currently at `best_sc` can move to a below-floor/target shop while `p` takes their slot!
-            if _shop_headcount(best_sc, iso) >= _day_target(best_sc, iso) - 1e-9 and _streak_if_worked(emp, idx) <= 6:
+            # 2-step home-to-traveler boost swap: if `best_sc` already meets its FLOOR (e.g. WC 3/3) and
+            # a traveler currently at `best_sc` can move to a below-FLOOR (2.5) shop (or, when best_sc is at
+            # target, to a below-target shop) while `p` takes their slot at `best_sc`!
+            at_floor = _shop_headcount(best_sc, iso) >= _day_floor(best_sc, iso) - 1e-9
+            at_target = _shop_headcount(best_sc, iso) >= _day_target(best_sc, iso) - 1e-9
+            if at_floor and (_streak_if_worked(emp, idx) <= 6 or any_shop_below_floor):
                 did_two_step = False
                 for w_row in _shop_workers(best_sc, iso):
                     tr_emp = w_row["employee_no"]
@@ -870,10 +873,12 @@ def solve_production_schedule(
                     tr_need = [
                         tsc for tsc in _allowed_shops(tr_p, shop_codes)
                         if tsc != best_sc and _shop_headcount(tsc, iso) < _day_floor(tsc, iso) - 1e-9
-                    ] or [
-                        tsc for tsc in _allowed_shops(tr_p, shop_codes)
-                        if tsc != best_sc and _shop_headcount(tsc, iso) < _day_target(tsc, iso) - 1e-9
                     ]
+                    if not tr_need and at_target:
+                        tr_need = [
+                            tsc for tsc in _allowed_shops(tr_p, shop_codes)
+                            if tsc != best_sc and _shop_headcount(tsc, iso) < _day_target(tsc, iso) - 1e-9
+                        ]
                     if not tr_need:
                         continue
                     tr_need.sort(key=lambda tsc: (
@@ -981,8 +986,19 @@ def solve_production_schedule(
                             if (emp_hi, iso) in hard_locked or not _early_safe_to_leave(sc_hi, emp_hi):
                                 continue
                             for sc_mid in _allowed_shops(by_emp[emp_hi], shop_codes):
-                                if sc_mid in {sc_hi, sc_lo}:
+                                if sc_mid == sc_hi:
                                     continue
+                                if sc_mid == sc_lo:
+                                    # Full-day surplus baker can directly fill sc_lo (or split if excess < 1.0)
+                                    _put(emp_hi, iso, sc_lo, _regular_time_for_day(shop_rules[sc_lo], dtype))
+                                    fixed_one = True
+                                    progressed = True
+                                    break
+                                if _shop_headcount(sc_mid, iso) < _day_floor(sc_mid, iso) - 1e-9:
+                                    _put(emp_hi, iso, sc_mid, _regular_time_for_day(shop_rules[sc_mid], dtype))
+                                    fixed_one = True
+                                    progressed = True
+                                    break
                                 # Check if someone already at sc_mid (or emp_hi itself) can split sc_mid <-> sc_lo
                                 mid_splitters = [
                                     w for w in _shop_workers(sc_mid, iso)
@@ -1069,6 +1085,50 @@ def solve_production_schedule(
             if not recalled:
                 break
             _try_half_split_for_day()
+
+        # Pass D4: Target smoothing — if an anchor shop (e.g. WC target 3.5-4.0) is below target while
+        # a 2.5-target shop sits at 3.0 with a proven half-day splitter to that shop (e.g. JD 07:00-11:30 / WC -16:30),
+        # route the surplus 0.5 to the anchor shop instead of overstaffing the 2.5-target shop!
+        for _tgt_round in range(4):
+            under_tgt = sorted(
+                [sc for sc in shop_codes if _shop_headcount(sc, iso) < _day_target(sc, iso) - 1e-9],
+                key=lambda sc: (_shop_headcount(sc, iso) - _day_target(sc, iso), sc),
+            )
+            over_tgt = sorted(
+                [sc for sc in shop_codes if _shop_headcount(sc, iso) >= _day_target(sc, iso) + 0.5 - 1e-9],
+                key=lambda sc: (-(_shop_headcount(sc, iso) - _day_target(sc, iso)), sc),
+            )
+            if not under_tgt or not over_tgt:
+                break
+            smoothed = False
+            for sc_lo in under_tgt:
+                for sc_hi in over_tgt:
+                    if sc_hi == sc_lo:
+                        continue
+                    cands_sm = [
+                        w for w in _shop_workers(sc_hi, iso)
+                        if (w["employee_no"], iso) not in hard_locked
+                        and sc_lo in _allowed_shops(by_emp[w["employee_no"]], shop_codes)
+                        and _early_safe_to_leave(sc_hi, w["employee_no"])
+                    ]
+                    if not cands_sm:
+                        continue
+                    cands_sm.sort(
+                        key=lambda w: (
+                            0 if ((by_emp[w["employee_no"]].get("cross_shop_patterns") or {}).get(sc_lo) or {}).get("typical_splits") else 1,
+                            -int((((by_emp[w["employee_no"]].get("cross_shop_patterns") or {}).get(sc_lo) or {}).get("recent_count")) or 0),
+                            w["employee_no"],
+                        )
+                    )
+                    sp_emp = cands_sm[0]["employee_no"]
+                    s1, leg1, s2, end2 = _split_legs_for(by_emp[sp_emp], sc_hi, sc_lo)
+                    _put(sp_emp, iso, s1, leg1, split_shop=s2, split_end=end2)
+                    smoothed = True
+                    break
+                if smoothed:
+                    break
+            if not smoothed:
+                break
 
         # Pass E: Assign weekday 06:00 early slots cleanly (e.g. WC 2x 06:00-15:30; preserves splits!)
         for sc in shop_codes:
