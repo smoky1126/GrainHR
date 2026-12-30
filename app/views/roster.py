@@ -13,7 +13,7 @@ import zipfile
 import pandas as pd
 import streamlit as st
 
-from app.access import allowed_shops, current_role
+from app.access import active_manager_view_shop, allowed_shops, current_role, managed_roster_shops
 from app.components.cards import page_header
 from app.views.roster_ai_ui import (
     open_balances_dialog,
@@ -500,16 +500,25 @@ def page_roster():
         render_scoped_manager_roster(mgr_shops, staff_df, info)
         return
 
-    preview_shop = st.session_state.get("roster-mgr-preview-shop")
+    preview_shop = active_manager_view_shop(role=role)
     if preview_shop:
         from app.views.roster_mobile import render_scoped_manager_roster
 
-        with st.container(horizontal=True, horizontal_alignment="distribute", vertical_alignment="center"):
-            st.caption(f"📱 預覽 **{shop_label(preview_shop) or preview_shop}** 經理視角（改動即時儲存）")
-            if st.button("⬅️ 返回管理員", type="secondary", width="content", key="roster-mgr-preview-exit"):
-                st.session_state.pop("roster-mgr-preview-shop", None)
-                st.rerun()
         render_scoped_manager_roster([preview_shop], staff_df, info)
+        st.divider()
+        if st.button(
+            "返回管理員模式",
+            icon=":material/arrow_back:",
+            type="secondary",
+            width="stretch",
+            key="roster-mgr-preview-exit",
+        ):
+            st.session_state.pop("roster-mgr-preview-shop", None)
+            try:
+                st.query_params.pop("mode", None)
+            except Exception:
+                pass
+            st.rerun()
         return
 
     # Default to NEXT WEEK (Mon..Sun)
@@ -676,6 +685,7 @@ def page_roster():
         shown_people = pool_people
 
     # Row 3: Simple one-click action buttons (AI Smart Schedule for Retail & Shop Bakeries + Copy + Visiting + JPEG + Preview)
+    managed_shop_set = set(managed_roster_shops())
     ai_enabled = (not is_scoped_mgr) and ((pool == "retail") or (pool == "production" and prod_group == "shops"))
     ai_panel_key = f"roster-ai-panel-open-{pool}" if pool != "retail" else "roster-ai-panel-open"
     ai_task_key = f"roster-ai-task-{pool}-{monday.isoformat()}" if pool != "retail" else f"roster-ai-task-{monday.isoformat()}"
@@ -692,10 +702,11 @@ def page_roster():
             st.session_state[ai_panel_key] = not st.session_state.get(ai_panel_key, False)
             st.rerun()
         copy_type = "secondary"
-    elif pool == "production" and focus_shop:
+    elif focus_shop and focus_shop in managed_shop_set:
         b_mob, b1, b2, b3, b4 = st.columns([1.3, 1.15, 1.2, 1.15, 0.95])
-        if b_mob.button("📱 預覽經理手機介面", type="primary", width="stretch", key=f"mom-mgr-preview-{focus_shop}"):
+        if b_mob.button("切換經理手機視角", icon=":material/smartphone:", type="primary", width="stretch", key=f"mom-mgr-preview-{focus_shop}"):
             st.session_state["roster-mgr-preview-shop"] = focus_shop
+            st.query_params["mode"] = "manager"
             st.rerun()
         copy_type = "secondary"
     else:
@@ -858,13 +869,16 @@ def page_roster():
                         value=False,
                         key=f"hr-cal-pt-{group_slug}-{focus_shop}",
                     )
-                    if st.button(
-                        f"📱 預覽 {f_shop_name} 經理手機介面",
-                        width="stretch",
-                        key=f"hr-mgr-prev-{focus_shop}",
-                    ):
-                        st.session_state["roster-mgr-preview-shop"] = focus_shop
-                        st.rerun()
+                    if focus_shop in managed_shop_set:
+                        if st.button(
+                            f"切換 {f_shop_name} 經理手機視角",
+                            icon=":material/smartphone:",
+                            width="stretch",
+                            key=f"hr-mgr-prev-{focus_shop}",
+                        ):
+                            st.session_state["roster-mgr-preview-shop"] = focus_shop
+                            st.query_params["mode"] = "manager"
+                            st.rerun()
                     m_ppl = active_staff_roster(
                         staff_df, ref_year=m_y, ref_month=m_m, lookback_months=3, week_start=date(m_y, m_m, 1)
                     )

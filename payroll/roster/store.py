@@ -163,12 +163,15 @@ def _roster_watermark(path):
         return (max_ts, 0, cnt)
 
 
+_SCHEMA_READY = set()
+
+
 def _connect():
     path = db_path()
     path.parent.mkdir(parents=True, exist_ok=True)
     from payroll.core.db_sync import pull_if_newer
 
-    pull_if_newer(
+    pulled = pull_if_newer(
         "roster",
         path,
         _roster_watermark,
@@ -176,10 +179,14 @@ def _connect():
         fallback_glob="roster_*.db",
         env_overrides=("GRAINHR_ROSTER_DB",),
     )
+    existed = path.is_file() and path.stat().st_size > 0
     db = sqlite3.connect(str(path), timeout=20.0)
     db.row_factory = sqlite3.Row
-    db.execute("PRAGMA journal_mode=WAL")
-    db.executescript(_SCHEMA)
+    path_key = str(path)
+    if pulled or not existed or path_key not in _SCHEMA_READY:
+        db.execute("PRAGMA journal_mode=WAL")
+        db.executescript(_SCHEMA)
+        _SCHEMA_READY.add(path_key)
     return db
 
 

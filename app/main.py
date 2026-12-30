@@ -12,13 +12,13 @@ if str(ROOT) not in sys.path:
 from app.components.update import restart_notice
 
 
-def _pages():
+def _pages(hide_chrome=False):
     # This folder must not be named pages. Streamlit would then use the file
     # names as the menu and drop these titles when a page is refreshed.
     from app.access import current_role, see_pay
 
     role = current_role()
-    if role == "roster_manager":
+    if role == "roster_manager" or hide_chrome:
         return {
             "日常": [
                 st.Page("screens/roster.py", title="更表排班", icon=":material/edit_calendar:", default=True),
@@ -108,20 +108,23 @@ def main():
     started = time.perf_counter()
     try:
         st.set_page_config(page_title="GrainHR", page_icon=":material/bakery_dining:", layout="wide")
-        from app.access import current_role
+        from app.access import active_manager_view_shop, current_role, managed_roster_shops
         from app.auth import allow_sign_in
         if not allow_sign_in():
             return
-        is_scoped_mgr = current_role() == "roster_manager"
+        role = current_role()
+        is_scoped_mgr = role == "roster_manager"
+        mgr_view_shop = active_manager_view_shop()
+        hide_chrome = is_scoped_mgr or bool(mgr_view_shop)
         page = (
-            st.navigation(_pages(), position="hidden")
-            if is_scoped_mgr
-            else st.navigation(_pages(), expanded=True)
+            st.navigation(_pages(hide_chrome=True), position="hidden")
+            if hide_chrome
+            else st.navigation(_pages(hide_chrome=False), expanded=True)
         )
         st.session_state["grainhr-page"] = getattr(page, "title", "") or ""
         restart_notice()
         from payroll.core.timing import step
-        if is_scoped_mgr:
+        if hide_chrome:
             from app.context import ensure_month_state
             with step("month"):
                 ensure_month_state()
@@ -129,6 +132,22 @@ def main():
             from app.context import choose_month
             with step("month"):
                 choose_month()
+            if role in {"admin", "hr"}:
+                m_shops = managed_roster_shops()
+                if m_shops:
+                    from payroll.core.settings import shop_label
+                    first_sc = m_shops[0]
+                    first_lbl = shop_label(first_sc) or first_sc
+                    with st.sidebar:
+                        if st.button(
+                            f"切換經理視角（{first_lbl}）",
+                            icon=":material/smartphone:",
+                            key="sidebar-enter-mgr-view",
+                            width="stretch",
+                        ):
+                            st.session_state["roster-mgr-preview-shop"] = first_sc
+                            st.query_params["mode"] = "manager"
+                            st.rerun()
             with step("presence"):
                 _who_is_here()
         try:

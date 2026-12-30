@@ -302,22 +302,29 @@ def _from_store_rows(rows):
 def _load_from_store():
     from payroll.staff.store import db_path, ensure_imported, grey_rows, imported, records, revision
 
-    try:
-        ensure_imported()
-    except PermissionError:
-        raise SystemExit("請先儲存並關閉員工檔，然後再執行。")
-    if not imported():
-        latest_staff_file()
-    try:
-        from payroll.staff.store import fill_briefings
-        fill_briefings()
-    except (OSError, SystemExit):
-        pass
-    rev = revision()
     key = ("db", str(db_path()))
     found = _loaded.get(key)
-    if found and found[0] == rev:
-        return _copy_staff(found[1])
+    if found is not None:
+        rev = revision()
+        found = _loaded.get(key)
+        if found and found[0] == rev:
+            return _copy_staff(found[1])
+    else:
+        try:
+            ensure_imported()
+        except PermissionError:
+            raise SystemExit("請先儲存並關閉員工檔，然後再執行。")
+        if not imported():
+            latest_staff_file()
+        try:
+            from payroll.staff.store import fill_briefings
+            fill_briefings()
+        except (OSError, SystemExit):
+            pass
+        rev = revision()
+        found = _loaded.get(key)
+        if found and found[0] == rev:
+            return _copy_staff(found[1])
     staff = _annotate(_from_store_rows(records()), db_path(), grey_rows())
     _loaded[key] = (rev, staff)
     return _copy_staff(staff)

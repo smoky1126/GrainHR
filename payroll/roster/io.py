@@ -9,6 +9,7 @@ from collections import Counter
 from datetime import date, datetime, timedelta
 from io import BytesIO
 from pathlib import Path
+import os
 import re
 import tempfile
 import time
@@ -120,6 +121,22 @@ def infer_home_shop(department, group_key, position="", employee_no=""):
 
 
 _HISTORY_CACHE = {}
+_ACTIVE_ROSTER_CACHE = {}
+_DRIVE_STAT_TTL_S = 60.0
+
+
+def _is_temp_path(path):
+    """True for local unit-test temp directories where Drive-stat throttling must stay off."""
+    if os.environ.get("GRAINHR_SYNC_DISABLED", "").strip() in {"1", "true", "yes"}:
+        return True
+    s = str(path or "").lower()
+    if "_tmp" in s or "pytest" in s:
+        return True
+    try:
+        tmp_root = str(Path(tempfile.gettempdir()).resolve()).lower()
+        return str(Path(path).resolve()).lower().startswith(tmp_root)
+    except OSError:
+        return False
 
 
 def _recent_months(year, month, count=3):
@@ -141,6 +158,12 @@ def _facts_shop_counts(year, month, lookback=3):
     Weights recent months higher (e.g. current=3, -1=2, -2=1) so recent shop moves win.
     """
     base = payroll_home() / "months"
+    cache_key = (str(base), year, month, lookback)
+    cached = _HISTORY_CACHE.get(cache_key)
+    now_t = time.monotonic()
+    if cached and not _is_temp_path(base) and (now_t - cached.get("at", 0.0)) < _DRIVE_STAT_TTL_S:
+        return cached["counts"]
+
     months = _recent_months(year, month, lookback)
     stamps = []
     paths = []
@@ -153,9 +176,8 @@ def _facts_shop_counts(year, month, lookback=3):
             paths.append((p, weight))
         except OSError:
             stamps.append((str(p), 0, 0))
-    cache_key = (str(base), year, month, lookback)
-    cached = _HISTORY_CACHE.get(cache_key)
     if cached and cached["stamps"] == stamps:
+        cached["at"] = now_t
         return cached["counts"]
 
     counts = {}
@@ -176,8 +198,22 @@ def _facts_shop_counts(year, month, lookback=3):
                 continue
             counts.setdefault(name, Counter())[shop] += weight
 
-    _HISTORY_CACHE[cache_key] = {"stamps": stamps, "counts": counts}
+    _HISTORY_CACHE[cache_key] = {"stamps": stamps, "counts": counts, "at": now_t}
     return counts
+
+
+def _staff_df_sig(staff_df):
+    if staff_df is None or getattr(staff_df, "empty", True):
+        return (0,)
+    cols = [c for c in ("employee_no", "status", "department", "position", "employment", "join_date", "leave_date", "contract_end") if c in staff_df.columns]
+    return (
+        len(staff_df),
+        tuple(tuple(str(v) for v in staff_df[c].tolist()) for c in cols),
+    )
+
+
+def _clone_people(people):
+    return [dict(p, usual_shops=list(p.get("usual_shops") or [])) for p in people]
 
 
 def active_staff_roster(staff_df=None, *, ref_year=None, ref_month=None, lookback_months=3, week_start=None):
@@ -187,7 +223,35 @@ def active_staff_roster(staff_df=None, *, ref_year=None, ref_month=None, lookbac
     if staff_df is None:
         staff_df = load_staff()
     as_of = week_start if isinstance(week_start, date) else date.today()
+    today = date.today()
+    y = int(ref_year or today.year)
+    m = int(ref_month or today.month)
     frozen_emps = set(frozen_status().keys())
+    transfers = roster_transfers_config()
+    base_dir = payroll_home()
+    use_cache = not _is_temp_path(base_dir)
+    cache_key = None
+    now_t = time.monotonic()
+    if use_cache:
+        from payroll.roster.store import db_path as _roster_db_path
+        transfers_sig = tuple(
+            (emp, tuple((str(t.get("shop") or ""), str(t.get("effective_date") or "")) for t in rows))
+            for emp, rows in sorted((transfers or {}).items())
+        )
+        cache_key = (
+            str(base_dir),
+            str(_roster_db_path()),
+            y,
+            m,
+            int(lookback_months),
+            as_of.isoformat(),
+            tuple(sorted(frozen_emps)),
+            transfers_sig,
+            _staff_df_sig(staff_df),
+        )
+        cached = _ACTIVE_ROSTER_CACHE.get(cache_key)
+        if cached and (now_t - cached["at"]) < _DRIVE_STAT_TTL_S:
+            return _clone_people(cached["people"])
     people = []
     seen = set()
     for _, rec in staff_df.iterrows():
@@ -246,9 +310,6 @@ def active_staff_roster(staff_df=None, *, ref_year=None, ref_month=None, lookbac
 
     # Refine each active retail/production staff's usual shop using actual last 3 months of shifts
     configured_shops = {p["employee_no"]: p["home_shop"] for p in people if p.get("department") and p.get("home_shop")}
-    today = date.today()
-    y = int(ref_year or today.year)
-    m = int(ref_month or today.month)
     raw_counts = _facts_shop_counts(y, m, lookback=lookback_months)
     if raw_counts:
         aliases = name_aliases()
@@ -321,7 +382,6 @@ def active_staff_roster(staff_df=None, *, ref_year=None, ref_month=None, lookbac
     # - If `effective_date <= as_of` (full week on/after transfer date): switch `home_shop` permanently.
     # - If `as_of < effective_date <= week_end` (mid-week transition): keep `home_shop` for days before
     #   `effective_date` and attach `transfer_shop` + `transfer_date` so the solver switches day-exact!
-    transfers = roster_transfers_config()
     if transfers:
         as_of_iso = as_of.isoformat()
         week_end_iso = (as_of + timedelta(days=6)).isoformat()
@@ -357,6 +417,10 @@ def active_staff_roster(staff_df=None, *, ref_year=None, ref_month=None, lookbac
                     p["usual_shops"] = (list(p.get("usual_shops") or []) + [midweek_tr[0]])[:3]
 
     people.sort(key=lambda p: (p["pool"], p["home_shop"], p["is_pt"], p["employee_no"]))
+    if cache_key is not None:
+        if len(_ACTIVE_ROSTER_CACHE) >= 32:
+            _ACTIVE_ROSTER_CACHE.clear()
+        _ACTIVE_ROSTER_CACHE[cache_key] = {"at": now_t, "people": _clone_people(people)}
     return people
 
 
@@ -366,6 +430,12 @@ _USUAL_SHIFT_CACHE = {}
 def _facts_shift_counts(shop_code, year, month, lookback=3):
     """Weighted {raw_name: Counter({'HH:MM-HH:MM': weight})} for `shop_code` from recent daily_facts.xlsx."""
     base = payroll_home() / "months"
+    cache_key = ("facts", str(base), shop_code, year, month, lookback)
+    cached = _USUAL_SHIFT_CACHE.get(cache_key)
+    now_t = time.monotonic()
+    if cached and not _is_temp_path(base) and (now_t - cached.get("at", 0.0)) < _DRIVE_STAT_TTL_S:
+        return cached["counts"]
+
     months = _recent_months(year, month, lookback)
     stamps = []
     paths = []
@@ -378,9 +448,8 @@ def _facts_shift_counts(shop_code, year, month, lookback=3):
             paths.append((p, weight))
         except OSError:
             stamps.append((str(p), 0, 0))
-    cache_key = ("facts", str(base), shop_code, year, month, lookback)
-    cached = _USUAL_SHIFT_CACHE.get(cache_key)
     if cached and cached["stamps"] == stamps:
+        cached["at"] = now_t
         return cached["counts"]
 
     counts = {}
@@ -404,13 +473,20 @@ def _facts_shift_counts(shop_code, year, month, lookback=3):
             canon = normalize_shift_text(sm.group(1))
             counts.setdefault(name, Counter())[canon] += weight
 
-    _USUAL_SHIFT_CACHE[cache_key] = {"stamps": stamps, "counts": counts}
+    _USUAL_SHIFT_CACHE[cache_key] = {"stamps": stamps, "counts": counts, "at": now_t}
     return counts
 
 
 def _inbox_shift_counts(shop_code, year, month, lookback=2):
     """Fallback {raw_name: Counter({'HH:MM-HH:MM': weight})} from recent roster_inbox Excel files for `shop_code`."""
     from payroll.core.config import parse_month
+
+    base_home = payroll_home()
+    cache_key = ("inbox", str(base_home), shop_code, year, month, lookback)
+    cached = _USUAL_SHIFT_CACHE.get(cache_key)
+    now_t = time.monotonic()
+    if cached and not _is_temp_path(base_home) and (now_t - cached.get("at", 0.0)) < _DRIVE_STAT_TTL_S:
+        return cached["counts"]
 
     roots = roster_copy_dirs()
     pattern = next((pat for _f, pat, sc in roster_sources() if sc == shop_code), "")
@@ -430,9 +506,8 @@ def _inbox_shift_counts(shop_code, year, month, lookback=2):
                 files.append((chosen, info["sheet"], max(1, lookback - idx)))
             except OSError:
                 continue
-    cache_key = ("inbox", shop_code, year, month, lookback)
-    cached = _USUAL_SHIFT_CACHE.get(cache_key)
     if cached and cached["stamps"] == stamps:
+        cached["at"] = now_t
         return cached["counts"]
 
     counts = {}
@@ -452,7 +527,7 @@ def _inbox_shift_counts(shop_code, year, month, lookback=2):
             canon = normalize_shift_text(sm.group(1))
             counts.setdefault(nm, Counter())[canon] += weight
 
-    _USUAL_SHIFT_CACHE[cache_key] = {"stamps": stamps, "counts": counts}
+    _USUAL_SHIFT_CACHE[cache_key] = {"stamps": stamps, "counts": counts, "at": now_t}
     return counts
 
 

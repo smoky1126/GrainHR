@@ -918,6 +918,7 @@ class TestRosterUIAndRBAC(unittest.TestCase):
 
         # Admin/HR 1-click Manager View Preview renders exact mobile UI & exits cleanly
         with patch("app.views.roster.current_role", return_value="admin"), \
+             patch("app.access.managed_roster_shops", return_value=[shop_use]), \
              patch("app.context._context", return_value=(info_jan, False, None, fake_staff, None)), \
              patch("payroll.roster.io.frozen_status", return_value={"P003": "工傷，狀況凍結"}), \
              patch("payroll.roster.io._facts_shop_counts", return_value={}):
@@ -930,6 +931,18 @@ class TestRosterUIAndRBAC(unittest.TestCase):
             exit_btn.click().run()
             self.assertFalse(at_adm.exception)
             self.assertIsNone(at_adm.session_state["roster-mgr-preview-shop"] if "roster-mgr-preview-shop" in at_adm.session_state else None)
+
+        # Unassigned shops (e.g. retail) cannot enter Manager View even if session/query asks
+        with patch("app.views.roster.current_role", return_value="admin"), \
+             patch("app.access.managed_roster_shops", return_value=[shop_use]), \
+             patch("app.context._context", return_value=(info_jan, False, None, fake_staff, None)), \
+             patch("payroll.roster.io.frozen_status", return_value={"P003": "工傷，狀況凍結"}), \
+             patch("payroll.roster.io._facts_shop_counts", return_value={}):
+            at_deny = AppTest.from_function(run_mobile_mgr)
+            at_deny.session_state["roster-mgr-preview-shop"] = "SHOP_UNASSIGNED"
+            at_deny.run()
+            self.assertFalse(at_deny.exception)
+            self.assertFalse(any(b.key == "roster-mgr-preview-exit" for b in at_deny.button))
 
     def test_holiday_cover_auto_swap_priority_revert_and_warnings(self):
         """Automatic holiday shift coverage: swap, priority conflict, revert, backup-off guard, and manual override."""

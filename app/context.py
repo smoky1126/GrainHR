@@ -388,12 +388,13 @@ def cached_step_status(info, draft=None, staff=None, table=None, slips_ready=Non
 
 def _context(steps=False, edit=False, payroll=True, build=True):
     inject()
+    from app.access import active_manager_view_shop
     from app.auth import active_user
     from payroll.core.history import is_issued
     from payroll.core.settings import role_for
     who = active_user()
     role = role_for(who)
-    is_scoped_mgr = role == "roster_manager"
+    is_scoped_mgr = role == "roster_manager" or bool(active_manager_view_shop())
     if not is_scoped_mgr:
         show_logo()
     if DEMO:
