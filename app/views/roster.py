@@ -78,7 +78,7 @@ _POOLS = (
 _WEEKDAYS_ZH = ("一", "二", "三", "四", "五", "六", "日")
 _SIMPLE_LEAVES = ("休假", "年假", "病假", "勞工假", "生日假", "無薪假")
 _TIME_RANGE_RE = re.compile(r"(\d{1,2}:\d{2}\s*-\s*\d{1,2}:\d{2})")
-_HOURS_SUFFIX_RE = re.compile(r"\s*\(\d+(?:\.\d+)?h\)\s*$", re.I)
+_HOURS_SUFFIX_RE = re.compile(r"\s*[(（]\d+(?:\.\d+)?h[)）]\s*$", re.I)
 
 
 def _fmt_hrs_tag(hours):
@@ -159,7 +159,8 @@ def _cell_display(row, focus_shop, home_shop, multi_shop, *, rules_by_shop=None)
 
 def _parse_cell_edit(raw_value, person, pool, focus_shop, pool_shop_list):
     """Convert an edited cell string back into a shift entry dict for SQLite."""
-    val = _HOURS_SUFFIX_RE.sub("", str(raw_value or "").strip()).strip()
+    val = str(raw_value or "").strip().replace("：", ":").replace("－", "-")
+    val = _HOURS_SUFFIX_RE.sub("", val).strip()
     val = re.sub(r"(\d{1,2}:\d{2})\s*(?:to|至|~|～|—|–)\s*(\d{1,2}:\d{2})", r"\1-\2", val, flags=re.I)
     home = person["home_shop"]
     default_shop = focus_shop or home or (pool_shop_list[0][0] if pool_shop_list else "")
@@ -310,8 +311,8 @@ def _build_dropdown_options(pool, focus_shop, pool_shop_list, existing_values, *
     return opts
 
 
-def _on_grid_change(editor_key, people_meta, day_col_to_iso, pool, focus_shop, pool_shop_list):
-    """Auto-save cell edits straight into SQLite as soon as the user clicks a dropdown value."""
+def _on_grid_change(editor_key, people_meta, day_col_to_iso, pool, focus_shop, pool_shop_list, rev_key=""):
+    """Auto-save cell edits straight into SQLite as soon as the user clicks a dropdown or types a custom time."""
     state = st.session_state.get(editor_key) or {}
     edited_rows = state.get("edited_rows") or {}
     if not edited_rows:
@@ -360,6 +361,10 @@ def _on_grid_change(editor_key, people_meta, day_col_to_iso, pool, focus_shop, p
                 auto_notes.extend(a_n)
                 warn_notes.extend(w_n)
         bulk_upsert_shifts(entries)
+        # Bump widget revision so st.data_editor drops stale raw `edited_rows` text and immediately
+        # renders the freshly formatted time + recalculated `(Xh)` daily hours from SQLite.
+        if rev_key:
+            st.session_state[rev_key] = int(st.session_state.get(rev_key) or 0) + 1
         suffix = f"（{'；'.join(auto_notes[:2])}）" if auto_notes else ""
         st.toast(f"✅ 已自動儲存（{len(entries)} 格）{suffix}")
         for wn in warn_notes[:2]:
@@ -1158,7 +1163,9 @@ def page_roster():
                 )
 
         mode_tag = "text" if free_type else "drop"
-        editor_key = f"roster-grid-{group_slug}-{focus_shop or 'all'}-{monday.isoformat()}-{mode_tag}"
+        rev_key = f"roster-grid-rev-{group_slug}-{focus_shop or 'all'}-{monday.isoformat()}-{mode_tag}"
+        rev_num = int(st.session_state.get(rev_key) or 0)
+        editor_key = f"roster-grid-{group_slug}-{focus_shop or 'all'}-{monday.isoformat()}-{mode_tag}-v{rev_num}"
         st.data_editor(
             grid_df,
             key=editor_key,
@@ -1169,7 +1176,7 @@ def page_roster():
             width="stretch",
             height=min(680, 44 + len(records) * 38),
             on_change=_on_grid_change,
-            args=(editor_key, shown_people, day_col_to_iso, pool, focus_shop, pool_shop_list),
+            args=(editor_key, shown_people, day_col_to_iso, pool, focus_shop, pool_shop_list, rev_key),
             alt=f"{pool_labels[pool]} 每週排班表",
         )
 
