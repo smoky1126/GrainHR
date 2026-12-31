@@ -292,7 +292,7 @@ def active_staff_roster(staff_df=None, *, ref_year=None, ref_month=None, lookbac
             return _clone_people(cached["people"])
     people = []
     seen = set()
-    for _, rec in staff_df.iterrows():
+    for rec in staff_df.to_dict("records"):
         emp = _text(rec.get("employee_no"))
         if not emp or emp in seen or emp in frozen_emps:
             continue

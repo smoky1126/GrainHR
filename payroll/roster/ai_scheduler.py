@@ -2879,10 +2879,10 @@ def validate_live_week_roster(
     pos_by_emp = {}
     if pool_norm == "production" and staff_df is not None and not getattr(staff_df, "empty", True):
         if "employee_no" in staff_df.columns and "position" in staff_df.columns:
-            for _, sr in staff_df.iterrows():
-                e_no = str(sr.get("employee_no") or "").strip()
+            for e_v, p_v in zip(staff_df["employee_no"].tolist(), staff_df["position"].tolist()):
+                e_no = str(e_v or "").strip()
                 if e_no:
-                    pos_by_emp[e_no] = str(sr.get("position") or "").strip()
+                    pos_by_emp[e_no] = str(p_v or "").strip()
 
     bal_map = balances or {}
     profiles = []

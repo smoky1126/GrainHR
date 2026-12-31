@@ -9,6 +9,7 @@ Single source of truth per employee per calendar date:
 import calendar
 from contextlib import closing
 from datetime import date, datetime, timedelta
+from functools import lru_cache
 import json
 import os
 from pathlib import Path
@@ -365,9 +366,8 @@ def parse_shift_legs(row_or_text, *, shop_code="", split_shop="", split_end=""):
     return legs
 
 
-def shift_hours(shift_text, split_end=""):
-    """Scheduled shift duration in hours (supports 2-leg and 3-leg mid-day split transfers)."""
-    text = str(shift_text or "").strip()
+@lru_cache(maxsize=2048)
+def _shift_hours_cached(text, split_end_text):
     if not text or is_leave_text(text):
         return 0.0
     m = _SHIFT_RE.search(text)
@@ -375,8 +375,8 @@ def shift_hours(shift_text, split_end=""):
         return 0.0
     start = _to_mins(m.group(1), m.group(2))
     end = _to_mins(m.group(3), m.group(4))
-    if split_end:
-        all_times = list(_TIME_RE.finditer(str(split_end)))
+    if split_end_text:
+        all_times = list(_TIME_RE.finditer(split_end_text))
         if all_times:
             last_tm = all_times[-1]
             end = _to_mins(last_tm.group(1), last_tm.group(2))
@@ -385,15 +385,40 @@ def shift_hours(shift_text, split_end=""):
     return round((end - start) / 60.0, 2)
 
 
-def normalize_shift_text(shift_text):
-    """Canonicalize '7:45 - 17:15' -> '07:45-17:15' for consistent matching and storage."""
-    text = str(shift_text or "").strip()
+def shift_hours(shift_text, split_end=""):
+    """Scheduled shift duration in hours (supports 2-leg and 3-leg mid-day split transfers)."""
+    return _shift_hours_cached(str(shift_text or "").strip(), str(split_end or "").strip())
+
+
+@lru_cache(maxsize=2048)
+def _normalize_shift_text_cached(text):
     if not text or is_leave_text(text):
         return text
     m = _SHIFT_RE.search(text)
     if not m:
         return text
     return f"{int(m.group(1)):02d}:{int(m.group(2)):02d}-{int(m.group(3)):02d}:{int(m.group(4)):02d}"
+
+
+def normalize_shift_text(shift_text):
+    """Canonicalize '7:45 - 17:15' -> '07:45-17:15' for consistent matching and storage."""
+    return _normalize_shift_text_cached(str(shift_text or "").strip())
+
+
+@lru_cache(maxsize=2048)
+def _shift_polarity_cached(text, split_end_text):
+    if not text or is_leave_text(text):
+        return ""
+    m = _SHIFT_RE.search(text)
+    if not m:
+        return ""
+    start_mins = _to_mins(m.group(1), m.group(2))
+    hrs = _shift_hours_cached(text, split_end_text)
+    if start_mins >= 10 * 60 + 30:
+        return "PM"
+    if hrs >= 11.0:
+        return "LONG"
+    return "AM"
 
 
 def shift_polarity(shift_text, split_end=""):
@@ -404,19 +429,7 @@ def shift_polarity(shift_text, split_end=""):
     - Start < 10:30 and duration >= 11.0h -> 'LONG' (full-day shift; compatible with either side)
     - Start < 10:30 -> 'AM' (morning/opening shift)
     """
-    text = str(shift_text or "").strip()
-    if not text or is_leave_text(text):
-        return ""
-    m = _SHIFT_RE.search(text)
-    if not m:
-        return ""
-    start_mins = _to_mins(m.group(1), m.group(2))
-    hrs = shift_hours(text, split_end)
-    if start_mins >= 10 * 60 + 30:
-        return "PM"
-    if hrs >= 11.0:
-        return "LONG"
-    return "AM"
+    return _shift_polarity_cached(str(shift_text or "").strip(), str(split_end or "").strip())
 
 
 def shift_ot_delta(shift_text, *, shop_code="", split_end="", rules_by_shop=None, standard_hours=HOUR_STANDARD):

@@ -956,12 +956,14 @@ def compute_retail_balances(
             staff_df = load_staff()
         except SystemExit:
             staff_df = pd.DataFrame()
-    staff_by_emp = {}
+    join_by_emp = {}
     if not staff_df.empty and "employee_no" in staff_df.columns:
-        for _, r in staff_df.iterrows():
-            emp = _text(r.get("employee_no"))
+        emp_col = staff_df["employee_no"].tolist()
+        join_col = staff_df["join_date"].tolist() if "join_date" in staff_df.columns else [None] * len(emp_col)
+        for emp_v, join_v in zip(emp_col, join_col):
+            emp = _text(emp_v)
             if emp:
-                staff_by_emp[emp] = r
+                join_by_emp[emp] = _as_date(join_v)
 
     # Load pay_table.xlsx (bg book covers retail FT) & latest closing balance (cached off Drive!)
     pay_meta = _cached_pay_meta("bg")
@@ -1051,11 +1053,10 @@ def compute_retail_balances(
             }
             continue
 
-        rec = staff_by_emp.get(emp)
         pm = pay_meta.get(emp, {})
         scheme = pm.get("scheme") or ("rent" if emp.upper().startswith("ESL") else "mpf")
         stored_rest = pm.get("rest_days_month", 4.0 if scheme == "rent" else 6.0)
-        joined = _as_date(rec.get("join_date")) if rec is not None else None
+        joined = join_by_emp.get(emp)
 
         c_row = close_rows.get(emp, {})
         running_rest = float(c_row.get("opening_rest", 0.0))
