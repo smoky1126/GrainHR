@@ -129,6 +129,16 @@ def main():
                 raise SystemExit(f"missing month sheet was not reported:\n{error}")
         else:
             raise SystemExit("a roster with no month sheet should stop the copy")
+
+        from payroll.ingest.worker import _past_dates_wiped
+        old_rows = [{"shop": "S1", "date": f"2026-12-{d:02d}", "name": "A", "roster": "07:00-16:30"} for d in range(1, 28)]
+        partial_rows = [r for r in old_rows if r["date"] <= "2026-12-13"]
+        dropped = _past_dates_wiped(old_rows, partial_rows, "S1", "2026-12-31")
+        if len(dropped) != 14:
+            raise SystemExit(f"Expected 14 wiped past dates detected, got {dropped}")
+        single_edit = [r for r in old_rows if r["date"] != "2026-12-20"]
+        if _past_dates_wiped(old_rows, single_edit, "S1", "2026-12-31"):
+            raise SystemExit("Deleting 1 single past day should not trip mass-wipe guard")
     finally:
         shutil.rmtree(root)
     print("roster checks ok")

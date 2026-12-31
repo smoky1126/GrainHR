@@ -667,6 +667,24 @@ def _import_daka(info, force):
     return True
 
 
+def _past_dates_wiped(old_rows, new_rows, shop, today_iso, *, min_drop=3):
+    """Return sorted past dates (< today_iso) present in existing roster rows for `shop` that vanished in `new_rows`."""
+    old_dates = {
+        str(r.get("date") or "")[:10]
+        for r in (old_rows or [])
+        if r.get("shop") == shop and str(r.get("date") or "")[:10] and str(r.get("date") or "")[:10] < today_iso
+    }
+    if len(old_dates) < min_drop:
+        return []
+    new_dates = {
+        str(r.get("date") or "")[:10]
+        for r in (new_rows or [])
+        if r.get("shop") == shop and str(r.get("date") or "")[:10] and str(r.get("date") or "")[:10] < today_iso
+    }
+    dropped = sorted(old_dates - new_dates)
+    return dropped if len(dropped) >= min_drop else []
+
+
 def _import_rosters(info, force):
     """Read roster workbooks that changed, automatically merging GrainHR `roster.db` cells
     (and Auto-Office Mon-Fri + HK Bank Holidays) on top of Google Sheets cell-by-cell.
@@ -740,6 +758,7 @@ def _import_rosters(info, force):
             cached_month_shifts = None
 
     hybrid_failed = False
+    today_iso = date_cls.today().isoformat()
     for shop in shops_to_check:
         g_entry = found_by_shop.get(shop)
         g_path = g_entry[0] if g_entry else None
@@ -762,6 +781,17 @@ def _import_rosters(info, force):
                     month_shifts=cached_month_shifts,
                 )
                 if used_overlay and xlsx_bytes:
+                    dropped = _past_dates_wiped(old, merged_cells, shop, today_iso)
+                    if dropped:
+                        print(
+                            f"GRAINHR_INGEST guard: {shop} dropped {len(dropped)} past dates "
+                            f"({dropped[0]}..{dropped[-1]}), keeping existing roster",
+                            flush=True,
+                        )
+                        hybrid_failed = True
+                        if file_name not in failed:
+                            failed.append(file_name)
+                        continue
                     target_dir = Path(info["rosters"]) / shop
                     target_dir.mkdir(parents=True, exist_ok=True)
                     target_path = target_dir / f"{file_name}.xlsx"
@@ -788,10 +818,20 @@ def _import_rosters(info, force):
         if g_path is None:
             continue
         try:
-            new_rows.extend(cells_from_book(g_path, sheet, shop))
+            plain_cells = cells_from_book(g_path, sheet, shop)
         except (OSError, ValueError, KeyError, zipfile.BadZipFile):
             failed.append(g_path.name)
             continue
+        dropped = _past_dates_wiped(old, plain_cells, shop, today_iso)
+        if dropped:
+            print(
+                f"GRAINHR_INGEST guard: {shop} dropped {len(dropped)} past dates "
+                f"({dropped[0]}..{dropped[-1]}), keeping existing roster",
+                flush=True,
+            )
+            failed.append(g_path.name)
+            continue
+        new_rows.extend(plain_cells)
         read_shops.add(shop)
         store.mark_file(g_path, "roster")
         _mirror_roster(info, shop, g_path)
