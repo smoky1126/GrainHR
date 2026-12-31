@@ -562,9 +562,197 @@ def test_dashboard_auto_approve_collapsed_summary_and_new_issue_safety_net():
         raise SystemExit(f"Once all CCTV solved, approved='Y' should hold, got: {row_done['approved']!r}")
 
 
+def test_unified_ot_and_office_late_auto_approve_and_date_aware_resurface():
+    from streamlit.testing.v1 import AppTest
+    from payroll.attendance.days import empty_summary
+    from payroll.core.config import parse_month
+    from payroll.pay.notes import has_unconfirmed_ot
+    from payroll.pay.pricing import price_person
+    from payroll.staff.staff import blank_adjustment
+
+    # 1. Pure unit tests for date-aware has_unconfirmed_ot
+    if has_unconfirmed_ot("", "", ""):
+        raise SystemExit("empty suggest should be False")
+    if not has_unconfirmed_ot("OT (Hours): 2\n7/12 : 2", "", ""):
+        raise SystemExit("blank ot_text should be unconfirmed")
+    if has_unconfirmed_ot("OT (Hours): 2\n7/12 : 2", "OT (Hours): 2\n7/12 : 2", ""):
+        raise SystemExit("exact confirmed date should be False")
+    if has_unconfirmed_ot("OT (Hours): 2\n7/12 : 2", "已確認 7/12 加班 2 小時", ""):
+        raise SystemExit("reworded memo mentioning 7/12 should be False")
+    if not has_unconfirmed_ot("OT (Hours): 4\n7/12 : 2\n28/12 : 2", "OT (Hours): 2\n7/12 : 2", ""):
+        raise SystemExit("new date 28/12 must resurface as unconfirmed")
+    if has_unconfirmed_ot("OT (Hours): 4\n7/12 : 2\n28/12 : 2", "OT (Hours): 2\n7/12 : 2", "28/12"):
+        raise SystemExit("refused date 28/12 must count as resolved")
+    if has_unconfirmed_ot("OT (Hours): 2\n28/12 : 2", "", "28/12"):
+        raise SystemExit("all-refused date before draft rebuild must count as resolved")
+
+    # 2. pricing.py safety net clears approved='Y' when a NEW OT date appears mid-month
+    info = parse_month("2026-12")
+    person = pd.Series({
+        "employee_no": "T011", "staff_id": "243-11", "slip_name": "甲員工", "roster_name": "甲員工",
+        "basic_salary": 18000, "scheme": "mpf", "water": 0, "electricity": 0, "bonus_eligible": 1,
+        "rest_days_month": 4, "allowance_desc": "", "allowance_amount": 0, "allowance_section": "",
+        "allowance_note": "",
+    })
+    record = pd.Series({
+        "employee_no": "T011", "name_zh": "甲員工", "name_en": "Staff A", "sheet": "BG & MD",
+        "department": "S1", "position": "店員", "active": True, "part_time": False,
+        "join_date": "2024-01-01", "leave_date": "",
+    })
+    det = empty_summary()
+    det["ot_hours"] = 4.0
+    det["ot_dates"] = [("7/12", 2.0), ("28/12", 2.0)]
+    adj_old = pd.Series({**blank_adjustment(person), "ot_text": "OT (Hours): 2\n7/12 : 2", "approved": "Y"})
+    row_resurf, _ = price_person(
+        info, "bg", person, {"T011": record}, pd.DataFrame(), {"243-11": adj_old},
+        {"甲員工": det}, 31, set(), set(), set(), set(),
+    )
+    if row_resurf["approved"] != "":
+        raise SystemExit(f"New OT date 28/12 must clear approved, got: {row_resurf['approved']!r}")
+
+    adj_confirmed = adj_old.copy()
+    adj_confirmed["ot_text"] = "OT (Hours): 4\n7/12 : 2\n28/12 : 2"
+    row_ok, _ = price_person(
+        info, "bg", person, {"T011": record}, pd.DataFrame(), {"243-11": adj_confirmed},
+        {"甲員工": det}, 31, set(), set(), set(), set(),
+    )
+    if row_ok["approved"] != "Y":
+        raise SystemExit(f"Confirmed OT dates should keep approved='Y', got: {row_ok['approved']!r}")
+
+    adj_refused = adj_old.copy()
+    adj_refused["ot_refused"] = "28/12"
+    row_ref, _ = price_person(
+        info, "bg", person, {"T011": record}, pd.DataFrame(), {"243-11": adj_refused},
+        {"甲員工": det}, 31, set(), set(), set(), set(),
+    )
+    if row_ref["approved"] != "Y":
+        raise SystemExit(f"Refused new OT date should keep approved='Y', got: {row_ref['approved']!r}")
+
+    # 3. _unified_ot_panel(auto_approve=True) auto-approves when clear, holds when CCTV pending
+    def script_ot_auto():
+        import pandas as pd
+        import streamlit as st
+        import app.views.review_cards as rc
+
+        row = pd.Series({
+            "staff_id": "243-12", "ot_suggest": "OT (Hours): 2\n28/12 : 2", "ot_days": "OT (Hours): 2\n28/12 : 2",
+            "ot_text": "", "ot_refused": "", "ot_hours_detected": 2.0, "opening_ot_hours": 0.0,
+            "ot_choice": "Exchange", "ot_hours_paid": "", "cctv_pending": "", "absence_pending": "",
+            "office_late_pending": "", "review": "",
+        })
+        saved = st.session_state.setdefault("saved", [])
+        rc.save_one = lambda info, staff_id, changes: saved.append((staff_id, dict(changes))) or False
+
+        @st.fragment
+        def _box():
+            rc._unified_ot_panel({"key": "2026-12", "book": "bg"}, None, row, "bg", "243-12", False, None, auto_approve=True, key_prefix="h1")
+
+        _box()
+
+    at_ot = AppTest.from_function(script_ot_auto).run(timeout=60)
+    at_ot.button[0].click().run(timeout=60)
+    if at_ot.exception:
+        raise SystemExit(at_ot.exception)
+    if at_ot.session_state["saved"] != [("243-12", {"ot_text": "OT (Hours): 2\n28/12 : 2", "approved": "Y"})]:
+        raise SystemExit(f"Expected OT dashboard auto-approve, got: {at_ot.session_state['saved']}")
+
+    def script_ot_blocked():
+        import pandas as pd
+        import streamlit as st
+        import app.views.review_cards as rc
+
+        row = pd.Series({
+            "staff_id": "243-13", "ot_suggest": "OT (Hours): 2\n28/12 : 2", "ot_days": "OT (Hours): 2\n28/12 : 2",
+            "ot_text": "", "ot_refused": "", "ot_hours_detected": 2.0, "opening_ot_hours": 0.0,
+            "ot_choice": "Exchange", "ot_hours_paid": "", "cctv_pending": "27/12上班", "absence_pending": "",
+            "office_late_pending": "", "review": "",
+        })
+        saved = st.session_state.setdefault("saved", [])
+        rc.save_one = lambda info, staff_id, changes: saved.append((staff_id, dict(changes))) or False
+
+        @st.fragment
+        def _box():
+            rc._unified_ot_panel({"key": "2026-12", "book": "bg"}, None, row, "bg", "243-13", False, None, auto_approve=True, key_prefix="h2")
+
+        _box()
+
+    at_ot2 = AppTest.from_function(script_ot_blocked).run(timeout=60)
+    at_ot2.button[0].click().run(timeout=60)
+    if at_ot2.exception:
+        raise SystemExit(at_ot2.exception)
+    if at_ot2.session_state["saved"] != [("243-13", {"ot_text": "OT (Hours): 2\n28/12 : 2"})]:
+        raise SystemExit(f"Pending CCTV must hold OT auto-approve, got: {at_ot2.session_state['saved']}")
+
+    # 4. _unified_ot_panel(auto_approve=True) refusing all OT days still auto-approves cleanly
+    def script_ot_refuse():
+        import pandas as pd
+        import streamlit as st
+        import app.views.review_cards as rc
+
+        row = pd.Series({
+            "staff_id": "243-14", "ot_suggest": "OT (Hours): 2\n28/12 : 2", "ot_days": "OT (Hours): 2\n28/12 : 2",
+            "ot_text": "", "ot_refused": "", "ot_hours_detected": 2.0, "opening_ot_hours": 0.0,
+            "ot_choice": "Exchange", "ot_hours_paid": "", "cctv_pending": "", "absence_pending": "",
+            "office_late_pending": "", "review": "",
+        })
+        saved = st.session_state.setdefault("saved", [])
+        rc.save_one = lambda info, staff_id, changes: saved.append((staff_id, dict(changes))) or False
+
+        @st.fragment
+        def _box():
+            rc._unified_ot_panel({"key": "2026-12", "book": "bg"}, None, row, "bg", "243-14", False, None, auto_approve=True, key_prefix="h3")
+
+        _box()
+
+    at_ref = AppTest.from_function(script_ot_refuse).run(timeout=60)
+    at_ref.checkbox[0].set_value(False)
+    at_ref.button[0].click().run(timeout=60)
+    if at_ref.exception:
+        raise SystemExit(at_ref.exception)
+    if at_ref.session_state["saved"] != [("243-14", {"ot_refused": "28/12", "approved": "Y"})]:
+        raise SystemExit(f"Expected OT refusal auto-approve, got: {at_ref.session_state['saved']}")
+
+    # 5. _office_slip_late(auto_approve=True) auto-approves when clear
+    def script_office_late():
+        import pandas as pd
+        import streamlit as st
+        import app.views.review_cards as rc
+
+        saved = st.session_state.setdefault("saved", [])
+        cur = st.session_state.setdefault("cur_slip_late", "")
+        row = pd.Series({
+            "staff_id": "243-15", "office_late_days": "29/12 20分鐘", "office_late_pending": "29/12 20分鐘",
+            "slip_late": cur, "cctv_pending": "", "absence_pending": "", "ot_suggest": "", "ot_text": "",
+            "ot_refused": "", "review": "",
+        })
+
+        def _fake_save(info, staff_id, changes):
+            saved.append((staff_id, dict(changes)))
+            if "slip_late" in changes:
+                st.session_state["cur_slip_late"] = changes["slip_late"]
+            return False
+
+        rc.save_one = _fake_save
+
+        @st.fragment
+        def _box():
+            rc._office_slip_late({"key": "2026-12", "book": "admin"}, None, row, "admin", "243-15", False, auto_approve=True, key_prefix="h4")
+
+        _box()
+
+    at_off = AppTest.from_function(script_office_late).run(timeout=60)
+    at_off.session_state["slip-late-h4"] = "不印糧單"
+    at_off.run(timeout=60)
+    if at_off.exception:
+        raise SystemExit(at_off.exception)
+    if at_off.session_state["saved"] != [("243-15", {"slip_late": "no", "approved": "Y"})]:
+        raise SystemExit(f"Expected office-late auto-approve, got: {at_off.session_state['saved']}")
+
+
 def main():
     test_zero_minute_cctv_auto_clears_review_while_deduction_stays()
     test_dashboard_auto_approve_collapsed_summary_and_new_issue_safety_net()
+    test_unified_ot_and_office_late_auto_approve_and_date_aware_resurface()
     test_a_blank_cctv_save_is_refused_and_an_open_card_pauses_the_reload()
     test_the_slip_lists_each_cover_day_under_the_overtime()
     test_overtime_covers_lateness_and_early_leave_and_a_short_remainder_is_waived()

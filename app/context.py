@@ -256,7 +256,17 @@ def _known_drafts(info):
         return None
     return pd.concat(frames, ignore_index=True)
 
+def rerun_fragment():
+    """Rerun the active @st.fragment when inside a fragment run; fall back to full rerun otherwise."""
+    try:
+        st.rerun(scope="fragment")
+    except st.errors.StreamlitAPIException:
+        st.rerun()
+
+
 def _patch(draft, staff_id, book="bg", **changes):
+    if draft is None or "staff_id" not in getattr(draft, "columns", []):
+        return draft
     mask = draft["staff_id"].astype(str) == str(staff_id)
     if "book" in draft.columns:
         mask = mask & draft["book"].astype(str).eq(book)
@@ -344,7 +354,8 @@ def _show_choice(mapping, value):
     return show(mapping, text)
 
 def _ot_pending(row):
-    return bool(_text(row.get("ot_suggest"))) and not _text(row.get("ot_text"))
+    from payroll.pay.notes import has_unconfirmed_ot
+    return has_unconfirmed_ot(row.get("ot_suggest"), row.get("ot_text"), row.get("ot_refused"))
 
 
 def _absence_pending(row):

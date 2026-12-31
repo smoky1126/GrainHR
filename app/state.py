@@ -342,9 +342,15 @@ def problem_people(draft):
         hours = pd.to_numeric(draft["ot_hours_detected"], errors="coerce").fillna(0)
         mask = mask | (hours > 0)
     if "ot_suggest" in draft.columns and "ot_text" in draft.columns:
-        suggest = draft["ot_suggest"].astype(str).str.strip()
-        saved = draft["ot_text"].astype(str).str.strip()
-        pending = suggest.ne("") & suggest.str.lower().ne("nan") & (saved.eq("") | saved.str.lower().eq("nan"))
+        from payroll.pay.notes import has_unconfirmed_ot
+        refused_col = draft["ot_refused"] if "ot_refused" in draft.columns else pd.Series("", index=draft.index)
+        pending = pd.Series(
+            [
+                has_unconfirmed_ot(s, t, r)
+                for s, t, r in zip(draft["ot_suggest"].tolist(), draft["ot_text"].tolist(), refused_col.tolist())
+            ],
+            index=draft.index,
+        )
         mask = mask | pending
     from payroll.core.money import LATE_GRACE_MINUTES
     if "late_mins_detected" in draft.columns:

@@ -26,7 +26,7 @@ from payroll.core.money import (
 from payroll.pay.notes import (
     CCTV_COVER, CCTV_UNSURE, _cctv_set_aside, _cover_ot_text, _day_order, _minute_parts,
     _sick_dates, _unpaid_dates, _worst_minutes, cctv_days, cctv_text, charge_worked, clock_review,
-    cover_outcome, cover_slip_lines, early_charges, late_charges, no_overtime,
+    cover_outcome, cover_slip_lines, early_charges, has_unconfirmed_ot, late_charges, no_overtime,
     office_slip_lates, parse_absence_choices, parse_cctv, parse_ot_refused, payable_late,
     refuse_overtime, suggest_ot, worked_hour_summary,
 )
@@ -933,7 +933,7 @@ def price_person(
             or bonus_unanswered
             or bool(cctv_pending or out_pending or pending_absence)
             or bool(office_marked and slip_late not in {"yes", "no"})
-            or bool(suggestion and not _text(adj.ot_text))
+            or has_unconfirmed_ot(suggestion, adj.ot_text, adj.get("ot_refused"))
         ) else _text(adj.approved),
         "pay_this": False if employee_no in outside_monthly else include_in_month_pay(
             not left, staff_id, employee_no, early_ids, early_numbers,

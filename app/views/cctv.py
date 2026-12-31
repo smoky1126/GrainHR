@@ -1,9 +1,11 @@
 """Days where lateness or early leaving may be hidden by a skipped punch. HR checks CCTV and types the real minutes."""
 
+import re
+
 import pandas as pd
 import streamlit as st
 
-from app.context import _text
+from app.context import _text, rerun_fragment
 
 INTRO = (
     "有些同事遲到或早走時故意不打卡，所以打卡時間不可信。請看 CCTV，填實際分鐘："
@@ -137,13 +139,26 @@ def companion_early_rows(early_text, late_flags, early_flags, early_marks):
     return rows
 
 
-def can_auto_approve_after_dashboard(row, *, remaining_cctv=False, remaining_absence=False):
+def can_auto_approve_after_dashboard(
+    row,
+    *,
+    remaining_cctv=None,
+    remaining_absence=None,
+    remaining_ot=None,
+    remaining_office_late=None,
+):
     """True when solving a dashboard check leaves zero pending payroll decisions for this person."""
-    if remaining_cctv or remaining_absence:
-        return False
-    if _text(row.get("office_late_pending")):
-        return False
-    if _text(row.get("ot_suggest")) and not _text(row.get("ot_text")):
+    from payroll.pay.notes import has_unconfirmed_ot
+
+    cctv_left = bool(_text(row.get("cctv_pending"))) if remaining_cctv is None else bool(remaining_cctv)
+    abs_left = bool(_text(row.get("absence_pending"))) if remaining_absence is None else bool(remaining_absence)
+    off_left = bool(_text(row.get("office_late_pending"))) if remaining_office_late is None else bool(remaining_office_late)
+    ot_left = (
+        has_unconfirmed_ot(row.get("ot_suggest"), row.get("ot_text"), row.get("ot_refused"))
+        if remaining_ot is None
+        else bool(remaining_ot)
+    )
+    if cctv_left or abs_left or off_left or ot_left:
         return False
     if "已累積，未發放" in _text(row.get("review")):
         return False
@@ -384,10 +399,10 @@ def unanswered(labels, late_marks, early_marks):
     return left
 
 
-def _saved_marks(booked):
-    """Saved CCTV answers by staff id. A draft being rebuilt may not show them yet."""
+def _saved_review_state(booked):
+    """Read latest saved adjustments.xlsx answers per staff_id so front-page saves disappear instantly."""
     from payroll.pay.lines import load
-    from payroll.pay.payroll import parse_cctv
+    from payroll.pay.payroll import parse_absence_choices, parse_cctv
 
     try:
         lines, _meta = load(booked)
@@ -398,13 +413,54 @@ def _saved_marks(booked):
     found = {}
     for _, line in lines.iterrows():
         staff_id = _text(line.get("staff_id"))
-        if staff_id:
-            found[staff_id] = (parse_cctv(line.get("cctv_late")), parse_cctv(line.get("cctv_early")))
+        if not staff_id:
+            continue
+        found[staff_id] = {
+            "cctv_late": parse_cctv(line.get("cctv_late")),
+            "cctv_early": parse_cctv(line.get("cctv_early")),
+            "absence_choices": parse_absence_choices(line.get("absence_choices")),
+            "ot_text": _text(line.get("ot_text")),
+            "ot_refused": _text(line.get("ot_refused")),
+            "slip_late": _text(line.get("slip_late")),
+            "approved": _text(line.get("approved")),
+        }
     return found
 
 
+def _ot_brief(row):
+    """Compact 1-line OT summary like '2.5h（5/12、6/12 等）' for the front-page queue."""
+    sug = _text(row.get("ot_suggest"))
+    dates = re.findall(r"\b(\d{1,2}/\d{1,2})\b", sug)
+    hrs = row.get("ot_hours_detected")
+    try:
+        hrs_f = float(hrs or 0)
+    except (TypeError, ValueError):
+        hrs_f = 0.0
+    h_txt = f"{hrs_f:g}小時" if hrs_f > 0 else "加班"
+    if dates:
+        shown = "、".join(dates[:4]) + (f" 等 {len(dates)} 日" if len(dates) > 4 else "")
+        return f"{h_txt}（{shown}）"
+    return h_txt
+
+
+def _other_anomaly_brief(row):
+    from payroll.core.labels import chinese_note
+
+    issue = chinese_note(row.get("review"))
+    if issue:
+        return issue[:48] + "…" if len(issue) > 48 else issue
+    bits = []
+    early_txt = _text(row.get("early_text"))
+    late_txt = _text(row.get("late_text"))
+    if early_txt:
+        bits.append(f"早退 {early_txt}")
+    if late_txt:
+        bits.append(f"遲到 {late_txt}")
+    return " · ".join(bits) or "出勤異常待確認"
+
+
 def checking_now():
-    """True while a front-page CCTV card is open, so a reload does not wipe the answer being typed."""
+    """True while a front-page anomaly card is open, so a reload does not wipe the answer being typed."""
     return any(
         str(key).startswith(OPEN_PREFIX) and value is True
         for key, value in st.session_state.items()
@@ -420,21 +476,37 @@ def _open_months(today):
 
 @st.fragment
 def home_panel():
-    """This calendar month's unchecked daily items (CCTV + no-punch absences), oldest first.
+    """Unified front-page daily anomaly hub sharing the exact same unsolved queue as 審核.
 
-    Solving an item here auto-approves the staff member if they have no other pending
-    payroll decisions (so 審核 never asks again), while keeping everything editable in 審核.
+    Categories: CCTV, 缺勤 (no punch), 加班 (OT), 寫字樓遲到, and 其他異常 (early leave,
+    punch without roster, missing punch, etc.). Solving an item on the spot auto-approves
+    the staff member when no other pending decisions remain, removing them from both the
+    front page and 審核 (always modifiable anytime under 審核 → 已批准).
     """
     from datetime import date
 
     from app.access import books as visible_books
-    from app.views.absence import editor as absence_editor, saved_absence_marks
+    from app.components.cards import callout
+    from app.components.tables import style_days
+    from app.state import problem_people
+    from app.views.absence import editor as absence_editor
+    from app.views.review_cards import _clock_summary, _has_ot, _office_slip_late, _unified_ot_panel
     from payroll.core.config import book_info, parse_month
-    from payroll.ingest.store import get_frame
+    from payroll.core.labels import chinese_note
+    from payroll.ingest.store import cached_frame, get_frame
+    from payroll.pay.notes import cctv_text, has_unconfirmed_ot
+    from payroll.pay.review import save_one
 
     today = date.today()
-    waiting_cctv = []
-    waiting_abs = []
+    buckets = {
+        "cctv": [],
+        "absence": [],
+        "ot": [],
+        "office_late": [],
+        "other": [],
+    }
+    unique_people = set()
+
     for key in _open_months(today):
         try:
             info = parse_month(key)
@@ -445,99 +517,229 @@ def home_panel():
             draft = get_frame("draft", key, book)
             if draft is None or not len(draft):
                 continue
+            draft = draft.copy()
+            draft["book"] = book
+            probs = problem_people(draft)
+            if probs is None or not len(probs):
+                continue
             booked = book_info(info, book)
-            # 1. CCTV checks (shop & production books only)
-            if book != "admin" and "cctv_pending" in draft.columns:
-                rows = draft[draft["cctv_pending"].map(_text).ne("")]
-                if "pay_this" in rows.columns:
-                    rows = rows[rows["pay_this"].astype(bool)]
-                saved = _saved_marks(booked) if len(rows) else {}
-                for _, row in rows.iterrows():
-                    labels = [part for part in _text(row.get("cctv_pending")).split("、") if part]
-                    staff_id = _text(row.get("staff_id"))
-                    late_marks, early_marks = saved.get(staff_id, ({}, {}))
-                    labels = unanswered(labels, late_marks, early_marks)
-                    if not labels:
-                        continue
-                    if staff_id in saved:
-                        from payroll.pay.payroll import cctv_text
-                        row = row.copy()
-                        row["cctv_late"] = cctv_text(late_marks)
-                        row["cctv_early"] = cctv_text(early_marks)
-                    oldest = max((_age(_first_label(label), today, year) for label in labels), default=0)
-                    waiting_cctv.append((oldest, key, info, book, row, labels))
+            saved_map = _saved_review_state(booked)
 
-            # 2. Scheduled shift with zero punches (absence_pending — all visible books)
-            if "absence_pending" in draft.columns:
-                a_rows = draft[draft["absence_pending"].map(_text).ne("")]
-                if "pay_this" in a_rows.columns:
-                    a_rows = a_rows[a_rows["pay_this"].astype(bool)]
-                saved_abs = saved_absence_marks(booked) if len(a_rows) else {}
-                for _, row in a_rows.iterrows():
-                    labels = [
-                        part for part in _text(row.get("absence_pending")).split("、")
-                        if part and part.lower() != "nan"
-                    ]
-                    staff_id = _text(row.get("staff_id"))
-                    done_map = saved_abs.get(staff_id, {})
-                    labels = [lbl for lbl in labels if lbl not in done_map]
-                    if not labels:
-                        continue
-                    oldest = max((_age(_first_label(label), today, year) for label in labels), default=0)
-                    waiting_abs.append((oldest, key, info, book, row, labels))
+            for _, raw_row in probs.iterrows():
+                staff_id = _text(raw_row.get("staff_id"))
+                if not staff_id:
+                    continue
+                row = raw_row.copy()
+                sv = saved_map.get(staff_id) or {}
+                if sv:
+                    if sv["cctv_late"] or sv["cctv_early"]:
+                        row["cctv_late"] = cctv_text(sv["cctv_late"])
+                        row["cctv_early"] = cctv_text(sv["cctv_early"])
+                    if sv["ot_text"]:
+                        row["ot_text"] = sv["ot_text"]
+                    if sv["ot_refused"]:
+                        row["ot_refused"] = sv["ot_refused"]
+                    if sv["slip_late"]:
+                        row["slip_late"] = sv["slip_late"]
+                    if sv["approved"]:
+                        row["approved"] = sv["approved"]
 
-    if not waiting_cctv and not waiting_abs:
+                # 1. CCTV pending (shop & production books only)
+                cctv_labels = []
+                if book != "admin":
+                    raw_c = [p for p in _text(row.get("cctv_pending")).split("、") if p]
+                    if raw_c:
+                        lm = sv.get("cctv_late") or {}
+                        em = sv.get("cctv_early") or {}
+                        cctv_labels = unanswered(raw_c, lm, em)
+                row["cctv_pending"] = "、".join(cctv_labels)
+
+                # 2. Absence pending (scheduled shift with zero punches)
+                raw_a = [p for p in _text(row.get("absence_pending")).split("、") if p and p.lower() != "nan"]
+                done_a = sv.get("absence_choices") or {}
+                abs_labels = [lbl for lbl in raw_a if lbl not in done_a]
+                row["absence_pending"] = "、".join(abs_labels)
+
+                # 3. Office late pending
+                off_days = _text(row.get("office_late_days"))
+                off_pending = bool(book == "admin" and off_days and _text(row.get("slip_late")) not in {"yes", "no"})
+                row["office_late_pending"] = off_days if off_pending else ""
+
+                # 4. OT pending (date-aware: catches brand-new OT days even after earlier approval)
+                ot_pend = has_unconfirmed_ot(row.get("ot_suggest"), row.get("ot_text"), row.get("ot_refused"))
+
+                approved_now = _text(row.get("approved")).upper() in {"Y", "是"}
+                person_key = (key, book, staff_id)
+
+                if cctv_labels:
+                    oldest = max((_age(_first_label(lbl), today, year) for lbl in cctv_labels), default=0)
+                    buckets["cctv"].append((oldest, key, info, book, row, cctv_labels))
+                    unique_people.add(person_key)
+                if abs_labels:
+                    oldest = max((_age(_first_label(lbl), today, year) for lbl in abs_labels), default=0)
+                    buckets["absence"].append((oldest, key, info, book, row, abs_labels))
+                    unique_people.add(person_key)
+                if ot_pend:
+                    sug_dates = re.findall(r"\b(\d{1,2}/\d{1,2})\b", _text(row.get("ot_suggest")))
+                    oldest = max((_age(lbl, today, year) for lbl in sug_dates), default=0)
+                    buckets["ot"].append((oldest, key, info, book, row, sug_dates))
+                    unique_people.add(person_key)
+                if off_pending:
+                    off_dates = re.findall(r"\b(\d{1,2}/\d{1,2})\b", off_days)
+                    oldest = max((_age(lbl, today, year) for lbl in off_dates), default=0)
+                    buckets["office_late"].append((oldest, key, info, book, row, off_dates))
+                    unique_people.add(person_key)
+
+                # 5. Any other unapproved anomaly (early leave, punch without roster, missing punch, etc.)
+                if not (cctv_labels or abs_labels or ot_pend or off_pending) and not approved_now:
+                    ref_dates = re.findall(
+                        r"\b(\d{1,2}/\d{1,2})\b",
+                        f"{_text(row.get('early_text'))} {_text(row.get('late_text'))} {_text(row.get('review'))}",
+                    )
+                    oldest = max((_age(lbl, today, year) for lbl in ref_dates), default=0)
+                    buckets["other"].append((oldest, key, info, book, row, ref_dates))
+                    unique_people.add(person_key)
+
+    non_empty = [k for k in ("cctv", "absence", "office_late", "ot", "other") if buckets[k]]
+    if not non_empty:
         return
 
+    cat_labels = {
+        "cctv": f"CCTV 核對 ({len(buckets['cctv'])})",
+        "absence": f"缺勤確認 ({len(buckets['absence'])})",
+        "office_late": f"寫字樓遲到 ({len(buckets['office_late'])})",
+        "ot": f"加班確認 ({len(buckets['ot'])})",
+        "other": f"其他異常 ({len(buckets['other'])})",
+    }
+
     with st.container(border=True):
-        st.markdown(f"**每日待核對（CCTV／缺勤）** · {today.month}月")
-        st.caption("在這裡核對完成後會自動記錄（如無其他加班或遲到待決，會自動批准，不用在「審核」重複確認；隨時可於「審核」修改）。")
+        st.markdown(f"**每日異常待核對** · {today.month}月（共 **{len(unique_people)}** 人）")
+        st.caption(
+            "所有待處理出勤異常（CCTV、缺勤、加班、早退、遲到）統一在此顯示；"
+            "即場解決後會自動批准並同步從「審核」移除，隨時可於「審核 → 已批准」修改。"
+        )
+        if st.session_state.get("home-anomaly-cat") not in non_empty:
+            st.session_state["home-anomaly-cat"] = non_empty[0]
+        picked_cat = st.segmented_control(
+            "異常類別",
+            options=non_empty,
+            format_func=lambda k: cat_labels[k],
+            required=True,
+            label_visibility="collapsed",
+            key="home-anomaly-cat",
+        ) or non_empty[0]
 
-        if waiting_cctv:
-            waiting_cctv.sort(key=lambda item: -item[0])
-            count = sum(len(item[5]) for item in waiting_cctv)
+        items = sorted(buckets[picked_cat], key=lambda item: (-item[0], _text(item[4].get("slip_name"))))
+        if picked_cat == "cctv":
+            count = sum(len(item[5]) for item in items)
             st.warning(
-                f"CCTV 核對：{len(waiting_cctv)} 人共 {count} 次打卡可疑（沒有打卡，或打卡時間不合理），最舊的已經 {waiting_cctv[0][0]} 日。"
-                "CCTV 錄影會被覆蓋，請盡快核對，填實際遲到或早走分鐘。",
+                f"有 {len(items)} 人共 {count} 次打卡可疑（沒有打卡或時間異常），最舊已 {items[0][0]} 日。"
+                "CCTV 錄影會被覆蓋，請盡快核對。"
             )
-            from payroll.ingest.store import cached_frame
-            frames = {}
-            for oldest, key, info, book, row, labels in waiting_cctv:
-                name = _text(row.get("slip_name"))
-                staff_id = _text(row.get("staff_id"))
-                prefix = f"home-{key}-{book}-{staff_id}"
-                st.markdown(f"**{name}** · {'、'.join(labels)} · {oldest} 日前")
-                if not st.toggle("核對 CCTV", key=f"{OPEN_PREFIX}{prefix}"):
-                    continue
-                if key not in frames:
-                    frames[key] = cached_frame("days", key)
-                days = frames[key]
-                roster_name = _text(row.get("roster_name"))
-                own = None
-                if days is not None and roster_name and "Name" in getattr(days, "columns", []):
-                    own = days[days["Name"].astype(str) == roster_name]
-                has_ot = any(
-                    float(row.get(k) or 0) > 0
-                    for k in ("opening_ot_hours", "ot_hours_detected", "ot_hours")
-                    if str(row.get(k) or "").replace(".", "", 1).replace("-", "", 1).isdigit()
-                )
-                if editor(book_info(info, book), row, prefix, False, own, has_ot, auto_approve=True):
-                    st.rerun(scope="fragment")
+        elif picked_cat == "absence":
+            count = sum(len(item[5]) for item in items)
+            st.info(f"有 {len(items)} 人共 {count} 日有排班但沒有打卡，請核對是否有上班、無薪假或病假。")
+        elif picked_cat == "ot":
+            st.info("以下同事有昨日或較早日期的偵測加班，請向同事或主管確認（可批核、不批、或選補鐘／支薪）。")
+        elif picked_cat == "office_late":
+            st.info("寫字樓同事遲到 15 分鐘或以上（不扣薪），請決定是否印在糧單。")
+        else:
+            st.info("以下同事有早退、欠卡、無排班打卡或其他出勤提醒，核實後可即場批准。")
 
-        if waiting_abs:
-            if waiting_cctv:
-                st.divider()
-            waiting_abs.sort(key=lambda item: -item[0])
-            abs_count = sum(len(item[5]) for item in waiting_abs)
-            st.info(
-                f"缺勤確認：{len(waiting_abs)} 人共 {abs_count} 日有排班但沒有打卡紀錄，請確認是否有上班、無薪假或病假。",
+        max_default = 8
+        show_all = True
+        if len(items) > max_default:
+            show_all = st.toggle(
+                f"顯示全部 {len(items)} 人（目前顯示前 {max_default} 人）",
+                value=False,
+                key=f"home-show-all-{picked_cat}",
             )
-            for oldest, key, info, book, row, labels in waiting_abs:
-                name = _text(row.get("slip_name"))
-                staff_id = _text(row.get("staff_id"))
-                prefix = f"home-abs-{key}-{book}-{staff_id}"
-                st.markdown(f"**{name}** · 沒有打卡：{'、'.join(labels)} · {oldest} 日前")
-                if not st.toggle("確認出勤", key=f"{OPEN_PREFIX}{prefix}"):
-                    continue
-                if absence_editor(book_info(info, book), row, prefix, False, auto_approve=True):
-                    st.rerun(scope="fragment")
+        visible_items = items if show_all else items[:max_default]
+
+        frames = {}
+        for oldest, key, info, book, row, labels in visible_items:
+            name = _text(row.get("slip_name"))
+            staff_id = _text(row.get("staff_id"))
+            dept = _text(row.get("department"))
+            dept_tag = f"（{dept}）" if dept else ""
+            if picked_cat == "cctv":
+                summary = f"{'、'.join(labels)} · {oldest} 日前"
+            elif picked_cat == "absence":
+                summary = f"沒有打卡：{'、'.join(labels)} · {oldest} 日前"
+            elif picked_cat == "ot":
+                summary = _ot_brief(row)
+            elif picked_cat == "office_late":
+                summary = _text(row.get("office_late_days"))
+            else:
+                summary = _other_anomaly_brief(row)
+
+            prefix = f"home-{picked_cat}-{key}-{book}-{staff_id}"
+            r_l, r_r = st.columns([3.4, 0.9], vertical_alignment="center")
+            r_l.markdown(f"**{name}**{dept_tag} · {summary}")
+            opened = r_r.toggle("核對", key=f"{OPEN_PREFIX}{prefix}")
+            if not opened:
+                continue
+
+            if key not in frames:
+                frames[key] = cached_frame("days", key)
+            days = frames[key]
+            roster_name = _text(row.get("roster_name"))
+            own = None
+            if days is not None and roster_name and "Name" in getattr(days, "columns", []):
+                own = days[days["Name"].astype(str) == roster_name]
+            booked = book_info(info, book)
+
+            with st.container(border=True):
+                if picked_cat == "cctv":
+                    if editor(booked, row, prefix, False, own, _has_ot(row), auto_approve=True):
+                        rerun_fragment()
+                elif picked_cat == "absence":
+                    if absence_editor(booked, row, prefix, False, auto_approve=True):
+                        rerun_fragment()
+                elif picked_cat == "ot":
+                    if own is not None and len(own):
+                        ot_days_box = st.expander(f"查看本月打卡明細（{len(own)} 天）", on_change="rerun")
+                        if ot_days_box.open:
+                            with ot_days_box:
+                                st.dataframe(style_days(own), hide_index=True, width="stretch", alt=f"{name} 本月打卡明細")
+                    _unified_ot_panel(booked, None, row, book, staff_id, False, own, auto_approve=True, key_prefix=prefix)
+                elif picked_cat == "office_late":
+                    _office_slip_late(booked, None, row, book, staff_id, False, auto_approve=True, key_prefix=prefix)
+                else:
+                    note_txt = chinese_note(row.get("review"))
+                    if note_txt:
+                        callout(note_txt)
+                    _clock_summary(booked, None, row, book, staff_id, False)
+                    if own is not None and len(own):
+                        other_days_box = st.expander(f"查看本月打卡明細（{len(own)} 天）", on_change="rerun")
+                        if other_days_box.open:
+                            with other_days_box:
+                                st.dataframe(style_days(own), hide_index=True, width="stretch", alt=f"{name} 本月打卡明細")
+                    if _has_ot(row):
+                        _unified_ot_panel(booked, None, row, book, staff_id, False, own, auto_approve=True, key_prefix=prefix)
+                    if "已累積，未發放" in _text(row.get("review")):
+                        leaver_choice = st.segmented_control(
+                            "離職前已累積的勤工獎（點選即儲存）",
+                            ["未決定", "發放", "不發放"],
+                            default="未決定",
+                            required=True,
+                            key=f"home-leaver-bonus-{prefix}",
+                        ) or "未決定"
+                        if leaver_choice != "未決定":
+                            save_one(booked, staff_id, {
+                                "bonus_leaver": "pay" if leaver_choice == "發放" else "skip",
+                                "approved": "Y",
+                            })
+                            st.session_state["dirty"] = True
+                            st.toast(f"已儲存 {name} 的勤工獎決定並批准。")
+                            rerun_fragment()
+                    elif st.button(
+                        "確認已核對並批准",
+                        icon=":material/check_circle:",
+                        type="primary",
+                        key=f"home-approve-{prefix}",
+                    ):
+                        save_one(booked, staff_id, {"approved": "Y"})
+                        st.session_state["dirty"] = True
+                        st.toast(f"已批准 {name}（隨時可於「審核 → 已批准」修改）。")
+                        rerun_fragment()

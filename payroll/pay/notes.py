@@ -562,6 +562,25 @@ def cover_slip_lines(items):
     return lines
 
 
+_OT_DATE_TOKEN = re.compile(r"\b(\d{1,2}/\d{1,2})\b")
+
+
+def has_unconfirmed_ot(ot_suggest, ot_text, ot_refused=""):
+    """True when detected OT has never been confirmed or includes new dates after an earlier confirmation."""
+    suggest = _text(ot_suggest)
+    if not suggest or suggest.lower() == "nan":
+        return False
+    saved = _text(ot_text)
+    saved_clean = "" if saved.lower() == "nan" else saved
+    refused = _text(ot_refused)
+    refused_clean = "" if refused.lower() == "nan" else refused
+    sug_dates = set(_OT_DATE_TOKEN.findall(suggest))
+    if not sug_dates:
+        return not bool(saved_clean or refused_clean)
+    seen_dates = set(_OT_DATE_TOKEN.findall(saved_clean)) | set(_OT_DATE_TOKEN.findall(refused_clean))
+    return bool(sug_dates - seen_dates)
+
+
 def _cover_ot_text(text, gross_hours, net_hours, cover_lines=(), rewrite=True, opening_hours=0):
     """Show the overtime the payslip pays after 補鐘 has spent some of it."""
     lines = [line for line in _text(text).splitlines() if line.strip()]

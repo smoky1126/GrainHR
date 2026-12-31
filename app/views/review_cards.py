@@ -8,7 +8,7 @@ from app.components.format import hk
 from app.components.tables import style_days as _day_style
 from app.context import (
     DEMO, _absence_pending, _cctv_pending, _office_late_pending, _ot_pending, _patch,
-    _pull_daka, _remember, _text,
+    _pull_daka, _remember, _text, rerun_fragment,
 )
 from app.state import problem_people
 from app.views.attendance import _days_for
@@ -529,53 +529,70 @@ def _office_forgot_confirm(booked, draft, row, book, staff_id, readonly, forgot)
     ) or current
     if codes[choice] != stored:
         save_one(booked, staff_id, {"time_choice": codes[choice]})
-        _patch(draft, staff_id, book, time_choice=codes[choice])
+        if draft is not None:
+            _patch(draft, staff_id, book, time_choice=codes[choice])
         st.session_state["dirty"] = True
         st.toast("已儲存遲到確認")
-        st.rerun(scope="fragment")
+        rerun_fragment()
 
 
-def _office_slip_late(booked, draft, row, book, staff_id, readonly):
+def _office_slip_late(booked, draft, row, book, staff_id, readonly, *, auto_approve=False, key_prefix=""):
     """One-click decision on whether >=15m office lateness prints on the payslip."""
     from payroll.core.money import OFFICE_SLIP_MINUTES
 
     days = _text(row.get("office_late_days"))
     if not days:
-        return
+        return False
     stored = _text(row.get("slip_late"))
     labels = ["未決定", "印在糧單", "不印糧單"]
     codes = {"未決定": "", "印在糧單": "yes", "不印糧單": "no"}
     current = next((label for label, code in codes.items() if code == stored), "未決定")
+    ns = key_prefix or f"{book}-{staff_id}"
     with st.container(border=True):
         st.markdown(f"**寫字樓遲到決定** · {days}")
         st.caption(f"遲到 {OFFICE_SLIP_MINUTES} 分鐘或以上只作糧單記錄，不扣薪。")
         if readonly:
             st.caption(f"目前決定：{current}")
-            return
+            return False
         choice = st.segmented_control(
             "是否印在糧單（點選即儲存）",
             labels,
             default=current,
             required=True,
-            key=f"slip-late-{book}-{staff_id}",
+            key=f"slip-late-{ns}",
         ) or current
         if codes[choice] != stored:
-            save_one(booked, staff_id, {"slip_late": codes[choice]})
-            _patch(
-                draft, staff_id, book,
-                slip_late=codes[choice],
-                office_late_pending="" if codes[choice] else days,
-            )
+            changes = {"slip_late": codes[choice]}
+            did_auto = False
+            if auto_approve and codes[choice] in {"yes", "no"}:
+                from app.views.cctv import can_auto_approve_after_dashboard
+                if can_auto_approve_after_dashboard(row, remaining_office_late=False):
+                    changes["approved"] = "Y"
+                    did_auto = True
+            save_one(booked, staff_id, changes)
+            if draft is not None:
+                patch_vals = {
+                    "slip_late": codes[choice],
+                    "office_late_pending": "" if codes[choice] else days,
+                }
+                if did_auto:
+                    patch_vals["approved"] = "Y"
+                _patch(draft, staff_id, book, **patch_vals)
             st.session_state["dirty"] = True
-            st.toast("已儲存遲到決定")
-            st.rerun(scope="fragment")
+            if did_auto:
+                st.toast("已儲存遲到決定並自動批准（無需再到「審核」重複確認）。")
+            else:
+                st.toast("已儲存遲到決定")
+            rerun_fragment()
+            return True
+    return False
 
 
-def _sync_ot_memo_state(book, staff_id, saved_memo, suggested):
+def _sync_ot_memo_state(ns, saved_memo, suggested):
     from payroll.pay.payroll import review_hours
 
-    memo_key = f"otmemo-{book}-{staff_id}"
-    base_key = f"otbase-{book}-{staff_id}"
+    memo_key = f"otmemo-{ns}"
+    base_key = f"otbase-{ns}"
     hours = review_hours(suggested or saved_memo)
     if memo_key not in st.session_state:
         st.session_state[memo_key] = hours
@@ -585,23 +602,25 @@ def _sync_ot_memo_state(book, staff_id, saved_memo, suggested):
         and saved_memo
         and review_hours(saved_memo) != review_hours(suggested)
         and st.session_state.get(memo_key) == review_hours(saved_memo)
-        and not st.session_state.get(f"otkept-{book}-{staff_id}")
+        and not st.session_state.get(f"otkept-{ns}")
     ):
         st.session_state[memo_key] = hours
         st.session_state[base_key] = hours
-        st.session_state[f"otkept-{book}-{staff_id}"] = True
+        st.session_state[f"otkept-{ns}"] = True
     elif st.session_state.get(memo_key) == st.session_state.get(base_key) and st.session_state.get(memo_key) != hours:
         st.session_state[memo_key] = hours
         st.session_state[base_key] = hours
     return memo_key, base_key, hours
 
 
-def _unified_ot_panel(booked, draft, row, book, staff_id, readonly, days):
+def _unified_ot_panel(booked, draft, row, book, staff_id, readonly, days, *, auto_approve=False, key_prefix=""):
     """Single unified Overtime & Time-off-in-lieu (補鐘) card replacing 4 fragmented forms."""
     from payroll.pay.payroll import (
         CCTV_COVER, _minute_parts, cctv_days, cctv_text, ot_day_rows,
         parse_cctv, parse_ot_refused, review_hours,
     )
+
+    ns = key_prefix or f"{book}-{staff_id}"
 
     saved_memo = _text(row.get("ot_text"))
     suggested = _text(row.get("ot_suggest"))
@@ -625,7 +644,7 @@ def _unified_ot_panel(booked, draft, row, book, staff_id, readonly, days):
     if not show_ot and not show_cover:
         return ""
 
-    memo_key, base_key, hours = _sync_ot_memo_state(book, staff_id, saved_memo, suggested)
+    memo_key, base_key, hours = _sync_ot_memo_state(ns, saved_memo, suggested)
     day_rows = ot_day_rows(days, all_days or hours) if show_ot else []
     refused = set(parse_ot_refused(row.get("ot_refused")))
     stored_late = parse_cctv(row.get("cctv_late"))
@@ -649,7 +668,7 @@ def _unified_ot_panel(booked, draft, row, book, staff_id, readonly, days):
                 st.caption("已選補鐘：" + "、".join(chosen_c))
         return st.session_state.get(memo_key, hours)
 
-    with st.form(f"unified-ot-{book}-{staff_id}", border=True):
+    with st.form(f"unified-ot-{ns}", border=True):
         # 1. Pay vs Exchange choice
         choice = stored_choice
         paid_hours = None
@@ -660,7 +679,7 @@ def _unified_ot_panel(booked, draft, row, book, staff_id, readonly, days):
                 ["補鐘", "支薪"],
                 default=stored_choice,
                 required=True,
-                key=f"ot-{book}-{staff_id}",
+                key=f"ot-{ns}",
             ) or stored_choice
             current_paid = _number(row.ot_hours_paid) or detected
             paid_hours = c2.number_input(
@@ -668,7 +687,7 @@ def _unified_ot_panel(booked, draft, row, book, staff_id, readonly, days):
                 min_value=0.0,
                 step=0.5,
                 value=float(current_paid),
-                key=f"hrs-{book}-{staff_id}",
+                key=f"hrs-{ns}",
             )
 
         # 2. Per-day OT approval checkboxes (2-column compact grid)
@@ -680,7 +699,7 @@ def _unified_ot_panel(booked, draft, row, book, staff_id, readonly, days):
                 ot_picks[stamp] = grid[idx % 2].checkbox(
                     note,
                     value=stamp not in refused,
-                    key=f"otday-{book}-{staff_id}-{stamp}",
+                    key=f"otday-{ns}-{stamp}",
                 )
 
         # 3. Late/Early cover (補鐘) checkboxes (2-column compact grid)
@@ -699,7 +718,7 @@ def _unified_ot_panel(booked, draft, row, book, staff_id, readonly, days):
                 cover_picks[(field, lb)] = cgrid[idx % 2].checkbox(
                     label_txt,
                     value=checked,
-                    key=f"cover-{field}-{book}-{staff_id}-{lb}",
+                    key=f"cover-{field}-{ns}-{lb}",
                 )
 
         # 4. Collapsible payslip memo text (auto-generated by default)
@@ -711,7 +730,10 @@ def _unified_ot_panel(booked, draft, row, book, staff_id, readonly, days):
                 st.caption("此格為最新打卡建議，與先前儲存文字不同；按下方儲存即改用此內容。")
             memo = st.text_area("加班備註", key=memo_key, label_visibility="collapsed", height=96)
 
-        saved_btn = st.form_submit_button("儲存加班與補鐘", type="primary")
+        saved_btn = st.form_submit_button(
+            "確認並儲存加班" if auto_approve else "儲存加班與補鐘",
+            type="primary",
+        )
 
     if not saved_btn:
         return memo
@@ -754,12 +776,20 @@ def _unified_ot_panel(booked, draft, row, book, staff_id, readonly, days):
         if not refused_changed or memo_edited:
             changes["ot_text"] = memo
 
+    did_auto = False
+    if auto_approve:
+        from app.views.cctv import can_auto_approve_after_dashboard
+        if can_auto_approve_after_dashboard(row, remaining_ot=False):
+            changes["approved"] = "Y"
+            did_auto = True
+
     if not changes:
         st.toast("沒有改動")
         return memo
 
     result = save_one(booked, staff_id, changes)
-    _patch(draft, staff_id, book, **changes)
+    if draft is not None:
+        _patch(draft, staff_id, book, **changes)
     st.session_state["dirty"] = True
 
     if refused_changed and not memo_edited and result:
@@ -769,16 +799,24 @@ def _unified_ot_panel(booked, draft, row, book, staff_id, readonly, days):
             hit = fresh[fresh["staff_id"].map(_text) == staff_id]
             if len(hit):
                 new_text = _text(hit.iloc[0].get("ot_suggest"))
-                save_one(booked, staff_id, {"ot_text": new_text})
-                _patch(draft, staff_id, book, ot_text=new_text)
+                follow = {"ot_text": new_text}
+                if did_auto:
+                    follow["approved"] = "Y"
+                save_one(booked, staff_id, follow)
+                if draft is not None:
+                    _patch(draft, staff_id, book, **follow)
         for key in ("otmemo", "otbase", "otkept"):
-            st.session_state.pop(f"{key}-{book}-{staff_id}", None)
+            st.session_state.pop(f"{key}-{ns}", None)
     else:
         st.session_state[base_key] = memo
 
-    _remember(booked, draft)
-    st.toast("已儲存加班與補鐘設定")
-    st.rerun(scope="fragment")
+    if draft is not None:
+        _remember(booked, draft)
+    if did_auto:
+        st.toast("已確認加班並自動批准（無需再到「審核」重複確認，隨時可於「審核」修改）。")
+    else:
+        st.toast("已儲存加班與補鐘設定")
+    rerun_fragment()
     return memo
 
 
@@ -836,12 +874,15 @@ def _problem_card(info, book, staff_id, readonly, pick_key=None, next_label=None
                         icon=":material/check_circle:",
                         key=f"approve-next-{book}-{staff_id}",
                     ):
+                        from payroll.pay.notes import has_unconfirmed_ot
+
                         changes = {"approved": "Y"}
-                        memo_val = st.session_state.get(f"otmemo-{book}-{staff_id}")
-                        if memo_val is None:
-                            memo_val = _text(row.get("ot_suggest")) or _text(row.get("ot_text"))
-                        if memo_val and not _text(row.get("ot_text")):
-                            changes["ot_text"] = memo_val
+                        if _ot_pending(row):
+                            memo_val = st.session_state.get(f"otmemo-{book}-{staff_id}")
+                            if not memo_val or has_unconfirmed_ot(row.get("ot_suggest"), memo_val, row.get("ot_refused")):
+                                memo_val = _text(row.get("ot_suggest"))
+                            if memo_val:
+                                changes["ot_text"] = memo_val
                         save_one(booked, staff_id, changes)
                         _patch(draft, staff_id, book, **changes)
                         if pick_key and next_label:
