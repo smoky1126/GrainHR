@@ -8,6 +8,7 @@ from pathlib import Path
 import pandas as pd
 
 SHIFT = re.compile(r"\d{1,2}:\d{2}\s*-\s*\d{1,2}:\d{2}")
+_SPLIT_END_TIME = re.compile(r"-\s*(\d{1,2}:\d{2})")
 LEAVES = (
     ("無薪", "unpaid"),
     ("生日", "birthday"),
@@ -133,15 +134,30 @@ def _place_ok(punch_code, codes):
     return any(shares_site(punch_code, code) for code in codes)
 
 
+def _shift_span(roster):
+    """Overall (start_text, end_text) across single-leg or multi-leg split shifts.
+
+    Handles '07:00-11:30 / TW 11:30-16:30', '07:00-11:30/TW-16:30', and
+    '11:15-14:00 / JD 14:00-15:30 / HKU 15:30-20:45'.
+    """
+    text = _text(roster)
+    matches = list(SHIFT.finditer(text))
+    if not matches:
+        return None, None
+    start_text = matches[0].group(0).split("-", 1)[0].strip()
+    end_matches = list(_SPLIT_END_TIME.finditer(text))
+    end_text = end_matches[-1].group(1).strip() if end_matches else matches[-1].group(0).split("-", 1)[1].strip()
+    return start_text, end_text
+
+
 def _departure(roster, clock_out):
     """Early minutes, overtime, and whether the clock-out is too early to trust.
 
     Used when the morning clock-in is missing but there is still a clock-out.
     """
-    match = SHIFT.search(_text(roster))
-    if not match:
+    start_text, end_text = _shift_span(roster)
+    if not start_text or not end_text:
         return 0, 0.0, False
-    start_text, end_text = match.group(0).split("-")
     start = _minutes(start_text)
     end = _minutes(end_text)
     left = _minutes(clock_out)
@@ -164,10 +180,10 @@ def _departure(roster, clock_out):
 
 def _arrival_late(roster, clock_in):
     """Minutes after the roster start. A missing clock-out does not hide this."""
-    match = SHIFT.search(_text(roster))
-    if not match:
+    start_text, _end_text = _shift_span(roster)
+    if not start_text:
         return 0
-    start = _minutes(match.group(0).split("-")[0])
+    start = _minutes(start_text)
     arrived = _minutes(clock_in)
     if start is None or arrived is None:
         return 0
@@ -176,10 +192,9 @@ def _arrival_late(roster, clock_in):
 
 def _metrics(roster, clock_in, clock_out):
     """Same lateness and overtime steps as the attendance check, using DAKA times."""
-    match = SHIFT.search(_text(roster))
-    if not match:
+    start_text, end_text = _shift_span(roster)
+    if not start_text or not end_text:
         return 0, 0, 0.0, False
-    start_text, end_text = match.group(0).split("-")
     start = _minutes(start_text)
     end = _minutes(end_text)
     arrived = _minutes(clock_in)
@@ -219,10 +234,9 @@ def roster_fit_clocks(roster, clocks, clock_in, clock_out):
         for minutes, clock in ((_minutes(clock), clock) for _kind, clock in clocks or [])
         if minutes is not None
     )
-    match = SHIFT.search(_text(roster))
-    if len(times) < 2 or not match:
+    start_text, end_text = _shift_span(roster)
+    if len(times) < 2 or not start_text or not end_text:
         return clock_in, clock_out
-    start_text, end_text = match.group(0).split("-")
     start, end = _minutes(start_text), _minutes(end_text)
     if start is None or end is None or end <= start:
         return clock_in, clock_out
@@ -275,18 +289,32 @@ def scheduled_hours(roster_cell, overtime=0, early_minutes=0):
     Overtime is already in half hours. Early leave is in minutes and is taken off
     in the same half-hour steps shown as 已補.
     """
-    total_mins = 0
-    found = False
-    for match in SHIFT.finditer(_text(roster_cell)):
-        start_s, end_s = [part.strip() for part in match.group(0).split("-")]
-        s_m = _minutes(start_s)
-        e_m = _minutes(end_s)
-        if s_m is None or e_m is None or e_m == s_m:
-            continue
-        if e_m < s_m:
-            e_m += 24 * 60
-        total_mins += (e_m - s_m)
-        found = True
+    matches = list(SHIFT.finditer(_text(roster_cell)))
+    if len(matches) == 1:
+        s_t, e_t = _shift_span(roster_cell)
+        s_m = _minutes(s_t) if s_t else None
+        e_m = _minutes(e_t) if e_t else None
+        if s_m is not None and e_m is not None and e_m != s_m:
+            if e_m < s_m:
+                e_m += 24 * 60
+            total_mins = e_m - s_m
+            found = True
+        else:
+            total_mins = 0
+            found = False
+    else:
+        total_mins = 0
+        found = False
+        for match in matches:
+            start_s, end_s = [part.strip() for part in match.group(0).split("-")]
+            s_m = _minutes(start_s)
+            e_m = _minutes(end_s)
+            if s_m is None or e_m is None or e_m == s_m:
+                continue
+            if e_m < s_m:
+                e_m += 24 * 60
+            total_mins += (e_m - s_m)
+            found = True
     if not found or total_mins <= 0:
         return ""
     total = ((total_mins + 15) // 30) / 2
@@ -352,10 +380,9 @@ def _real_early_leave(roster, clock_out, clocks):
     )
     if not has_lunch_pair:
         return 0
-    match = SHIFT.search(_text(roster))
-    if not match:
+    start_text, end_text = _shift_span(roster)
+    if not start_text or not end_text:
         return 0
-    start_text, end_text = match.group(0).split("-")
     start = _minutes(start_text)
     end = _minutes(end_text)
     left = _minutes(clock_out)
@@ -374,10 +401,9 @@ def _half_day_rest(roster):
     text = _text(roster)
     if any(word in text for word, _kind in LEAVES):
         return ""
-    match = SHIFT.search(text)
-    if not match:
+    start_text, end_text = _shift_span(text)
+    if not start_text or not end_text:
         return ""
-    start_text, end_text = match.group(0).split("-")
     start = _minutes(start_text)
     end = _minutes(end_text)
     if start is None or end is None:
@@ -400,10 +426,9 @@ def _leave_when(label, roster):
 
 
 def _shift_clock(roster, which):
-    match = SHIFT.search(_text(roster))
-    if not match:
+    start_text, end_text = _shift_span(roster)
+    if not start_text or not end_text:
         return ""
-    start_text, end_text = [part.strip() for part in match.group(0).split("-")]
     return start_text if which == "start" else end_text
 
 

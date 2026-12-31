@@ -605,7 +605,37 @@ def test_half_day_leave_with_punch_counts_as_half_day_leave():
         raise SystemExit(row.to_dict())
 
 
+def test_single_cell_multileg_split_shift_has_zero_fake_ot():
+    """A single-cell split shift like '07:00-11:30 / S2 11:30-16:30' ends at 16:30 (0h OT, not 5h OT) and is NOT half-day rest."""
+    from payroll.attendance.days import scheduled_hours
+
+    facts = _facts([
+        {"shop": "S1_Bread", "name": "BakerA", "date": "2026-12-28", "roster": "07:00-11:30 / S2 11:30-16:30", "wrong_site": 0},
+        {"shop": "S1_Bread", "name": "BakerB", "date": "2026-12-29", "roster": "07:00-11:30/S2-16:30", "wrong_site": 0},
+        {"shop": "S1_Shop", "name": "ClerkC", "date": "2026-12-31", "roster": "11:15-14:00 / S2 14:00-15:30 / S1 15:30-20:45", "wrong_site": 0},
+    ])
+    punches = {
+        "__names__": {"BakerA", "BakerB", "ClerkC"},
+        ("BakerA", "2026-12-28"): {"in": "6:51", "out": "16:30", "place": "1 S1", "code": "S1", "in_code": "S1", "out_code": "S2"},
+        ("BakerB", "2026-12-29"): {"in": "6:55", "out": "17:05", "place": "1 S1", "code": "S1", "in_code": "S1", "out_code": "S2"},
+        ("ClerkC", "2026-12-31"): {"in": "11:10", "out": "20:47", "place": "1 S1", "code": "S1", "in_code": "S1", "out_code": "S1"},
+    }
+    summaries, days = merge_days(facts, punches)
+    row_a = days[days["Name"] == "BakerA"].iloc[0]
+    row_b = days[days["Name"] == "BakerB"].iloc[0]
+    row_c = days[days["Name"] == "ClerkC"].iloc[0]
+    if float(row_a["OT"]) != 0.0 or summaries["BakerA"]["rest_days"] != 0:
+        raise SystemExit(f"BakerA split shift got fake OT or half-day rest: {row_a.to_dict()} {summaries['BakerA']}")
+    if float(row_b["OT"]) != 0.5 or summaries["BakerB"]["rest_days"] != 0:
+        raise SystemExit(f"BakerB split shift should have 0.5h OT (17:05 vs 16:30): {row_b.to_dict()}")
+    if float(row_c["OT"]) != 0.0 or summaries["ClerkC"]["rest_days"] != 0:
+        raise SystemExit(f"ClerkC 3-leg split shift got fake OT: {row_c.to_dict()}")
+    if scheduled_hours("07:00-11:30/S2-16:30", 0, 0) != "9.5":
+        raise SystemExit(f"Short split notation scheduled_hours wrong: {scheduled_hours('07:00-11:30/S2-16:30', 0, 0)}")
+
+
 def main():
+    test_single_cell_multileg_split_shift_has_zero_fake_ot()
     test_cross_shop_alias_folds_nickname_into_home_roster()
     test_cross_shop_midday_transfer_and_future_shift_not_flagged()
     test_half_day_leave_with_punch_counts_as_half_day_leave()
