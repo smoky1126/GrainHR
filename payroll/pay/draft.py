@@ -23,6 +23,18 @@ from payroll.pay.segments import (
 from payroll.staff.staff import employed_in, ensure_adjustments, ensure_pay_table, load_staff, paid_numbers
 
 
+def _load_ot_baselines():
+    """Load locked per-employee OT cutoff dates from roster.db (skipped in demo mode)."""
+    import os
+    if os.environ.get("PAYROLL_DEMO") == "1":
+        return {}
+    try:
+        from payroll.roster.store import load_ot_baselines
+        return load_ot_baselines() or {}
+    except Exception:
+        return {}
+
+
 def reprice_ids(info, draft, staff_ids):
     """Replace these rows from the attendance stored on the draft. None when that snapshot is missing.
 
@@ -67,6 +79,7 @@ def reprice_ids(info, draft, staff_ids):
     from payroll.pay.early import early_keys
     outside = no_monthly_pay()
     early_ids, early_numbers = early_keys(info)
+    ot_baselines = _load_ot_baselines()
     updated = draft.astype("object")
     for staff_id in wanted:
         people = pay_table[pay_table["staff_id"].map(_text) == staff_id]
@@ -75,6 +88,7 @@ def reprice_ids(info, draft, staff_ids):
         priced, _roster_name = price_person(
             info, book, people.iloc[0], by_number, opening, line_by_id, snapshots,
             info["days"], duplicate_ids, early_ids, early_numbers, outside,
+            ot_baselines=ot_baselines,
         )
         index = updated.index[ids == staff_id][0]
         for key, value in priced.items():
@@ -167,6 +181,7 @@ def _build_draft(info, facts, book, only_names=None):
     from payroll.pay.early import early_keys
     outside_monthly = no_monthly_pay()
     early_ids, early_numbers = early_keys(info)
+    ot_baselines = _load_ot_baselines()
     rows = []
     matched_names = set()
     kept = {}
@@ -191,6 +206,7 @@ def _build_draft(info, facts, book, only_names=None):
         row, roster_name = price_person(
             info, book, person, by_number, opening, line_by_id, summaries,
             days, duplicate_ids, early_ids, early_numbers, outside_monthly,
+            ot_baselines=ot_baselines,
         )
         if roster_name:
             matched_names.add(roster_name)

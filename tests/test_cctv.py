@@ -749,6 +749,32 @@ def test_unified_ot_and_office_late_auto_approve_and_date_aware_resurface():
         raise SystemExit(f"Expected office-late auto-approve, got: {at_off.session_state['saved']}")
 
 
+    # 6. Locked OT baseline cutoff (e.g. 2026-12-27) drops <= cutoff OT in Dec, keeps > cutoff OT, leaves Nov untouched
+    det_cut = empty_summary()
+    det_cut["ot_hours"] = 3.5
+    det_cut["ot_dates"] = [("21/12", 3.0), ("29/12", 0.5)]
+    bl_map = {"T011": {"as_of_date": "2026-12-27", "balance_hours": 3.25}}
+    row_cut, _ = price_person(
+        info, "bg", person, {"T011": record}, pd.DataFrame(), {"243-11": pd.Series(blank_adjustment(person))},
+        {"甲員工": det_cut}, 31, set(), set(), set(), set(),
+        ot_baselines=bl_map,
+    )
+    if float(row_cut["ot_hours_detected"]) != 0.5 or "21/12" in row_cut["ot_suggest"] or "29/12" not in row_cut["ot_suggest"]:
+        raise SystemExit(f"Cutoff 2026-12-27 should drop 21/12 and keep 29/12, got: {row_cut['ot_hours_detected']} {row_cut['ot_suggest']!r}")
+    # Historical Nov month must NOT be touched by a Dec 27 cutoff
+    nov_info = parse_month("2026-11")
+    det_nov = empty_summary()
+    det_nov["ot_hours"] = 2.0
+    det_nov["ot_dates"] = [("15/11", 2.0)]
+    row_nov, _ = price_person(
+        nov_info, "bg", person, {"T011": record}, pd.DataFrame(), {"243-11": pd.Series(blank_adjustment(person))},
+        {"甲員工": det_nov}, 30, set(), set(), set(), set(),
+        ot_baselines=bl_map,
+    )
+    if float(row_nov["ot_hours_detected"]) != 2.0:
+        raise SystemExit(f"Dec cutoff must not affect Nov payroll: {row_nov['ot_hours_detected']}")
+
+
 def main():
     test_zero_minute_cctv_auto_clears_review_while_deduction_stays()
     test_dashboard_auto_approve_collapsed_summary_and_new_issue_safety_net()

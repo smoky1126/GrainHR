@@ -130,6 +130,35 @@ def refuse_overtime(detected, refused):
     return detected
 
 
+def drop_overtime_on_or_before(detected, year, cutoff_iso):
+    """Drop detected OT days on or before a locked cutoff date (e.g. '2026-12-27')
+    that were already reconciled into the employee's locked OT baseline."""
+    dates = detected.get("ot_dates")
+    cutoff = str(cutoff_iso or "").strip()[:10]
+    if not cutoff or not isinstance(dates, list) or not dates:
+        return detected
+    kept, dropped = [], 0.0
+    for item in dates:
+        if isinstance(item, (list, tuple)) and len(item) >= 2:
+            stamp = _day_stamp(_text(item[0]))
+            if stamp and "/" in stamp:
+                try:
+                    d_num, m_num = (int(p) for p in stamp.split("/", 1))
+                    iso = f"{int(year):04d}-{m_num:02d}-{d_num:02d}"
+                except ValueError:
+                    iso = ""
+                if iso and iso <= cutoff:
+                    dropped += float(item[1] or 0)
+                    continue
+        kept.append(item)
+    if not dropped:
+        return detected
+    detected = dict(detected)
+    detected["ot_dates"] = kept
+    detected["ot_hours"] = max(0.0, round(float(detected.get("ot_hours") or 0) - dropped, 2))
+    return detected
+
+
 def no_overtime(detected):
     """Office staff are never paid overtime, so there is nothing to review or cover lateness with."""
     detected = dict(detected)

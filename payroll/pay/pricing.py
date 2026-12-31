@@ -26,9 +26,9 @@ from payroll.core.money import (
 from payroll.pay.notes import (
     CCTV_COVER, CCTV_UNSURE, _cctv_set_aside, _cover_ot_text, _day_order, _minute_parts,
     _sick_dates, _unpaid_dates, _worst_minutes, cctv_days, cctv_text, charge_worked, clock_review,
-    cover_outcome, cover_slip_lines, early_charges, has_unconfirmed_ot, late_charges, no_overtime,
-    office_slip_lates, parse_absence_choices, parse_cctv, parse_ot_refused, payable_late,
-    refuse_overtime, suggest_ot, worked_hour_summary,
+    cover_outcome, cover_slip_lines, drop_overtime_on_or_before, early_charges, has_unconfirmed_ot,
+    late_charges, no_overtime, office_slip_lates, parse_absence_choices, parse_cctv,
+    parse_ot_refused, payable_late, refuse_overtime, suggest_ot, worked_hour_summary,
 )
 from payroll.pay.segments import (
     MAINLAND_SHEET, _absent_memo, _annual_closing, _bonus_reason, _display_name,
@@ -318,6 +318,7 @@ def _load_detected(text):
 def price_person(
     info, book, person, by_number, opening, line_by_id, summaries,
     days, duplicate_ids, early_ids, early_numbers, outside_monthly,
+    *, ot_baselines=None,
 ):
     """One payroll row from the attendance summary and this person's adjustments."""
     from payroll.pay.early import EARLY_NOTE, include_in_month_pay
@@ -345,6 +346,11 @@ def price_person(
     detected = copy.deepcopy(raw_detected)
     if book == "admin":
         detected = no_overtime(detected)
+    elif ot_baselines and employee_no in ot_baselines:
+        bl_iso = str((ot_baselines[employee_no] or {}).get("as_of_date") or "")[:10]
+        m_start, m_end = _month_bounds(info)
+        if bl_iso and m_start.isoformat() <= bl_iso <= m_end.isoformat():
+            detected = drop_overtime_on_or_before(detected, info["year"], bl_iso)
     all_overtime = "" if left or manual_case else suggest_ot(detected)
     ot_refused = [] if left else parse_ot_refused(adj.get("ot_refused"))
     detected = refuse_overtime(detected, set(ot_refused))
