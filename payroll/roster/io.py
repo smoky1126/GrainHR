@@ -122,7 +122,27 @@ def infer_home_shop(department, group_key, position="", employee_no=""):
 
 _HISTORY_CACHE = {}
 _ACTIVE_ROSTER_CACHE = {}
-_DRIVE_STAT_TTL_S = 60.0
+_DRIVE_STAT_TTL_S = 600.0
+
+
+def _read_excel_fast(path):
+    try:
+        return pd.read_excel(path, engine="calamine")
+    except Exception:
+        return pd.read_excel(path, engine="openpyxl")
+
+
+def _ingest_facts_frame(year, month):
+    """Read `daily_facts` directly from local SQLite `ingest.db` (~4ms) when available."""
+    try:
+        from payroll.ingest import store as ingest_store
+        rev = ingest_store.revision()
+        df = ingest_store.cached_frame("facts", f"{int(year):04d}-{int(month):02d}")
+        if df is not None and len(df):
+            return rev, df
+    except Exception:
+        pass
+    return None, None
 
 
 def _is_temp_path(path):
@@ -158,34 +178,52 @@ def _facts_shop_counts(year, month, lookback=3):
     Weights recent months higher (e.g. current=3, -1=2, -2=1) so recent shop moves win.
     """
     base = payroll_home() / "months"
+    use_ingest = not _is_temp_path(base)
+    ingest_rev = ""
+    if use_ingest:
+        try:
+            from payroll.ingest import store as ingest_store
+            ingest_rev = str(ingest_store.revision() or "")
+        except Exception:
+            ingest_rev = ""
     cache_key = (str(base), year, month, lookback)
     cached = _HISTORY_CACHE.get(cache_key)
     now_t = time.monotonic()
-    if cached and not _is_temp_path(base) and (now_t - cached.get("at", 0.0)) < _DRIVE_STAT_TTL_S:
+    if cached and use_ingest and cached.get("ingest_rev") == ingest_rev and (now_t - cached.get("at", 0.0)) < _DRIVE_STAT_TTL_S:
         return cached["counts"]
 
     months = _recent_months(year, month, lookback)
     stamps = []
-    paths = []
+    sources = []
     for idx, (y, m) in enumerate(months):
-        p = base / f"{y:04d}_{m:02d}" / "_system" / "daily_facts.xlsx"
         weight = max(1, lookback - idx)
+        if use_ingest:
+            rev_f, df_f = _ingest_facts_frame(y, m)
+            if df_f is not None:
+                stamps.append(("ingest", y, m, rev_f))
+                sources.append(("df", df_f, weight))
+                continue
+        p = base / f"{y:04d}_{m:02d}" / "_system" / "daily_facts.xlsx"
         try:
             st = p.stat()
             stamps.append((str(p), st.st_mtime_ns, st.st_size))
-            paths.append((p, weight))
+            sources.append(("path", p, weight))
         except OSError:
             stamps.append((str(p), 0, 0))
     if cached and cached["stamps"] == stamps:
         cached["at"] = now_t
+        cached["ingest_rev"] = ingest_rev
         return cached["counts"]
 
     counts = {}
-    for p, weight in paths:
-        try:
-            df = pd.read_excel(p, engine="openpyxl")
-        except Exception:
-            continue
+    for kind, src, weight in sources:
+        if kind == "df":
+            df = src
+        else:
+            try:
+                df = _read_excel_fast(src)
+            except Exception:
+                continue
         if not {"name", "shop", "roster"} <= set(df.columns):
             continue
         for name_v, shop_v, roster_v in zip(df["name"], df["shop"], df["roster"]):
@@ -198,7 +236,7 @@ def _facts_shop_counts(year, month, lookback=3):
                 continue
             counts.setdefault(name, Counter())[shop] += weight
 
-    _HISTORY_CACHE[cache_key] = {"stamps": stamps, "counts": counts, "at": now_t}
+    _HISTORY_CACHE[cache_key] = {"stamps": stamps, "counts": counts, "at": now_t, "ingest_rev": ingest_rev}
     return counts
 
 
@@ -430,34 +468,52 @@ _USUAL_SHIFT_CACHE = {}
 def _facts_shift_counts(shop_code, year, month, lookback=3):
     """Weighted {raw_name: Counter({'HH:MM-HH:MM': weight})} for `shop_code` from recent daily_facts.xlsx."""
     base = payroll_home() / "months"
+    use_ingest = not _is_temp_path(base)
+    ingest_rev = ""
+    if use_ingest:
+        try:
+            from payroll.ingest import store as ingest_store
+            ingest_rev = str(ingest_store.revision() or "")
+        except Exception:
+            ingest_rev = ""
     cache_key = ("facts", str(base), shop_code, year, month, lookback)
     cached = _USUAL_SHIFT_CACHE.get(cache_key)
     now_t = time.monotonic()
-    if cached and not _is_temp_path(base) and (now_t - cached.get("at", 0.0)) < _DRIVE_STAT_TTL_S:
+    if cached and use_ingest and cached.get("ingest_rev") == ingest_rev and (now_t - cached.get("at", 0.0)) < _DRIVE_STAT_TTL_S:
         return cached["counts"]
 
     months = _recent_months(year, month, lookback)
     stamps = []
-    paths = []
+    sources = []
     for idx, (y, m) in enumerate(months):
-        p = base / f"{y:04d}_{m:02d}" / "_system" / "daily_facts.xlsx"
         weight = max(1, lookback - idx)
+        if use_ingest:
+            rev_f, df_f = _ingest_facts_frame(y, m)
+            if df_f is not None:
+                stamps.append(("ingest", y, m, rev_f))
+                sources.append(("df", df_f, weight))
+                continue
+        p = base / f"{y:04d}_{m:02d}" / "_system" / "daily_facts.xlsx"
         try:
             st_info = p.stat()
             stamps.append((str(p), st_info.st_mtime_ns, st_info.st_size))
-            paths.append((p, weight))
+            sources.append(("path", p, weight))
         except OSError:
             stamps.append((str(p), 0, 0))
     if cached and cached["stamps"] == stamps:
         cached["at"] = now_t
+        cached["ingest_rev"] = ingest_rev
         return cached["counts"]
 
     counts = {}
-    for p, weight in paths:
-        try:
-            df = pd.read_excel(p, engine="openpyxl")
-        except Exception:
-            continue
+    for kind, src, weight in sources:
+        if kind == "df":
+            df = src
+        else:
+            try:
+                df = _read_excel_fast(src)
+            except Exception:
+                continue
         if not {"name", "shop", "roster"} <= set(df.columns):
             continue
         for name_v, shop_v, roster_v in zip(df["name"], df["shop"], df["roster"]):
@@ -473,7 +529,7 @@ def _facts_shift_counts(shop_code, year, month, lookback=3):
             canon = normalize_shift_text(sm.group(1))
             counts.setdefault(name, Counter())[canon] += weight
 
-    _USUAL_SHIFT_CACHE[cache_key] = {"stamps": stamps, "counts": counts, "at": now_t}
+    _USUAL_SHIFT_CACHE[cache_key] = {"stamps": stamps, "counts": counts, "at": now_t, "ingest_rev": ingest_rev}
     return counts
 
 

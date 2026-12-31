@@ -61,7 +61,23 @@ _HOLIDAY_NAMES = {
 }
 _XLSX_CACHE = {}
 _DRIVE_CACHE = {}
-_DRIVE_TTL_S = 60.0
+_DRIVE_TTL_S = 600.0
+
+
+def _read_excel_fast(path):
+    """Read Excel with Rust calamine (~4-10x faster than openpyxl), falling back safely."""
+    try:
+        return pd.read_excel(path, engine="calamine")
+    except Exception:
+        return pd.read_excel(path, engine="openpyxl")
+
+
+def _ingest_revision():
+    try:
+        from payroll.ingest import store as ingest_store
+        return str(ingest_store.revision() or "")
+    except Exception:
+        return ""
 
 
 def _is_temp_dir(path):
@@ -186,24 +202,13 @@ def _parse_roster_xlsx(path, shop_code, pool="retail"):
     return rows_out
 
 
-def _parse_daily_facts_xlsx(path, pool="retail"):
-    """Read raw shift rows from one months/YYYY_MM/_system/daily_facts.xlsx."""
-    stamp = ("daily_facts", str(pool or ""), *_file_stamp(path))
-    cached = _XLSX_CACHE.get(stamp)
-    if cached is not None:
-        return cached
-
+def _parse_daily_facts_frame(df, pool="retail"):
+    """Extract shift rows from a daily_facts DataFrame (from local ingest.db or Excel)."""
     rows_out = []
-    try:
-        df = pd.read_excel(path, engine="openpyxl")
-    except Exception:
-        _XLSX_CACHE[stamp] = rows_out
+    if df is None or getattr(df, "empty", True):
         return rows_out
-
     if not {"date", "name", "shop", "roster"} <= set(df.columns):
-        _XLSX_CACHE[stamp] = rows_out
         return rows_out
-
     for d_val, name_v, shop_v, roster_v in zip(df["date"], df["name"], df["shop"], df["roster"]):
         d = _as_date(d_val)
         name = str(name_v or "").strip()
@@ -218,19 +223,116 @@ def _parse_daily_facts_xlsx(path, pool="retail"):
             stxt, scode = roster, shop
         if stxt:
             rows_out.append((name, d.isoformat(), scode or shop, stxt, ssplit, send))
+    return rows_out
 
+
+def _parse_daily_facts_xlsx(path, pool="retail"):
+    """Read raw shift rows from one months/YYYY_MM/_system/daily_facts.xlsx (calamine-accelerated)."""
+    stamp = ("daily_facts", str(pool or ""), *_file_stamp(path))
+    cached = _XLSX_CACHE.get(stamp)
+    if cached is not None:
+        return cached
+    try:
+        df = _read_excel_fast(path)
+    except Exception:
+        _XLSX_CACHE[stamp] = []
+        return []
+    rows_out = _parse_daily_facts_frame(df, pool=pool)
     _XLSX_CACHE[stamp] = rows_out
     return rows_out
 
 
-def load_historical_shifts(people, *, pool="retail", up_to_date=None):
+def _month_facts_rows(base, year, month, pool="retail"):
+    """Load one month's parsed daily_facts shift rows: local SQLite `ingest.db` (~4ms) first, Drive Excel fallback."""
+    ym_dash = f"{int(year):04d}-{int(month):02d}"
+    use_ingest = not _is_temp_dir(base)
+    now_t = time.monotonic()
+    if use_ingest:
+        rev = _ingest_revision()
+        ckey = ("month_facts", str(base), ym_dash, str(pool or ""))
+        cached = _DRIVE_CACHE.get(ckey)
+        if cached and cached.get("rev") == rev and (now_t - cached["at"]) < _DRIVE_TTL_S:
+            return cached["rows"]
+        try:
+            from payroll.ingest import store as ingest_store
+            df = ingest_store.cached_frame("facts", ym_dash)
+            if df is not None and len(df):
+                rows = _parse_daily_facts_frame(df, pool=pool)
+                _DRIVE_CACHE[ckey] = {"at": now_t, "rev": rev, "rows": rows}
+                return rows
+        except Exception:
+            pass
+    facts = base / "months" / f"{int(year):04d}_{int(month):02d}" / "_system" / "daily_facts.xlsx"
+    if not facts.is_file():
+        if use_ingest:
+            _DRIVE_CACHE[("month_facts", str(base), ym_dash, str(pool or ""))] = {
+                "at": now_t, "rev": _ingest_revision(), "rows": [],
+            }
+        return []
+    rows = _parse_daily_facts_xlsx(facts, pool=pool)
+    if use_ingest:
+        _DRIVE_CACHE[("month_facts", str(base), ym_dash, str(pool or ""))] = {
+            "at": now_t, "rev": _ingest_revision(), "rows": rows,
+        }
+    return rows
+
+
+def _roster_history_rows(base, pool="retail"):
+    """Cached raw rows from optional data/roster_history/<shop>/*.xlsx (skips Drive scan when empty)."""
+    use_cache = not _is_temp_dir(base)
+    ckey = ("roster_history_raw", str(base), str(pool or ""))
+    now_t = time.monotonic()
+    cached = _DRIVE_CACHE.get(ckey)
+    if use_cache and cached and (now_t - cached["at"]) < _DRIVE_TTL_S:
+        return cached["rows"]
+    rows_out = []
+    hist_root = base / "roster_history"
+    if hist_root.is_dir():
+        for shop_dir in sorted(hist_root.iterdir()):
+            if not shop_dir.is_dir():
+                continue
+            shop_code = shop_dir.name
+            if pool and pool_for_shop(shop_code) != pool:
+                continue
+            for xlsx in sorted(shop_dir.glob("*.xlsx")):
+                if xlsx.name.startswith("~$"):
+                    continue
+                rows_out.extend(_parse_roster_xlsx(xlsx, shop_code, pool=pool))
+    if use_cache:
+        _DRIVE_CACHE[ckey] = {"at": now_t, "rows": rows_out}
+    return rows_out
+
+
+def _available_fact_months(base):
+    """Cached sorted list of (year, month) present under months/YYYY_MM/."""
+    use_cache = not _is_temp_dir(base)
+    ckey = ("months_list", str(base))
+    now_t = time.monotonic()
+    cached = _DRIVE_CACHE.get(ckey)
+    if use_cache and cached and (now_t - cached["at"]) < _DRIVE_TTL_S:
+        return cached["yms"]
+    yms = []
+    months_dir = base / "months"
+    if months_dir.is_dir():
+        for mdir in sorted(months_dir.iterdir()):
+            nm = mdir.name
+            if len(nm) == 7 and nm[4] == "_" and nm[:4].isdigit() and nm[5:].isdigit():
+                yms.append((int(nm[:4]), int(nm[5:])))
+    if use_cache:
+        _DRIVE_CACHE[ckey] = {"at": now_t, "yms": yms}
+    return yms
+
+
+def load_historical_shifts(people, *, pool="retail", from_date=None, up_to_date=None):
     """Load merged historical shifts keyed by (employee_no, iso_date).
 
-    Priority: roster.db > months/YYYY_MM/_system/daily_facts.xlsx > roster_history/ & roster_inbox/.
-    Only active staff in `people` are mapped.
+    Priority: roster.db > ingest.db / months/YYYY_MM/_system/daily_facts.xlsx > roster_history/.
+    Pass `from_date` whenever only recent months are needed (e.g. after last closing balance)
+    so older closed months are never scanned.
     """
     base = payroll_home()
     aliases = name_aliases()
+    from_iso = from_date.isoformat() if isinstance(from_date, date) else (str(from_date)[:10] if from_date else None)
     cutoff = up_to_date.isoformat() if isinstance(up_to_date, date) else (str(up_to_date)[:10] if up_to_date else None)
     pool_people = [p for p in people if not pool or p.get("pool") == pool]
     name_cache = {}
@@ -293,65 +395,55 @@ def load_historical_shifts(people, *, pool="retail", up_to_date=None):
             "source": source_name,
         }
 
-    # 1 & 2. Drive-backed historical Excel sources (roster_history/ + months/*/daily_facts.xlsx)
-    # Cached for 60s on mounted Drive paths so inline roster edits never re-stat/parse old Excel files!
-    people_sig = tuple(
-        (str(p.get("employee_no") or ""), str(p.get("name_zh") or ""), str(p.get("roster_name") or ""), str(p.get("roster_hint") or ""))
-        for p in pool_people
-    )
-    aliases_sig = tuple(sorted((str(k), str(v)) for k, v in (aliases or {}).items()))
-    drive_cache_key = ("hist_drive", str(base), str(pool or ""), str(cutoff or ""), people_sig, aliases_sig)
-    now_t = time.monotonic()
-    drive_cached = _DRIVE_CACHE.get(drive_cache_key)
-    if drive_cached and not _is_temp_dir(base) and (now_t - drive_cached["at"]) < _DRIVE_TTL_S:
-        merged = {k: dict(v) for k, v in drive_cached["merged"].items()}
+    # 1. Optional legacy data/roster_history/<shop>/*.xlsx (cached; skipped in <0.1ms when empty)
+    for raw_name, iso, scode, stxt, ssplit, send in _roster_history_rows(base, pool=pool):
+        if from_iso and iso < from_iso:
+            continue
+        if cutoff and iso > cutoff:
+            continue
+        emp = _resolve_emp(raw_name)
+        if not emp:
+            continue
+        _store_same_source(emp, iso, scode, stxt, ssplit, send, "roster_history")
+
+    # 2. Month-scoped daily_facts (local SQLite ingest.db first ~4ms, Drive calamine fallback)
+    if from_iso and cutoff:
+        try:
+            start_ym = (int(from_iso[:4]), int(from_iso[5:7]))
+            end_ym_q = (int(cutoff[:4]), int(cutoff[5:7]))
+            target_yms = list(_iter_months(start_ym, end_ym_q))
+        except ValueError:
+            target_yms = _available_fact_months(base)
     else:
-        # 1. Lowest priority: optional data/roster_history/<shop>/*.xlsx (2025 & 2026 exports)
-        hist_root = base / "roster_history"
-        if hist_root.is_dir():
-            for shop_dir in sorted(hist_root.iterdir()):
-                if not shop_dir.is_dir():
-                    continue
-                shop_code = shop_dir.name
-                if pool and pool_for_shop(shop_code) != pool:
-                    continue
-                for xlsx in sorted(shop_dir.glob("*.xlsx")):
-                    if xlsx.name.startswith("~$"):
-                        continue
-                    for raw_name, iso, scode, stxt, ssplit, send in _parse_roster_xlsx(xlsx, shop_code, pool=pool):
-                        if cutoff and iso > cutoff:
-                            continue
-                        emp = _resolve_emp(raw_name)
-                        if not emp:
-                            continue
-                        _store_same_source(emp, iso, scode, stxt, ssplit, send, "roster_history")
+        target_yms = _available_fact_months(base)
+        if from_iso:
+            try:
+                s_ym = (int(from_iso[:4]), int(from_iso[5:7]))
+                target_yms = [ym for ym in target_yms if ym >= s_ym]
+            except ValueError:
+                pass
+        if cutoff:
+            try:
+                e_ym = (int(cutoff[:4]), int(cutoff[5:7]))
+                target_yms = [ym for ym in target_yms if ym <= e_ym]
+            except ValueError:
+                pass
 
-        # 2. Medium priority: months/YYYY_MM/_system/daily_facts.xlsx
-        months_dir = base / "months"
-        if months_dir.is_dir():
-            for mdir in sorted(months_dir.iterdir()):
-                facts = mdir / "_system" / "daily_facts.xlsx"
-                if not facts.is_file():
-                    continue
-                for raw_name, iso, scode, stxt, ssplit, send in _parse_daily_facts_xlsx(facts, pool=pool):
-                    if cutoff and iso > cutoff:
-                        continue
-                    emp = _resolve_emp(raw_name)
-                    if not emp:
-                        continue
-                    _store_same_source(emp, iso, scode, stxt, ssplit, send, "daily_facts")
-
-        if not _is_temp_dir(base):
-            if len(_DRIVE_CACHE) >= 128:
-                _DRIVE_CACHE.clear()
-            _DRIVE_CACHE[drive_cache_key] = {
-                "at": now_t,
-                "merged": {k: dict(v) for k, v in merged.items()},
-            }
+    for y, m in target_yms:
+        for raw_name, iso, scode, stxt, ssplit, send in _month_facts_rows(base, y, m, pool=pool):
+            if from_iso and iso < from_iso:
+                continue
+            if cutoff and iso > cutoff:
+                continue
+            emp = _resolve_emp(raw_name)
+            if not emp:
+                continue
+            _store_same_source(emp, iso, scode, stxt, ssplit, send, "daily_facts")
 
     # 3. Highest priority: local SQLite roster.db (always read live — ~3ms!)
+    db_start = from_iso or "2020-01-01"
     db_end = cutoff or "2099-12-31"
-    for row in load_shifts("2020-01-01", db_end, pool=pool):
+    for row in load_shifts(db_start, db_end, pool=pool):
         emp = str(row.get("employee_no") or "").strip()
         iso = str(row.get("work_date") or "").strip()[:10]
         if not emp or not iso:
@@ -407,7 +499,7 @@ def _paid_out_ot_in_month(year, month):
         _DRIVE_CACHE[ckey] = {"at": now_t, "stamp": stamp, "value": {}}
         return {}
     try:
-        df = pd.read_excel(path, engine="openpyxl")
+        df = _read_excel_fast(path)
     except Exception:
         return {}
     out = {}
@@ -441,7 +533,7 @@ def _cached_pay_meta(book="bg"):
     pay_meta = {}
     if pt_path.is_file():
         try:
-            pt_df = pd.read_excel(pt_path, engine="openpyxl")
+            pt_df = _read_excel_fast(pt_path)
             for _, r in pt_df.iterrows():
                 emp = _text(r.get("employee_no"))
                 if emp:
@@ -470,7 +562,7 @@ def _cached_close_rows(book, before_ym):
     close_rows = {}
     if close_path and close_path.is_file():
         try:
-            cdf = pd.read_excel(close_path, engine="openpyxl")
+            cdf = _read_excel_fast(close_path)
             for _, r in cdf.iterrows():
                 emp = _text(r.get("employee_no"))
                 if emp:
@@ -500,51 +592,84 @@ def _mins_to_hhmm(mins):
     return f"{int(mins) // 60:02d}:{int(mins) % 60:02d}"
 
 
+def _index_daka_raw(raw):
+    by_zh = defaultdict(dict)
+    by_exact = defaultdict(dict)
+    for key, rec in (raw or {}).items():
+        if not isinstance(key, tuple) or len(key) != 2 or not isinstance(rec, dict):
+            continue
+        nm, iso = str(key[0] or "").strip(), str(key[1] or "").strip()[:10]
+        if not nm or not iso:
+            continue
+        by_exact[nm.lower()][iso] = rec
+        zh = chinese(nm)
+        if zh:
+            by_zh[zh][iso] = rec
+    return dict(by_zh), dict(by_exact)
+
+
 def _cached_daka_month(y, m):
+    """Load & pre-index one month's DAKA punches: local SQLite ingest.db first, daka.csv fallback."""
     from payroll.attendance.daka import load_daka
 
     base = payroll_home()
-    daka_path = base / "months" / f"{int(y):04d}_{int(m):02d}" / "daka.csv"
-    ckey = ("daka_month", str(daka_path))
+    ym_dash = f"{int(y):04d}-{int(m):02d}"
+    use_ingest = not _is_temp_dir(base)
     now_t = time.monotonic()
+
+    if use_ingest:
+        rev = _ingest_revision()
+        ckey_i = ("daka_idx_ingest", str(base), ym_dash)
+        cached_i = _DRIVE_CACHE.get(ckey_i)
+        if cached_i and cached_i.get("rev") == rev and (now_t - cached_i["at"]) < _DRIVE_TTL_S:
+            return cached_i["loaded"], cached_i["by_zh"], cached_i["by_exact"]
+        try:
+            from payroll.ingest import store as ingest_store
+            raw_i = ingest_store.punches_for(ym_dash)
+            if raw_i:
+                by_zh, by_exact = _index_daka_raw(raw_i)
+                _DRIVE_CACHE[ckey_i] = {
+                    "at": now_t, "rev": rev, "loaded": True, "by_zh": by_zh, "by_exact": by_exact,
+                }
+                return True, by_zh, by_exact
+        except Exception:
+            pass
+
+    daka_path = base / "months" / f"{int(y):04d}_{int(m):02d}" / "daka.csv"
+    ckey = ("daka_idx_csv", str(daka_path))
     cached = _DRIVE_CACHE.get(ckey)
-    if cached and not _is_temp_dir(base) and (now_t - cached["at"]) < _DRIVE_TTL_S:
-        return cached["loaded"], cached["raw"]
+    if cached and use_ingest and (now_t - cached["at"]) < _DRIVE_TTL_S:
+        return cached["loaded"], cached["by_zh"], cached["by_exact"]
     stamp = _file_stamp(daka_path)
     if cached and cached.get("stamp") == stamp:
         cached["at"] = now_t
-        return cached["loaded"], cached["raw"]
+        return cached["loaded"], cached["by_zh"], cached["by_exact"]
     if not daka_path.is_file():
-        _DRIVE_CACHE[ckey] = {"at": now_t, "stamp": stamp, "loaded": False, "raw": None}
-        return False, None
+        _DRIVE_CACHE[ckey] = {"at": now_t, "stamp": stamp, "loaded": False, "by_zh": {}, "by_exact": {}}
+        return False, {}, {}
     try:
         raw = load_daka(daka_path)
     except Exception:
-        return False, None
-    _DRIVE_CACHE[ckey] = {"at": now_t, "stamp": stamp, "loaded": True, "raw": raw}
-    return True, raw
+        return False, {}, {}
+    by_zh, by_exact = _index_daka_raw(raw)
+    _DRIVE_CACHE[ckey] = {"at": now_t, "stamp": stamp, "loaded": True, "by_zh": by_zh, "by_exact": by_exact}
+    return True, by_zh, by_exact
 
 
 def _load_daka_for_months(ym_list):
-    """Load DAKA punches for a set of (year, month) tuples indexed by chinese(name) and lower(name)."""
+    """Load pre-indexed DAKA punches for a set of (year, month) tuples (~0.1ms warm)."""
     by_zh = defaultdict(dict)
     by_exact = defaultdict(dict)
     loaded_months = set()
     for y, m in sorted(set(ym_list)):
-        loaded, raw = _cached_daka_month(y, m)
+        loaded, m_zh, m_exact = _cached_daka_month(y, m)
         if not loaded:
             continue
         loaded_months.add((int(y), int(m)))
-        for key, rec in (raw or {}).items():
-            if not isinstance(key, tuple) or len(key) != 2 or not isinstance(rec, dict):
-                continue
-            nm, iso = str(key[0] or "").strip(), str(key[1] or "").strip()[:10]
-            if not nm or not iso:
-                continue
-            by_exact[nm.lower()][iso] = rec
-            zh = chinese(nm)
-            if zh:
-                by_zh[zh][iso] = rec
+        for zh, days_map in m_zh.items():
+            by_zh[zh].update(days_map)
+        for nm, days_map in m_exact.items():
+            by_exact[nm].update(days_map)
     return {"by_zh": by_zh, "by_exact": by_exact, "loaded_months": loaded_months}
 
 
@@ -842,15 +967,28 @@ def compute_retail_balances(
     pay_meta = _cached_pay_meta("bg")
     close_ym, close_rows = _cached_close_rows("bg", primary_ym)
 
-    if rules_by_shop is None:
-        rules_by_shop = load_shop_rules(pool)
-    if historical_shifts is None:
-        historical_shifts = load_historical_shifts(people, pool=pool, up_to_date=week_start - timedelta(days=1))
-
     manual_ot = load_ot_adjustments()
     ot_baselines = load_ot_baselines()
     day_overrides = load_ot_day_overrides()
     aliases = name_aliases()
+
+    # Months to roll forward from close_ym+1 through primary_ym (only load history from this month onward!)
+    roll_start = _next_ym(*close_ym) if close_ym else primary_ym
+    months_to_roll = list(_iter_months(roll_start, primary_ym))
+
+    if rules_by_shop is None:
+        rules_by_shop = load_shop_rules(pool)
+    if historical_shifts is None:
+        hist_from = date(roll_start[0], roll_start[1], 1).isoformat()
+        earliest_bl = min(
+            (str(b.get("as_of_date") or "")[:10] for b in ot_baselines.values() if b.get("as_of_date")),
+            default="",
+        )
+        if earliest_bl and earliest_bl < hist_from:
+            hist_from = earliest_bl
+        historical_shifts = load_historical_shifts(
+            people, pool=pool, from_date=hist_from, up_to_date=week_start - timedelta(days=1)
+        )
 
     # Also load current target week's shifts from roster.db for full audit ledger view
     wk_db_shifts = {}
@@ -875,9 +1013,6 @@ def compute_retail_balances(
             continue
         shifts_by_emp_ym[(emp, y, m)].append(row)
 
-    # Months to roll forward from close_ym+1 through primary_ym (and end_ym for DAKA)
-    roll_start = _next_ym(*close_ym) if close_ym else primary_ym
-    months_to_roll = list(_iter_months(roll_start, primary_ym))
     daka_months = set(months_to_roll) | {primary_ym, end_ym}
     if daka_index is None:
         daka_index = _load_daka_for_months(daka_months)
