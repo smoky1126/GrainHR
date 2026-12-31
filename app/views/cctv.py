@@ -137,8 +137,35 @@ def companion_early_rows(early_text, late_flags, early_flags, early_marks):
     return rows
 
 
-def editor(booked, row, prefix, readonly, days=None, has_ot=False):
-    """One minute box per flagged day. Returns True after a save."""
+def can_auto_approve_after_dashboard(row, *, remaining_cctv=False, remaining_absence=False):
+    """True when solving a dashboard check leaves zero pending payroll decisions for this person."""
+    if remaining_cctv or remaining_absence:
+        return False
+    if _text(row.get("office_late_pending")):
+        return False
+    if _text(row.get("ot_suggest")) and not _text(row.get("ot_text")):
+        return False
+    if "已累積，未發放" in _text(row.get("review")):
+        return False
+    return True
+
+
+def _format_cctv_answer(minutes, part, word):
+    from payroll.pay.payroll import CCTV_COVER, CCTV_UNSURE
+
+    if minutes is None:
+        return "未看"
+    if minutes == CCTV_UNSURE:
+        return "不確定（不印糧單）"
+    if minutes == CCTV_COVER:
+        return "補鐘（不扣薪）"
+    if minutes == 0:
+        return f"準時{part}"
+    return f"{word} {minutes} 分鐘"
+
+
+def editor(booked, row, prefix, readonly, days=None, has_ot=False, *, auto_approve=False):
+    """One minute box per flagged day. Collapses into a 1-line editable summary once all days are answered."""
     from payroll.pay.payroll import CCTV_COVER, CCTV_UNSURE, cctv_days, cctv_text, parse_cctv
 
     groups = [
@@ -164,75 +191,90 @@ def editor(booked, row, prefix, readonly, days=None, has_ot=False):
     staff_id = _text(row.get("staff_id"))
     facts = day_facts(days)
     gaps = real_gaps(days)
-    hdr = st.columns([3.0, 1.0], vertical_alignment="center")
-    hdr[0].markdown("**CCTV 核對**")
-    with hdr[1]:
-        with st.container(horizontal=True, horizontal_alignment="right"):
-            with st.popover("說明", icon=":material/help:"):
-                st.caption(INTRO)
+    all_answered = all(
+        stored.get(label) is not None
+        for (_kind, flagged, stored) in groups
+        for label, _shown in flagged
+    )
+
     if readonly or not staff_id:
+        st.markdown("**CCTV 核對**")
         for (_flag, _field, part, word, _hint), flagged, stored in groups:
             for label, shown in flagged:
-                minutes = stored.get(label)
-                if minutes is None:
-                    answer = "未看"
-                elif minutes == CCTV_UNSURE:
-                    answer = "不確定，不印糧單"
-                elif minutes == CCTV_COVER:
-                    answer = "補鐘，不扣薪、不印糧單"
-                elif minutes == 0:
-                    answer = f"準時{part}"
-                else:
-                    answer = f"{word} {minutes} 分鐘"
+                answer = _format_cctv_answer(stored.get(label), part, word)
                 st.caption(f"{label} {part}：{facts.get(label) or shown} → {answer}")
         return False
-    values = {}
+
     extra_labels = {label for label, _shown in extra_early}
-    with st.form(f"cctv-form-{prefix}", border=True):
-        for (_flag, field, part, word, hint), flagged, stored in groups:
-            standard = [item for item in flagged if item[0] not in extra_labels]
-            added = [item for item in flagged if item[0] in extra_labels]
 
-            def draw(items, allow_cover):
-                for label, shown in items:
-                    saved_minutes = stored.get(label)
-                    unsure = saved_minutes == CCTV_UNSURE
-                    covered = saved_minutes == CCTV_COVER
-                    gap = gaps.get(label)
-                    detail = facts.get(label) or shown
-                    st.markdown(f"**{label} {part}** · {detail}")
-                    cols = st.columns([1.25, 0.9, 0.9, 1.45], vertical_alignment="bottom")
-                    values[(field, label)] = cols[0].number_input(
-                        f"實際{word}分鐘",
-                        min_value=0, step=1, value=None if unsure or covered else saved_minutes,
-                        placeholder="0 = 準時", key=f"cctv-{prefix}-{field}-{label}",
-                    )
-                    values[(field, label, "unsure")] = cols[1].checkbox(
-                        "不確定", value=unsure, key=f"cctv-unsure-{prefix}-{field}-{label}",
-                    )
-                    if allow_cover and (has_ot or covered):
-                        values[(field, label, "cover")] = cols[2].checkbox(
-                            "補鐘", value=covered, disabled=not has_ot,
-                            key=f"cctv-cover-{prefix}-{field}-{label}",
-                        )
-                    side = None if gap is None else (gap[0] if field == "cctv_late" else gap[1])
-                    if side is not None:
-                        values[(field, label, "punch")] = cols[3].checkbox(
-                            _punch_caption(word, side), value=False,
-                            key=f"cctv-punch-{prefix}-{field}-{label}",
-                        )
+    def _render_form():
+        values = {}
+        with st.form(f"cctv-form-{prefix}", border=True):
+            for (_flag, field, part, word, hint), flagged, stored in groups:
+                standard = [item for item in flagged if item[0] not in extra_labels]
+                added = [item for item in flagged if item[0] in extra_labels]
 
-            if standard:
-                st.caption(hint)
-                draw(standard, True)
-            if added:
-                st.caption("上面的早退沒有勾補鐘，這裡確認當日早退：")
-                draw(added, False)
-        saved = st.form_submit_button("儲存 CCTV 核對", type="primary")
+                def draw(items, allow_cover):
+                    for label, shown in items:
+                        saved_minutes = stored.get(label)
+                        unsure = saved_minutes == CCTV_UNSURE
+                        covered = saved_minutes == CCTV_COVER
+                        gap = gaps.get(label)
+                        detail = facts.get(label) or shown
+                        st.markdown(f"**{label} {part}** · {detail}")
+                        cols = st.columns([1.25, 0.9, 0.9, 1.45], vertical_alignment="bottom")
+                        values[(field, label)] = cols[0].number_input(
+                            f"實際{word}分鐘",
+                            min_value=0, step=1, value=None if unsure or covered else saved_minutes,
+                            placeholder="0 = 準時", key=f"cctv-{prefix}-{field}-{label}",
+                        )
+                        values[(field, label, "unsure")] = cols[1].checkbox(
+                            "不確定", value=unsure, key=f"cctv-unsure-{prefix}-{field}-{label}",
+                        )
+                        if allow_cover and (has_ot or covered):
+                            values[(field, label, "cover")] = cols[2].checkbox(
+                                "補鐘", value=covered, disabled=not has_ot,
+                                key=f"cctv-cover-{prefix}-{field}-{label}",
+                            )
+                        side = None if gap is None else (gap[0] if field == "cctv_late" else gap[1])
+                        if side is not None:
+                            values[(field, label, "punch")] = cols[3].checkbox(
+                                _punch_caption(word, side), value=False,
+                                key=f"cctv-punch-{prefix}-{field}-{label}",
+                            )
+
+                if standard:
+                    st.caption(hint)
+                    draw(standard, True)
+                if added:
+                    st.caption("上面的早退沒有勾補鐘，這裡確認當日早退：")
+                    draw(added, False)
+            saved = st.form_submit_button("儲存 CCTV 核對", type="primary")
+        return values, saved
+
+    if all_answered:
+        summary_bits = [
+            f"{label}{part}：{_format_cctv_answer(stored.get(label), part, word)}"
+            for (_flag, _field, part, word, _hint), flagged, stored in groups
+            for label, _shown in flagged
+        ]
+        st.markdown(f"**CCTV 核對** · :green-badge[已核對]  \n{' · '.join(summary_bits)}")
+        with st.expander("修改 CCTV 核對", icon=":material/edit:", expanded=False):
+            values, saved = _render_form()
+    else:
+        hdr = st.columns([3.0, 1.0], vertical_alignment="center")
+        hdr[0].markdown("**CCTV 核對**")
+        with hdr[1]:
+            with st.container(horizontal=True, horizontal_alignment="right"):
+                with st.popover("說明", icon=":material/help:"):
+                    st.caption(INTRO)
+        values, saved = _render_form()
+
     if not saved:
         return False
     changes = {}
-    for (_flag, field, _part, _word, _hint), _flagged, stored in groups:
+    remaining_cctv = False
+    for (_flag, field, _part, _word, _hint), flagged, stored in groups:
         merged = dict(stored)
         for key, value in values.items():
             if len(key) != 2 or key[0] != field:
@@ -250,15 +292,27 @@ def editor(booked, row, prefix, readonly, days=None, has_ot=False):
                 merged.pop(label, None)
             else:
                 merged[label] = int(value)
+        if any(merged.get(lbl) is None for lbl, _sh in flagged):
+            remaining_cctv = True
         changes[field] = cctv_text(merged)
     if all(changes[field] == cctv_text(stored) for (_flag, field, *_rest), _flagged, stored in groups):
         st.warning(NOTHING_ENTERED)
         return False
+    did_auto_approve = False
+    if auto_approve and can_auto_approve_after_dashboard(
+        row,
+        remaining_cctv=remaining_cctv,
+        remaining_absence=bool(_text(row.get("absence_pending"))),
+    ):
+        changes["approved"] = "Y"
+        did_auto_approve = True
     from payroll.pay.review import save_one
     with st.spinner("儲存中…"):
         rebuilt = save_one(booked, staff_id, changes)
     st.session_state["dirty"] = True
-    if rebuilt is False:
+    if did_auto_approve:
+        st.toast("已儲存 CCTV 核對並自動批准（無需再到「審核」重複確認，隨時可於「審核」修改）。")
+    elif rebuilt is False:
         st.toast("已儲存 CCTV 核對。系統正在更新考勤，扣薪金額會在一兩分鐘內更新。")
     else:
         st.toast("已儲存 CCTV 核對")
@@ -366,20 +420,21 @@ def _open_months(today):
 
 @st.fragment
 def home_panel():
-    """This calendar month's unchecked punches, oldest first, with the boxes to answer them.
+    """This calendar month's unchecked daily items (CCTV + no-punch absences), oldest first.
 
-    CCTV footage is overwritten after a while, so these are checked daily from
-    the first page. Earlier months are finished from 審核. A save redraws only
-    this panel, not the attendance board below it.
+    Solving an item here auto-approves the staff member if they have no other pending
+    payroll decisions (so 審核 never asks again), while keeping everything editable in 審核.
     """
     from datetime import date
 
     from app.access import books as visible_books
+    from app.views.absence import editor as absence_editor, saved_absence_marks
     from payroll.core.config import book_info, parse_month
     from payroll.ingest.store import get_frame
 
     today = date.today()
-    waiting = []
+    waiting_cctv = []
+    waiting_abs = []
     for key in _open_months(today):
         try:
             info = parse_month(key)
@@ -387,54 +442,102 @@ def home_panel():
             continue
         year = int(key[:4])
         for book in visible_books():
-            if book == "admin":
-                continue
             draft = get_frame("draft", key, book)
-            if draft is None or "cctv_pending" not in draft.columns:
+            if draft is None or not len(draft):
                 continue
-            rows = draft[draft["cctv_pending"].map(_text).ne("")]
-            if "pay_this" in rows.columns:
-                rows = rows[rows["pay_this"].astype(bool)]
-            saved = _saved_marks(book_info(info, book)) if len(rows) else {}
-            for _, row in rows.iterrows():
-                labels = [part for part in _text(row.get("cctv_pending")).split("、") if part]
-                staff_id = _text(row.get("staff_id"))
-                late_marks, early_marks = saved.get(staff_id, ({}, {}))
-                labels = unanswered(labels, late_marks, early_marks)
-                if not labels:
-                    continue
-                if staff_id in saved:
-                    from payroll.pay.payroll import cctv_text
-                    row = row.copy()
-                    row["cctv_late"] = cctv_text(late_marks)
-                    row["cctv_early"] = cctv_text(early_marks)
-                oldest = max((_age(_first_label(label), today, year) for label in labels), default=0)
-                waiting.append((oldest, key, info, book, row, labels))
-    if not waiting:
+            booked = book_info(info, book)
+            # 1. CCTV checks (shop & production books only)
+            if book != "admin" and "cctv_pending" in draft.columns:
+                rows = draft[draft["cctv_pending"].map(_text).ne("")]
+                if "pay_this" in rows.columns:
+                    rows = rows[rows["pay_this"].astype(bool)]
+                saved = _saved_marks(booked) if len(rows) else {}
+                for _, row in rows.iterrows():
+                    labels = [part for part in _text(row.get("cctv_pending")).split("、") if part]
+                    staff_id = _text(row.get("staff_id"))
+                    late_marks, early_marks = saved.get(staff_id, ({}, {}))
+                    labels = unanswered(labels, late_marks, early_marks)
+                    if not labels:
+                        continue
+                    if staff_id in saved:
+                        from payroll.pay.payroll import cctv_text
+                        row = row.copy()
+                        row["cctv_late"] = cctv_text(late_marks)
+                        row["cctv_early"] = cctv_text(early_marks)
+                    oldest = max((_age(_first_label(label), today, year) for label in labels), default=0)
+                    waiting_cctv.append((oldest, key, info, book, row, labels))
+
+            # 2. Scheduled shift with zero punches (absence_pending — all visible books)
+            if "absence_pending" in draft.columns:
+                a_rows = draft[draft["absence_pending"].map(_text).ne("")]
+                if "pay_this" in a_rows.columns:
+                    a_rows = a_rows[a_rows["pay_this"].astype(bool)]
+                saved_abs = saved_absence_marks(booked) if len(a_rows) else {}
+                for _, row in a_rows.iterrows():
+                    labels = [
+                        part for part in _text(row.get("absence_pending")).split("、")
+                        if part and part.lower() != "nan"
+                    ]
+                    staff_id = _text(row.get("staff_id"))
+                    done_map = saved_abs.get(staff_id, {})
+                    labels = [lbl for lbl in labels if lbl not in done_map]
+                    if not labels:
+                        continue
+                    oldest = max((_age(_first_label(label), today, year) for label in labels), default=0)
+                    waiting_abs.append((oldest, key, info, book, row, labels))
+
+    if not waiting_cctv and not waiting_abs:
         return
+
     with st.container(border=True):
-        st.markdown(f"**CCTV 核對** · {today.month}月")
-        waiting.sort(key=lambda item: -item[0])
-        count = sum(len(item[5]) for item in waiting)
-        st.warning(
-            f"本月有 {len(waiting)} 人共 {count} 次打卡可疑（沒有打卡，或打卡時間不合理），要看 CCTV。"
-            f"最舊的已經 {waiting[0][0]} 日。CCTV 錄影會被覆蓋，請盡快核對，填實際遲到或早走分鐘。"
-        )
-        from payroll.ingest.store import cached_frame
-        frames = {}
-        for oldest, key, info, book, row, labels in waiting:
-            name = _text(row.get("slip_name"))
-            staff_id = _text(row.get("staff_id"))
-            prefix = f"home-{key}-{book}-{staff_id}"
-            st.markdown(f"**{name}** · {'、'.join(labels)} · {oldest} 日前")
-            if not st.toggle("核對", key=f"{OPEN_PREFIX}{prefix}"):
-                continue
-            if key not in frames:
-                frames[key] = cached_frame("days", key)
-            days = frames[key]
-            roster_name = _text(row.get("roster_name"))
-            own = None
-            if days is not None and roster_name and "Name" in getattr(days, "columns", []):
-                own = days[days["Name"].astype(str) == roster_name]
-            if editor(book_info(info, book), row, prefix, False, own):
-                st.rerun(scope="fragment")
+        st.markdown(f"**每日待核對（CCTV／缺勤）** · {today.month}月")
+        st.caption("在這裡核對完成後會自動記錄（如無其他加班或遲到待決，會自動批准，不用在「審核」重複確認；隨時可於「審核」修改）。")
+
+        if waiting_cctv:
+            waiting_cctv.sort(key=lambda item: -item[0])
+            count = sum(len(item[5]) for item in waiting_cctv)
+            st.warning(
+                f"CCTV 核對：{len(waiting_cctv)} 人共 {count} 次打卡可疑（沒有打卡，或打卡時間不合理），最舊的已經 {waiting_cctv[0][0]} 日。"
+                "CCTV 錄影會被覆蓋，請盡快核對，填實際遲到或早走分鐘。",
+            )
+            from payroll.ingest.store import cached_frame
+            frames = {}
+            for oldest, key, info, book, row, labels in waiting_cctv:
+                name = _text(row.get("slip_name"))
+                staff_id = _text(row.get("staff_id"))
+                prefix = f"home-{key}-{book}-{staff_id}"
+                st.markdown(f"**{name}** · {'、'.join(labels)} · {oldest} 日前")
+                if not st.toggle("核對 CCTV", key=f"{OPEN_PREFIX}{prefix}"):
+                    continue
+                if key not in frames:
+                    frames[key] = cached_frame("days", key)
+                days = frames[key]
+                roster_name = _text(row.get("roster_name"))
+                own = None
+                if days is not None and roster_name and "Name" in getattr(days, "columns", []):
+                    own = days[days["Name"].astype(str) == roster_name]
+                has_ot = any(
+                    float(row.get(k) or 0) > 0
+                    for k in ("opening_ot_hours", "ot_hours_detected", "ot_hours")
+                    if str(row.get(k) or "").replace(".", "", 1).replace("-", "", 1).isdigit()
+                )
+                if editor(book_info(info, book), row, prefix, False, own, has_ot, auto_approve=True):
+                    st.rerun(scope="fragment")
+
+        if waiting_abs:
+            if waiting_cctv:
+                st.divider()
+            waiting_abs.sort(key=lambda item: -item[0])
+            abs_count = sum(len(item[5]) for item in waiting_abs)
+            st.info(
+                f"缺勤確認：{len(waiting_abs)} 人共 {abs_count} 日有排班但沒有打卡紀錄，請確認是否有上班、無薪假或病假。",
+            )
+            for oldest, key, info, book, row, labels in waiting_abs:
+                name = _text(row.get("slip_name"))
+                staff_id = _text(row.get("staff_id"))
+                prefix = f"home-abs-{key}-{book}-{staff_id}"
+                st.markdown(f"**{name}** · 沒有打卡：{'、'.join(labels)} · {oldest} 日前")
+                if not st.toggle("確認出勤", key=f"{OPEN_PREFIX}{prefix}"):
+                    continue
+                if absence_editor(book_info(info, book), row, prefix, False, auto_approve=True):
+                    st.rerun(scope="fragment")

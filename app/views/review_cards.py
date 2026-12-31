@@ -190,19 +190,20 @@ def step_problems(info, status, draft, readonly, staff=None):
         return draft
 
     total_n = 0 if people is None else len(people)
-    approved_mask = (
-        people["approved"].astype(str).str.strip().str.upper().isin(["Y", "是"])
-        if total_n else None
-    )
+    if total_n:
+        raw_approved = people["approved"].astype(str).str.strip().str.upper().isin(["Y", "是"])
+        needs_mask = people.apply(_needs_action, axis=1)
+        # Safety net: any person with a newly arrived unanswered decision ALWAYS resurfaces into 需處理
+        approved_mask = raw_approved & ~needs_mask
+    else:
+        approved_mask = None
+        needs_mask = None
     waiting = people[~approved_mask] if total_n else people
     wait_count = 0 if waiting is None else len(waiting)
     done_n = total_n - wait_count
 
-    pending = (
-        waiting[waiting.apply(_needs_action, axis=1)]
-        if wait_count else waiting
-    )
-    ready = waiting.drop(index=pending.index) if wait_count else waiting
+    pending = people[needs_mask] if total_n else people
+    ready = waiting.drop(index=pending.index, errors="ignore") if wait_count else waiting
     needs_action_n = 0 if pending is None else len(pending)
     ready_n = 0 if ready is None else len(ready)
 
@@ -245,10 +246,14 @@ def step_problems(info, status, draft, readonly, staff=None):
         for book, label in visible_books().items():
             group = people[people["book"].astype(str).eq(book)] if "book" in people.columns else people.iloc[0:0]
             if len(group):
-                left_n = int((~group["approved"].astype(str).str.strip().str.upper().isin(["Y", "是"])).sum())
+                g_needs = group.apply(_needs_action, axis=1)
+                g_done = group["approved"].astype(str).str.strip().str.upper().isin(["Y", "是"]) & ~g_needs
+                left_n = int((~g_done).sum())
                 chosen.append((book, f"{label} ({left_n})" if left_n else label, group))
         if not chosen and "book" not in people.columns:
-            left_n = int((~people["approved"].astype(str).str.strip().str.upper().isin(["Y", "是"])).sum())
+            p_needs = people.apply(_needs_action, axis=1)
+            p_done = people["approved"].astype(str).str.strip().str.upper().isin(["Y", "是"]) & ~p_needs
+            left_n = int((~p_done).sum())
             chosen = [("bg", f"{BOOKS['bg']} ({left_n})" if left_n else BOOKS["bg"], people)]
 
     show_pt_tab = bool(pt_rows_list)
@@ -304,10 +309,10 @@ def step_problems(info, status, draft, readonly, staff=None):
             _pt_verify_panel(info, company, comp_rows, readonly, key_prefix="review")
     else:
         book, _label, group = next(item for item in chosen if item[0] == active_key)
-        book_approved = group["approved"].astype(str).str.strip().str.upper().isin(["Y", "是"])
-        unapproved = group[~book_approved]
-        action_rows = unapproved[unapproved.apply(_needs_action, axis=1)] if len(unapproved) else unapproved
-        ready_rows = unapproved.drop(index=action_rows.index) if len(unapproved) else unapproved
+        book_needs = group.apply(_needs_action, axis=1) if len(group) else group["approved"].astype(bool)
+        book_approved = group["approved"].astype(str).str.strip().str.upper().isin(["Y", "是"]) & ~book_needs
+        action_rows = group[book_needs] if len(group) else group
+        ready_rows = group[~book_approved & ~book_needs] if len(group) else group
         done_rows = group[book_approved]
 
         bucket_labels = {
@@ -339,8 +344,6 @@ def step_problems(info, status, draft, readonly, staff=None):
 
 
 def _queue_tag_and_priority(row):
-    if _is_approved(row):
-        return 4, "[✓]"
     if _cctv_pending(row):
         return 0, "[CCTV]"
     if _absence_pending(row):
@@ -349,6 +352,8 @@ def _queue_tag_and_priority(row):
         return 1, "[遲到]"
     if _ot_pending(row):
         return 1, "[加班]"
+    if _is_approved(row):
+        return 4, "[✓]"
     return 2, "[可批]"
 
 
@@ -792,7 +797,7 @@ def _problem_card(info, book, staff_id, readonly, pick_key=None, next_label=None
     if not len(hit):
         return
     row = hit.iloc[0]
-    approved_now = _is_approved(row)
+    approved_now = _is_approved(row) and not _needs_action(row)
     blockers = _blockers(row)
     held = bool(blockers)
     days = _days_for(info, _text(row.roster_name))

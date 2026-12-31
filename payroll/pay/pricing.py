@@ -928,7 +928,13 @@ def price_person(
         "roster_rest": detected["rest_days"],
         "roster_rest_dates": detected["rest_dates"],
         "review": "；".join(dict.fromkeys(flags)),
-        "approved": "" if left or bonus_unanswered else _text(adj.approved),
+        "approved": "" if (
+            left
+            or bonus_unanswered
+            or bool(cctv_pending or out_pending or pending_absence)
+            or bool(office_marked and slip_late not in {"yes", "no"})
+            or bool(suggestion and not _text(adj.ot_text))
+        ) else _text(adj.approved),
         "pay_this": False if employee_no in outside_monthly else include_in_month_pay(
             not left, staff_id, employee_no, early_ids, early_numbers,
         ),

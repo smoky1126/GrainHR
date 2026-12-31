@@ -407,8 +407,164 @@ def test_zero_minute_cctv_auto_clears_review_while_deduction_stays():
         raise SystemExit(f"charged CCTV row must stay in review: {row_late['review']!r}")
 
 
+def test_dashboard_auto_approve_collapsed_summary_and_new_issue_safety_net():
+    from streamlit.testing.v1 import AppTest
+    from payroll.attendance.days import empty_summary
+    from payroll.core.config import parse_month
+    from payroll.pay.pricing import price_person
+    from payroll.staff.staff import blank_adjustment
+
+    # 1. Dashboard save (auto_approve=True) with NO remaining decisions -> saves approved='Y'
+    def script_auto():
+        import pandas as pd
+        import streamlit as st
+        import payroll.pay.review as review
+        from app.views.cctv import editor
+
+        row = pd.Series({"staff_id": "243-1", "cctv_dates": "1/12 10:30"})
+        saved = st.session_state.setdefault("saved", [])
+        review.save_one = lambda info, staff_id, changes: saved.append((staff_id, changes)) or True
+        editor({"book": "bg"}, row, "d1", False, auto_approve=True)
+
+    at1 = AppTest.from_function(script_auto).run(timeout=60)
+    at1.number_input[0].set_value(15)
+    at1.button[0].click().run(timeout=60)
+    if at1.exception:
+        raise SystemExit(at1.exception)
+    if at1.session_state["saved"] != [("243-1", {"cctv_late": "1/12:15", "approved": "Y"})]:
+        raise SystemExit(f"Expected dashboard auto-approve, got: {at1.session_state['saved']}")
+
+    # 2. Dashboard save (auto_approve=True) when person STILL has pending OT -> does NOT auto-approve
+    def script_has_ot():
+        import pandas as pd
+        import streamlit as st
+        import payroll.pay.review as review
+        from app.views.cctv import editor
+
+        row = pd.Series({
+            "staff_id": "243-2",
+            "cctv_dates": "1/12 10:30",
+            "ot_suggest": "OT (Hours): 2\n2/12 : 2",
+            "ot_text": "",
+        })
+        saved = st.session_state.setdefault("saved", [])
+        review.save_one = lambda info, staff_id, changes: saved.append((staff_id, changes)) or True
+        editor({"book": "bg"}, row, "d2", False, auto_approve=True)
+
+    at2 = AppTest.from_function(script_has_ot).run(timeout=60)
+    at2.number_input[0].set_value(10)
+    at2.button[0].click().run(timeout=60)
+    if at2.exception:
+        raise SystemExit(at2.exception)
+    if at2.session_state["saved"] != [("243-2", {"cctv_late": "1/12:10"})]:
+        raise SystemExit(f"Pending OT must prevent auto-approve, got: {at2.session_state['saved']}")
+
+    # 3. Already-answered CCTV renders collapsed '修改 CCTV 核對' expander (still editable!)
+    def script_done():
+        import pandas as pd
+        import streamlit as st
+        import payroll.pay.review as review
+        from app.views.cctv import editor
+
+        row = pd.Series({"staff_id": "243-3", "cctv_dates": "1/12 10:30", "cctv_late": "1/12:15"})
+        saved = st.session_state.setdefault("saved", [])
+        review.save_one = lambda info, staff_id, changes: saved.append((staff_id, changes)) or True
+        editor({"book": "bg"}, row, "d3", False)
+
+    at3 = AppTest.from_function(script_done).run(timeout=60)
+    if at3.exception:
+        raise SystemExit(at3.exception)
+    if not any("修改 CCTV 核對" in exp.label and not exp.proto.expanded for exp in at3.expander):
+        raise SystemExit("Answered CCTV should collapse into a closed '修改 CCTV 核對' expander")
+    # Modifying inside the collapsed expander still works
+    at3.number_input[0].set_value(0)
+    at3.button[0].click().run(timeout=60)
+    if at3.session_state["saved"] != [("243-3", {"cctv_late": "1/12:0"})]:
+        raise SystemExit(f"Expected modification save, got: {at3.session_state['saved']}")
+
+    # 3b. Dashboard Absence save (auto_approve=True) auto-approves, and solved Absence collapses & stays editable
+    def script_abs_auto():
+        import pandas as pd
+        import streamlit as st
+        import payroll.pay.review as review
+        from app.views.absence import editor as abs_editor
+
+        row = pd.Series({"staff_id": "243-4", "absence_pending": "27/12"})
+        saved = st.session_state.setdefault("saved", [])
+        review.save_one = lambda info, staff_id, changes: saved.append((staff_id, changes)) or True
+        abs_editor({"book": "bg"}, row, "a1", False, auto_approve=True)
+
+    at_a1 = AppTest.from_function(script_abs_auto).run(timeout=60)
+    at_a1.checkbox[0].set_value(True)
+    at_a1.button[0].click().run(timeout=60)
+    if at_a1.exception:
+        raise SystemExit(at_a1.exception)
+    if at_a1.session_state["saved"] != [("243-4", {"absence_choices": "27/12:worked", "worked_time": "27/12:normal", "approved": "Y"})]:
+        raise SystemExit(f"Expected absence dashboard auto-approve, got: {at_a1.session_state['saved']}")
+
+    def script_abs_done():
+        import pandas as pd
+        import streamlit as st
+        import payroll.pay.review as review
+        from app.views.absence import editor as abs_editor
+
+        row = pd.Series({
+            "staff_id": "243-4",
+            "absence_pending": "",
+            "absence_choices": "27/12:worked",
+            "worked_time": "27/12:normal",
+        })
+        saved = st.session_state.setdefault("saved", [])
+        review.save_one = lambda info, staff_id, changes: saved.append((staff_id, changes)) or True
+        abs_editor({"book": "bg"}, row, "a2", False)
+
+    at_a2 = AppTest.from_function(script_abs_done).run(timeout=60)
+    if at_a2.exception:
+        raise SystemExit(at_a2.exception)
+    if not any("修改出勤確認" in exp.label and not exp.proto.expanded for exp in at_a2.expander):
+        raise SystemExit("Answered Absence should collapse into a closed '修改出勤確認' expander")
+
+    # 4. Safety net in pricing.py: already-approved person with a NEW late-month missed punch resurfaces!
+    info = parse_month("2026-12")
+    person = pd.Series({
+        "employee_no": "T009", "staff_id": "243-9", "slip_name": "測試員", "roster_name": "測試員",
+        "basic_salary": 18000, "scheme": "mpf", "water": 0, "electricity": 0, "bonus_eligible": 1,
+        "rest_days_month": 4, "allowance_desc": "", "allowance_amount": 0, "allowance_section": "",
+        "allowance_note": "",
+    })
+    record = pd.Series({
+        "employee_no": "T009", "name_zh": "測試員", "name_en": "Test Staff", "sheet": "BG & MD",
+        "department": "S1", "position": "店員", "active": True, "part_time": False,
+        "join_date": "2024-01-01", "leave_date": "",
+    })
+    det = empty_summary()
+    det["missing_days"] = 2
+    det["missing_dates"] = "1/12上班、28/12上班"
+    det["cctv_dates"] = "1/12 上班缺卡、28/12 上班缺卡"
+    adj = pd.Series({**blank_adjustment(person), "cctv_late": "1/12:15", "approved": "Y"})
+    row_resurf, _ = price_person(
+        info, "bg", person, {"T009": record}, pd.DataFrame(), {"243-9": adj},
+        {"測試員": det}, 31, set(), set(), set(), set(),
+    )
+    if row_resurf["approved"] != "":
+        raise SystemExit(f"New late-month pending CCTV must clear approved, got: {row_resurf['approved']!r}")
+    if "28/12上班" not in row_resurf["cctv_pending"]:
+        raise SystemExit(f"Expected 28/12上班 pending, got: {row_resurf['cctv_pending']!r}")
+
+    # Once 28/12 is also answered, approved='Y' returns cleanly
+    adj2 = adj.copy()
+    adj2["cctv_late"] = "1/12:15、28/12:0"
+    row_done, _ = price_person(
+        info, "bg", person, {"T009": record}, pd.DataFrame(), {"243-9": adj2},
+        {"測試員": det}, 31, set(), set(), set(), set(),
+    )
+    if row_done["approved"] != "Y":
+        raise SystemExit(f"Once all CCTV solved, approved='Y' should hold, got: {row_done['approved']!r}")
+
+
 def main():
     test_zero_minute_cctv_auto_clears_review_while_deduction_stays()
+    test_dashboard_auto_approve_collapsed_summary_and_new_issue_safety_net()
     test_a_blank_cctv_save_is_refused_and_an_open_card_pauses_the_reload()
     test_the_slip_lists_each_cover_day_under_the_overtime()
     test_overtime_covers_lateness_and_early_leave_and_a_short_remainder_is_waived()

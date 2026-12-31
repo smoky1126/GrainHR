@@ -367,10 +367,19 @@ def _blocked(draft, book):
         return group.iloc[0:0]
     review = group["review"].astype(str).str.strip()
     needs = review.ne("") & review.str.lower().ne("nan")
+    hard_pending = pd.Series(False, index=group.index)
+    if "cctv_pending" in group.columns:
+        hard_pending = hard_pending | group.apply(_cctv_pending, axis=1)
+    if "absence_pending" in group.columns:
+        hard_pending = hard_pending | group.apply(_absence_pending, axis=1)
+    if "office_late_pending" in group.columns:
+        hard_pending = hard_pending | group.apply(_office_late_pending, axis=1)
     if "ot_suggest" in group.columns:
-        needs = needs | group.apply(_ot_pending, axis=1)
+        ot_p = group.apply(_ot_pending, axis=1)
+        needs = needs | ot_p
+        hard_pending = hard_pending | ot_p
     approved = group["approved"].astype(str).str.strip().str.upper().isin(["Y", "是"])
-    return group[group["pay_this"].astype(bool) & needs & ~approved & ~owner_rows(group)]
+    return group[group["pay_this"].astype(bool) & ((needs & ~approved) | hard_pending) & ~owner_rows(group)]
 
 
 def cached_step_status(info, draft=None, staff=None, table=None, slips_ready=None):
