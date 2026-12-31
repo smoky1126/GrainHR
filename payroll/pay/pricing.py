@@ -554,7 +554,9 @@ def price_person(
     history = []
     payout_month = int(info["month"]) in BONUS_MONTHS
     if not left and book != "admin" and (payout_month or leaving):
-        history = quarter_history(info, staff_id, employee_no)
+        raw_history = quarter_history(info, staff_id, employee_no)
+        if bonus_ok or any(amount for _month, amount in raw_history):
+            history = raw_history
     prior_total = sum(amount for _month, amount in history)
     shown_history = history
     if not history and not left and bonus_ok:

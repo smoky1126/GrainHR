@@ -634,7 +634,73 @@ def test_single_cell_multileg_split_shift_has_zero_fake_ot():
         raise SystemExit(f"Short split notation scheduled_hours wrong: {scheduled_hours('07:00-11:30/S2-16:30', 0, 0)}")
 
 
+def test_early_start_full_shift_swap_not_charged_as_early_leave():
+    """Swapping to an earlier full shift (e.g. 11:45-21:15 worked as 07:46-17:48) must NOT be charged as early leave,
+    while genuine early leave (07:43-15:18 on 07:45-17:15) is still caught."""
+    facts = _facts([
+        {"shop": "S1_Shop", "name": "SwapClerk", "date": "2026-12-23", "roster": "11:45-21:15", "wrong_site": 0},
+        {"shop": "S2_Bread", "name": "SwapBaker", "date": "2026-12-15", "roster": "07:00-16:30", "wrong_site": 0},
+        {"shop": "S1_Shop", "name": "RealEarly", "date": "2026-12-02", "roster": "07:45-17:15", "wrong_site": 0},
+    ])
+    punches = {
+        "__names__": {"SwapClerk", "SwapBaker", "RealEarly"},
+        ("SwapClerk", "2026-12-23"): {
+            "in": "7:46", "out": "17:48", "place": "1 S1", "code": "S1", "in_code": "S1", "out_code": "S1",
+            "clocks": [("上班", "7:46"), ("下班", "12:13"), ("上班", "13:03"), ("下班", "17:48")],
+        },
+        ("SwapBaker", "2026-12-15"): {
+            "in": "6:15", "out": "16:03", "place": "2 S2", "code": "S2", "in_code": "S2", "out_code": "S2",
+            "clocks": [("上班", "6:15"), ("下班", "11:43"), ("上班", "12:19"), ("下班", "16:03")],
+        },
+        ("RealEarly", "2026-12-02"): {
+            "in": "7:43", "out": "15:18", "place": "1 S1", "code": "S1", "in_code": "S1", "out_code": "S1",
+            "clocks": [("上班", "7:43"), ("下班", "12:44"), ("上班", "13:39"), ("下班", "15:18")],
+        },
+    }
+    summaries, days = merge_days(facts, punches)
+    if summaries["SwapClerk"]["early_mins"] != 0 or summaries["SwapClerk"]["cctv_out_dates"]:
+        raise SystemExit(f"Full swapped shift was falsely flagged early: {summaries['SwapClerk']}")
+    if summaries["SwapBaker"]["early_mins"] != 0:
+        raise SystemExit(f"Earlier full baker shift was falsely flagged early: {summaries['SwapBaker']}")
+    if summaries["RealEarly"]["early_mins"] != 117:
+        raise SystemExit(f"Real early leave must still be caught: {summaries['RealEarly']}")
+
+
+def test_mainland_worker_has_no_quarterly_bonus_history():
+    """Mainland workers (scheme='rent', bonus_ok=False) must have empty bonus_history even in payout month (Dec)."""
+    import payroll.pay.pricing as pricing
+    from payroll.core.config import parse_month
+    from payroll.staff.staff import blank_adjustment
+
+    orig_qh = pricing.quarter_history
+    pricing.quarter_history = lambda info, staff_id, employee_no: [(10, 0), (11, 0)]
+    try:
+        info = parse_month("2026-12")
+        person = pd.Series({
+            "employee_no": "M001", "staff_id": "243-50", "slip_name": "測試外勞", "roster_name": "測試外勞",
+            "basic_salary": 15000, "scheme": "rent", "water": 0, "electricity": 0, "bonus_eligible": 0,
+            "rest_days_month": 4, "allowance_desc": "", "allowance_amount": 0, "allowance_section": "",
+            "allowance_note": "",
+        })
+        record = pd.Series({
+            "employee_no": "M001", "name_zh": "測試外勞", "name_en": "Mainland Worker", "sheet": "內地勞工",
+            "department": "S1", "position": "店員", "active": True, "part_time": False,
+            "join_date": "2024-01-01", "leave_date": "",
+        })
+        adj = pd.Series(blank_adjustment(person))
+        row, _ = pricing.price_person(
+            info, "bg", person, {"M001": record}, pd.DataFrame(), {"243-50": adj},
+            {}, 31, set(), set(), set(), set(),
+        )
+        if row["bonus_ok"] is not False or row["bonus_history"] != "":
+            raise SystemExit(f"Mainland worker must have blank bonus_history, got: {row['bonus_ok']!r}, {row['bonus_history']!r}")
+    finally:
+        pricing.quarter_history = orig_qh
+
+
 def main():
+    test_early_start_full_shift_swap_not_charged_as_early_leave()
+    test_mainland_worker_has_no_quarterly_bonus_history()
     test_single_cell_multileg_split_shift_has_zero_fake_ot()
     test_cross_shop_alias_folds_nickname_into_home_roster()
     test_cross_shop_midday_transfer_and_future_shift_not_flagged()

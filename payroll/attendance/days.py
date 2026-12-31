@@ -209,11 +209,15 @@ def _metrics(roster, clock_in, clock_out):
     early = 0
     left_very_early = False
     if left < end:
-        gap = end - left
-        if gap <= 60:
-            early = gap
-        else:
-            left_very_early = True
+        # Staff who swapped to an earlier full shift (started 30m-6h early and worked
+        # at least the full scheduled duration) did not leave early.
+        early_swap = 30 <= (start - arrived) <= 360 and (left - arrived) >= (end - start)
+        if not early_swap:
+            gap = end - left
+            if gap <= 60:
+                early = gap
+            else:
+                left_very_early = True
     overtime = 0.0
     if left >= end and left - end >= 30:
         overtime = ((left - end) // 30) / 2

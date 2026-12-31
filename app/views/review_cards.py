@@ -934,7 +934,8 @@ def _problem_card(info, book, staff_id, readonly, pick_key=None, next_label=None
         _unified_ot_panel(booked, draft, row, book, staff_id, readonly, days)
 
         history = _text(row.get("bonus_history"))
-        if history:
+        bonus_eligible = bool(row.get("bonus_ok")) or bool(_number(row.get("bonus")) or _number(row.get("bonus_paid")))
+        if history and bonus_eligible:
             st.caption(f"本季勤工獎累積：{history} · 本月勤工獎 {hk(row.get('bonus'))}。")
         if "已累積，未發放" in _text(row.get("review")) and not readonly:
             choice = st.segmented_control(
@@ -1020,7 +1021,8 @@ def _advanced(info, draft, row, staff_id, readonly, book="bg"):
         if ref_key not in st.session_state:
             st.session_state[ref_key] = _text(row.get("salary_reference"))
         own_ref = tcols[1].text_input("交易編號（只限此人）", key=ref_key, disabled=readonly)
-        st.caption(f"{bonus_rule_text()} 本月預計勤工獎：{hk(row.get('bonus'))}。")
+        if bool(row.get("bonus_ok")) or bool(_number(row.get("bonus")) or _number(row.get("bonus_paid"))):
+            st.caption(f"{bonus_rule_text()} 本月預計勤工獎：{hk(row.get('bonus'))}。")
         save_adv = st.form_submit_button("儲存進階調整", type="primary", disabled=readonly)
 
     if not readonly and not DEMO:
